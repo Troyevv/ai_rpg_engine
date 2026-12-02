@@ -140,7 +140,7 @@ test("advance invalidates stale preview and preserves request after launch error
   );
   await page.goto("/");
   await gameAction(page, "Длительный переход");
-  const dialog = page.getByRole("dialog");
+  const dialog = page.getByRole("dialog", { name: "Длительный переход", exact: true });
   const submit = dialog.getByRole("button", {
     name: "Подтвердить длительный переход",
   });
@@ -170,6 +170,9 @@ test("advance invalidates stale preview and preserves request after launch error
   await page.unroute("**/long-term");
   await submit.click();
   await expect(dialog).toHaveCount(0);
+  const chronicle = page.getByRole("dialog", { name: "Что изменилось за это время" });
+  await expect(chronicle).toBeVisible();
+  await chronicle.getByRole("button", { name: "Вернуться к игре" }).click();
   await expect(
     page.locator(".skip-diagnostics").filter({ hasText: "Длительный переход" }),
   ).toBeVisible();
