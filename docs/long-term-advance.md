@@ -1,8 +1,35 @@
 # Long-term Advance
 
+## Hero autonomy (LTA 02, #295)
+
+New Narrative advances record LTA contract 3. The request stores the autonomous
+actor, event direction, wishes, free-text limits and excluded decision domains
+alongside the original interval and History branch. The default is
+`player_controlled`. An explicit `natural` grant permits ordinary development
+and reserves irreversible choices for the player. A `full` grant also permits
+long-term commitments. All modes retain the world's risk, consent and Knowledge
+rules. A wish for a relationship does not establish the other person's response.
+
+Hero periods share the existing call cap with NPC periods. On a hero period
+Extraction classifies choices in the scene and checks the player's written
+limits. The Resolver also checks the affected canonical records, existing phase
+owners, significance and explicit domain exclusions. Starting a role is a
+significant choice. Moving home, forming a family, permanently changing
+appearance, replacing a career or changing values are irreversible choices in
+natural mode. Employer closure is an external event subject to the risk policy.
+A new voluntary partnership needs the other person's accepted response.
+
+A decision stops the clock at the actual boundary. The player makes an ordinary
+turn, then confirms continuation from that variant to the original date. The
+continuation token belongs to the current History head. Retrying a worker uses
+its existing private checkpoints. Regeneration replays the recorded request
+against the original snapshot. None of these operations grants autonomy to the
+next ordinary turn. Historical LTA/1 and LTA/2 jobs retain their contracts.
+The optional request and report fields require no SQLite migration.
+
 ## Sequential periods (LTA 01, #294)
 
-New Narrative jobs record LTA contract 2 alongside the Extraction contract. The
+LTA 01 jobs recorded LTA contract 2 alongside the Extraction contract. The
 request accepts weeks, months or years, a reason, an optional call ceiling
 (0–64), and an event mode (`predictable`, `balanced`, `unpredictable`, or
 `fateful`). The default is balanced. Pacing ranks eligible opportunities using

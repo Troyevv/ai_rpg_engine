@@ -737,7 +737,7 @@ from backend.services.token_budget import INPUT_TARGET
 
 def build_context(snapshot, turns, user_text, kind, context_length, reserve, extraction_text=None,
                   validation_feedback=None, recent_turns=6, prompts=None, world_history=None,
-                  target_context_budget=INPUT_TARGET, pacing_decision=None, initiative_decision=None, continuity_decision=None, extraction_contract=EXTRACTION_VERSION, suggestions=(), public_observation=False, max_input=None):
+                  target_context_budget=INPUT_TARGET, pacing_decision=None, initiative_decision=None, continuity_decision=None, extraction_contract=EXTRACTION_VERSION, suggestions=(), public_observation=False, max_input=None, period_authority=None):
     from context_builder import estimate
     state = snapshot['world_state']; camera = state['camera']
     if extraction_text is None:
@@ -940,6 +940,11 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         for message in messages:
             if message['content'].startswith('JSON Schema\n'):
                 schema = json.loads(message['content'].split('\n', 1)[1])
+                if period_authority:
+                    from backend.runtime_v3.long_term_agency import Assessment, EXTRACTION_INSTRUCTION
+                    schema['properties']['hero_agency'] = Assessment.model_json_schema()
+                    schema.setdefault('required', []).append('hero_agency')
+                    rules += '\n' + EXTRACTION_INSTRUCTION
                 if not suggestions:
                     schema['properties'].pop('choices', None)
                 if extraction_contract >= 11:

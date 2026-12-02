@@ -73,6 +73,9 @@ def apply_relationships(resolver, raw, current_events=None):
         ids = item.get('source_event_ids', [])
         events = []
         narrative_npc = resolver.scene_version >= 10 and source != resolver.protected_actor_id
+        grant = resolver.period_authority
+        if grant and grant.actor in (source, target):
+            narrative_npc = False  # Delegation is not evidence of either character's feelings.
         if not owned:
             if not isinstance(ids, list) or len(ids) > 8 or any(not isinstance(e, str) or not e for e in ids) or len(set(ids)) != len(ids):
                 reject('relationship_source_invalid', 'Некорректные идентификаторы событий.'); continue

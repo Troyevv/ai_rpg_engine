@@ -2,7 +2,7 @@
 
 from dataclasses import asdict
 from backend.api.schemas import Credential, ModelConfig
-from backend.runtime_v3.long_term import AdvanceRequest, plan, period_budget
+from backend.runtime_v3.long_term import AdvanceRequest, new_contract, plan, period_budget
 from backend.runtime_v3.calendar import calendar_label
 from backend.runtime_v3.selectors import public_advance_choices
 from pydantic import Field
@@ -33,12 +33,12 @@ def install(app, repo, credentials, public_job):
                     repo, snapshot.get("history_head")
                 ),
                 "_milestone_query": reader(repo, snapshot.get("history_head")),
-            }, version=EXTRACTION_VERSION, visits=(snapshot.get("last_long_term_advance") or {}).get("visits", {}),
+            }, version=EXTRACTION_VERSION, hero_periods=new_contract(snapshot, body, EXTRACTION_VERSION) == 3, visits=(snapshot.get("last_long_term_advance") or {}).get("visits", {}),
         )
         periods, estimate = period_budget(snapshot, p.start, p.actual_target,
                                           {"context_length": context_length})
         return dict(
-            estimated_calls=estimate, estimated_periods=periods, event_mode=body.event_mode,
+            estimated_calls=estimate, estimated_periods=periods, event_mode=body.event_mode, autonomy=body.autonomy,
             revision=saved["revision"],
             requested_target=p.requested_target,
             actual_target=p.actual_target,

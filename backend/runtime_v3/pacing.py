@@ -246,6 +246,14 @@ def validate_risk(resolver, raw):
             reject('risk_denied', consequence='incapacity')
         if not old and not any(risk[k] for k in ('minor_illness','serious_illness','injury','permanent_injury','major_accident')):
             reject('risk_denied', consequence='condition')
+    if resolver.advance_external:
+        closures = {item['id'] for item in raw.records['organization_changes']
+                    if isinstance(item, dict) and isinstance(item.get('id'), str) and item.get('status') == 'closed'}
+        for role in state['roles'].values():
+            if role['organization_id'] in closures and role['status'] == 'active':
+                kind = 'career_loss' if role['kind'] in ('employment', 'education') else 'life_role_loss'
+                if not risk[kind]:
+                    reject('risk_denied', consequence=kind, entity=role['id'])
     for section in ('social_relation_changes','role_changes','residence_changes'):
         for item in raw.records[section]:
             if not isinstance(item,dict) or not isinstance(item.get('id'),str) or explicit(resolver,item): continue

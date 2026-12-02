@@ -216,7 +216,7 @@ def apply_residence(resolver, raw):
                     if fields.get('status')=='closed':
                         if not old: raise ValueError('cannot close unknown organization')
                         # In background, do not implicitly alter protected affiliations.
-                        if resolver.mode=='background' and any(r['actor_id']==resolver.protected_actor_id and r['status']=='active' and r['organization_id']==key for r in state['roles'].values()):
+                        if resolver.mode=='background' and not resolver.advance_external and any(r['actor_id']==resolver.protected_actor_id and r['status']=='active' and r['organization_id']==key for r in state['roles'].values()):
                             raise ValueError('protected affiliation needs foreground outcome')
                         _close(resolver,target,fields,item,'closed',record=False)
                         for row in state['roles'].values():
