@@ -2,6 +2,10 @@ import {chooseOption} from './choice-navigation';
 import {gameAction, nav, pickCharacter} from './navigation';
 import {test,expect} from '@playwright/test';
 
+test.afterEach(async ({request}) => {
+  await request.post('/test/scene255-reset');
+});
+
 test('long-term advance preview, zero-budget commit, reload and responsive results',async({page,request})=>{
   const seed=await request.post('/test/long-term-seed');expect(seed.ok()).toBeTruthy();
   const selected=await seed.json();
