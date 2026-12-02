@@ -178,7 +178,9 @@ test("advance invalidates stale preview and preserves request after launch error
   ).toBeVisible();
   await page.reload();
   const save = await (await request.get(`/api/saves/${selected.save}`)).json();
-  expect(save.state.last_long_term_advance.llm_calls).toBe(0);
+  const advance = save.state.last_long_term_advance;
+  expect(advance.requested_target - advance.start).toBe(14 * 24 * 60);
+  expect(advance.llm_calls).toBe(0);
 });
 
 test("ordinary time skip commits and remains independent of long-term advance", async ({
