@@ -236,7 +236,8 @@ test("late advance preview cannot enable confirmation for changed input", async 
   const held = new Promise<void>((r) => (release = r));
   let waiting = false;
   let delivered = false;
-  await page.route("**/long-term/preview", async (route) => {
+  const previewPath = `/api/saves/${selected.save}/long-term/preview`;
+  await page.route((url) => url.pathname === previewPath, async (route) => {
     const body = route.request().postDataJSON();
     if (body.amount === 2) {
       waiting = true;
