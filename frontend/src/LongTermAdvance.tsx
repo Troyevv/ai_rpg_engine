@@ -18,10 +18,25 @@ import "./styles/game-management.css";
 export type AdvanceRequest = {
   amount: number;
   unit: "weeks" | "months" | "years";
-  max_llm_calls: number;
+  max_llm_calls: number | null;
+  event_mode: "predictable" | "balanced" | "unpredictable" | "fateful";
+  resume_id?: string;
   reason: string;
 };
+const directions = {
+  predictable: "Предсказуемый",
+  balanced: "Сбалансированный",
+  unpredictable: "Непредсказуемый",
+  fateful: "Судьбоносный",
+} as const;
+const guidance: Record<AdvanceRequest["event_mode"], string> = {
+  predictable: "Плавное развитие уже сложившихся обстоятельств.",
+  balanced: "Естественный ход жизни с периодическими неожиданностями.",
+  unpredictable: "Больше неожиданных знакомств, возможностей и перемен в планах.",
+  fateful: "Крупные жизненные перемены вероятнее, если для них есть основания.",
+};
 type Preview = {
+  estimated_calls: number;
   revision: number;
   label: string;
   interruption: { kind: string } | null;
@@ -32,12 +47,14 @@ type Preview = {
 export function LongTermAdvance({
   save,
   disabled,
+  contextLength,
   submit,
   open,
   onOpenChange: setOpen,
 }: {
   save: Save;
   disabled: boolean;
+  contextLength: number;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   submit: (request: AdvanceRequest) => Promise<void>;
@@ -45,9 +62,14 @@ export function LongTermAdvance({
   const [request, setRequest] = useState<AdvanceRequest>({
     amount: 1,
     unit: "years",
-    max_llm_calls: 4,
+    max_llm_calls: null,
+    event_mode: "balanced",
     reason: "",
   });
+  const continuation = save.state.last_long_term_advance?.continuation;
+  const [resume, setResume] = useState(false);
+  const continuing = resume && !!continuation;
+  const effective = continuing ? {...continuation, max_llm_calls: request.max_llm_calls} : request;
   const [result, setResult] = useState<{ key: string; value: Preview } | null>(
     null,
   );
@@ -59,23 +81,23 @@ export function LongTermAdvance({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const locked = useRef(false);
-  const key = JSON.stringify([save.id, save.revision, request, retry, open]);
+  const key = JSON.stringify([save.id, save.revision, effective, contextLength, retry, open]);
   // These bounds mirror the existing API schema, not additional simulation limits.
   const valid =
-    Number.isInteger(request.amount) &&
-    request.amount >= 1 &&
-    request.amount <= 200 &&
-    Number.isInteger(request.max_llm_calls) &&
-    request.max_llm_calls >= 0 &&
-    request.max_llm_calls <= 8;
+    Number.isInteger(effective.amount) &&
+    effective.amount >= 1 &&
+    effective.amount <= 200 &&
+    (effective.max_llm_calls === null || (Number.isInteger(effective.max_llm_calls) &&
+    effective.max_llm_calls >= 0 &&
+    effective.max_llm_calls <= 64));
   useEffect(() => {
     if (!open || !valid) return;
     const controller = new AbortController();
     setResult(null);
     setFailure(null);
     api<Preview>(
-      `/saves/${save.id}/long-term/preview`,
-      request,
+      `/saves/${save.id}/long-term/preview?context_length=${contextLength}`,
+      effective,
       "POST",
       controller.signal,
     )
@@ -140,7 +162,7 @@ export function LongTermAdvance({
             setSubmitting(true);
             setSubmitError("");
             try {
-              await submit(request);
+              await submit(effective);
               setOpen(false);
             } catch (e) {
               setSubmitError((e as Error).message);
@@ -151,6 +173,14 @@ export function LongTermAdvance({
           }}
         >
           <fieldset disabled={submitting}>
+            {continuation && <label className="management-field">
+              Продолжение перехода
+              <Choice aria-label="Продолжение перехода" value={continuing ? "resume" : "new"}
+                onValueChange={value => setResume(value === "resume")}>
+                <option value="resume">Продолжить к исходной дате</option>
+                <option value="new">Новый интервал</option>
+              </Choice>
+            </label>}
             <div className="advance-interval">
               <label className="management-field">
                 Интервал
@@ -161,7 +191,8 @@ export function LongTermAdvance({
                   max={200}
                   step={1}
                   required
-                  value={request.amount || ""}
+                  disabled={continuing}
+                  value={effective.amount || ""}
                   onChange={(e) =>
                     setRequest({ ...request, amount: Number(e.target.value) })
                   }
@@ -171,7 +202,8 @@ export function LongTermAdvance({
                 Единица
                 <Choice
                   aria-label="Единица перехода"
-                  value={request.unit}
+                  disabled={continuing}
+                  value={effective.unit}
                   onValueChange={selectedValue => setRequest({
                       ...request,
                       unit: selectedValue as AdvanceRequest["unit"],
@@ -184,10 +216,19 @@ export function LongTermAdvance({
               </label>
             </div>
             <label className="management-field">
+              Характер развития событий
+              <Choice aria-label="Характер развития событий" value={effective.event_mode} disabled={continuing}
+                onValueChange={value => setRequest({...request, event_mode: value as AdvanceRequest["event_mode"]})}>
+                {Object.entries(directions).map(([value,label]) => <option key={value} value={value}>{label}</option>)}
+              </Choice>
+              <span className="muted">{guidance[effective.event_mode]}</span>
+            </label>
+            <label className="management-field">
               Причина <span className="muted">Необязательно</span>
               <textarea
                 rows={3}
-                value={request.reason}
+                disabled={continuing}
+                value={effective.reason}
                 maxLength={1000}
                 placeholder="Почему проходит это время?"
                 onChange={(e) =>
@@ -197,7 +238,7 @@ export function LongTermAdvance({
             </label>
             <details className="advance-details">
               <summary>
-                Подробности симуляции · лимит {request.max_llm_calls}
+                Подробности симуляции · лимит {request.max_llm_calls ?? preview?.estimated_calls ?? "авто"}
               </summary>
               <label className="management-field">
                 Лимит обращений к модели
@@ -205,21 +246,22 @@ export function LongTermAdvance({
                   aria-label="Лимит обращений к модели"
                   type="number"
                   min={0}
-                  max={8}
+                  max={64}
                   step={1}
-                  required
-                  value={request.max_llm_calls}
+                  placeholder="Автоматически"
+                  value={request.max_llm_calls ?? ""}
                   onChange={(e) =>
                     setRequest({
                       ...request,
-                      max_llm_calls: Number(e.target.value),
+                      max_llm_calls: e.target.value === "" ? null : Number(e.target.value),
                     })
                   }
                 />
               </label>
               <p className="muted">
-                Одна группа исходов требует двух обращений. При нулевом лимите
-                выполняются только определённые переходы, остальные причины
+                Автооценка для интервала и модели — {preview?.estimated_calls ?? "…"} обращений.
+                Укажи свой потолок или оставь поле пустым. При нулевом лимите
+                продвигаются календарь и объективные процессы, остальные причины
                 остаются нерешёнными.
               </p>
               {preview && (

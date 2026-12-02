@@ -2,10 +2,11 @@
 
 from dataclasses import asdict
 from backend.api.schemas import Credential, ModelConfig
-from backend.runtime_v3.long_term import AdvanceRequest, plan
+from backend.runtime_v3.long_term import AdvanceRequest, plan, period_budget
 from backend.runtime_v3.calendar import calendar_label
 from backend.runtime_v3.selectors import public_advance_choices
 from pydantic import Field
+from fastapi import Query
 import engine
 
 
@@ -17,7 +18,7 @@ class Advance(Credential):
 
 def install(app, repo, credentials, public_job):
     @app.post("/api/saves/{sid}/long-term/preview")
-    def preview(sid: int, body: AdvanceRequest):
+    def preview(sid: int, body: AdvanceRequest, context_length: int = Query(32768, ge=2048)):
         saved = repo.get_save(sid)
         snapshot = repo.get_snapshot(sid)
         from backend.runtime_v3.repository import advance_receipt_reader
@@ -32,15 +33,19 @@ def install(app, repo, credentials, public_job):
                     repo, snapshot.get("history_head")
                 ),
                 "_milestone_query": reader(repo, snapshot.get("history_head")),
-            }, version=EXTRACTION_VERSION,
+            }, version=EXTRACTION_VERSION, visits=(snapshot.get("last_long_term_advance") or {}).get("visits", {}),
         )
+        periods, estimate = period_budget(snapshot, p.start, p.actual_target,
+                                          {"context_length": context_length})
         return dict(
+            estimated_calls=estimate, estimated_periods=periods, event_mode=body.event_mode,
             revision=saved["revision"],
             requested_target=p.requested_target,
             actual_target=p.actual_target,
             label=calendar_label(snapshot["world_state"], p.actual_target),
             candidate_count=len(p.candidates),
-            **public_advance_choices(p.interruption, [asdict(c) for c in p.candidates if c.requires_player]),
+            **public_advance_choices(p.interruption, [asdict(c) for c in p.candidates if c.requires_player],
+                                     state=snapshot["world_state"] if EXTRACTION_VERSION >= 10 else None),
         )
 
     @app.post("/api/saves/{sid}/long-term")
@@ -56,6 +61,6 @@ def install(app, repo, credentials, public_job):
             "",
             "long_term",
             settings,
-            api_key=credentials.resolve(body.config.provider, body.key()),
+            api_key=credentials.resolve(body.config.provider, body.key()) if body.request.max_llm_calls != 0 else None,
         )
         return public_job(jid)

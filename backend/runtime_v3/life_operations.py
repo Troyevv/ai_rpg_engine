@@ -114,15 +114,15 @@ def consolidate_experience(records, state, turn_id, namespace):
         cid = row['actor_id']
         actor = state['characters'].get(cid, {})
         profile = actor.get('personality') or {}
-        recent = {entry['source_turn']:entry['id'] for entry in profile.get('evidence', {}).values()
-                  if entry.get('theme')==theme and entry['source_turn'] != turn_id}
+        recent = {entry.get('source_period') or entry['source_turn']:entry['id'] for entry in profile.get('evidence', {}).values()
+                  if entry.get('theme')==theme and (entry.get('source_period') or entry['source_turn'] != turn_id)}
         if len(recent)<2:
             continue
         reference = row.setdefault('id', identity('experience', namespace, turn_id, cid, row['meaning']))
         field = change['field']
         item_id = identity('profile', cid, theme, field)
         values = field == 'value'
-        old = (actor.get('values', {}) if values else profile.get('items', {})).get(item_id)
+        old = ((actor.get('values') or {}) if values else profile.get('items', {})).get(item_id)
         if old and old.get('text') == change['text']:
             continue
         op = dict(item_id=item_id, text=change['text'], operation='refine' if old else 'establish')

@@ -124,6 +124,9 @@ def project_schema(schema, *, version=6, camera_mode=None):
         if section in props:props[section]['maxItems']=limit
     # Existing NPC review accepts partial cards and marks them pending_review.
     promotion=props['promotions']['items']
+    if version >= 11:
+        promotion['properties']['portrait_form'] = dict(type='string', enum=['human', 'neutral'],
+            description='Графическая форма нового NPC: human только для установленного человеческого облика, neutral для иного.')
     promotion['properties']['fields'].pop('required', None)
     promotion['required']=[key for key in promotion.get('required',[]) if key!='character']
     for section in ('possession_deltas','appearance_deltas','development_evidence'):

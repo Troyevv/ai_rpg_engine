@@ -121,10 +121,10 @@ def apply_values(resolver, raw, events):
                 sources.append(entry)
             else:
                 sources=list({r['source_event_id']:r for r in sources}.values())
-                if len({r['source_turn'] for r in sources if not external or r['player_owned']})>=3:
+                if len({r.get('source_period') or r['source_turn'] for r in sources if not external or r['player_owned']})>=3:
                     pass
                 else: sources=[]
-            if len(sources)!=len(set(change['evidence_ids'])) or len({s['source_turn'] for s in sources if not external or s['player_owned']})<3:
+            if len(sources)!=len(set(change['evidence_ids'])) or len({s.get('source_period') or s['source_turn'] for s in sources if not external or s['player_owned']})<3:
                 reject('Недостаточно независимого опыта/добровольных выборов.','value_evidence_insufficient');continue
         ids=sorted(r['id'] for r in sources)
         if old and old['source_ids']==ids:

@@ -1,0 +1,151 @@
+"""LTA orchestration. Every period goes through the same calendar, context and Resolver."""
+from copy import deepcopy
+from math import ceil
+
+from backend.runtime_v3.commitments import temporal_boundaries
+from backend.runtime_v3.long_term import _run_period, destination, period_budget, plan
+from backend.runtime_v3.models import WorldHistoryV3, identity
+
+
+def select_group(projection, visits, considered):
+    eligible = [c for c in projection.candidates if not c.requires_player
+                and any(projection.relevance[cid] != 'archived' for cid in c.actor_ids)]
+    if not eligible:
+        return []
+    def priority(c):
+        due = c.kind in ('scheduled', 'birth') and c.id not in considered
+        return (not due, c.minute if due else 0,
+                min(visits.get(cid, 0) for cid in c.actor_ids), c.id in considered,
+                -c.score, c.id)
+    first = min(eligible, key=priority)
+    # Related causes share one POV and one pair of calls. Do not mix private
+    # circumstances of unrelated NPCs to pack more actors into a prompt.
+    related = [c for c in sorted(eligible, key=priority)
+               if c.actor_ids == first.actor_ids and c.minute == first.minute]
+    return related[:8]
+
+
+def advance(snapshot, request, *, generate, config, history, cancelled, on_candidate,
+            checkpoint, recovered, spent):
+    state = snapshot['world_state']
+    now = state['meta']['world_time']
+    target = destination(snapshot, request)
+    count, estimate = period_budget(snapshot, now, target, config)
+    limit = config.get('_lta_auto_cap', estimate) if request.max_llm_calls is None else request.max_llm_calls
+    prior = snapshot.get('last_long_term_advance') or {}
+    execution = request.resume_id or config.get('_advance_id') or identity(
+        'advance-execution', snapshot.get('history_head'), now, state['meta']['turn_id'], request.model_dump())
+    continuing = bool(request.resume_id)
+    previous_coverage = prior.get('coverage', {}) if continuing else {}
+    origin = prior['start'] if continuing else now
+    span = prior['period_span'] if continuing else max(1, ceil((target - now) / max(1, count)))
+    turn = state['meta']['turn_id'] + 1
+    result = deepcopy(snapshot)
+    report = dict(execution_id=execution, start=origin, requested_target=target, actual_target=now,
+                  request=prior['request'] if continuing else request.model_dump(exclude={'resume_id'}),
+                  delegation=dict(mode='player_controlled', actor_id=state['camera']['controlled_actor_id'],
+                                  start=origin, end=target), turn_id=turn,
+                  period_span=span, period_offset=prior['period_offset']+len(prior['periods']) if continuing else 0,
+                  periods=[], visits=dict(prior.get('visits', {})), considered=list(prior['considered']) if continuing else [],
+                  max_llm_calls=limit, estimated_calls=estimate, llm_calls=0, interruption=None,
+                  decisions=[], accepted=[], quiet=[], unresolved=[], diagnostics=[])
+    if recovered:
+        result, report = recovered['snapshot'], recovered['report']
+        limit = report['max_llm_calls']
+    report['llm_calls'] = max(spent, report['llm_calls'])
+    batch = WorldHistoryV3().to_dict()
+    history = dict(history or {})
+    while report['actual_target'] < target and not report['interruption']:
+        if cancelled and cancelled.is_set():
+            return None
+        start = report['actual_target']
+        end = target if limit == 0 else min(start + span, target)
+        if limit:
+            end = min([end, *(b['due_minute'] for b in temporal_boundaries(result['world_state'])
+                               if start < b['due_minute'] < end)])
+        projection = plan(result, request, history, version=config.get('_extraction_contract', 11),
+                          until=end, visits=report['visits'])
+        group = select_group(projection, report['visits'], report['considered'])
+        remaining = limit - report['llm_calls']
+        if group and limit and remaining < 2 and projection.actual_target > start:
+            report['stop_reason'] = 'budget'
+            report['unresolved'].extend(dict(id=c.id, reason='budget') for c in group)
+            break
+        if group and limit and start < group[0].minute < projection.actual_target:
+            # At a dated event, replan immediately. It may create an earlier due
+            # process or unlock a dependency anywhere in the remaining interval.
+            projection.actual_target = group[0].minute
+            projection.interruption = None
+        period_id = identity('advance-period', execution, start, projection.actual_target)
+        group_ids = [c.id for c in group] if limit and generate else []
+        # The period planner selects opportunities. Unselected alternatives are
+        # not failed events or obligations, and must not inflate History.
+        selected_ids = {c.id for c in group}
+        projection.candidates = [
+            c for c in projection.candidates
+            if c.id in selected_ids or (c.requires_player and c.minute <= projection.actual_target)
+        ]
+        output = _run_period(result, request.model_copy(update={'max_llm_calls': max(0, remaining)}),
+                             generate=generate, config=config, history=history, cancelled=cancelled,
+                             on_candidate=on_candidate, projection=projection, turn_id=turn,
+                             period_id=period_id, selected_group=group if group_ids else [])
+        if output is None:
+            return None
+        result, changes, period = output
+        considered = sorted({cid for c in group for cid in c.actor_ids}) if group_ids else []
+        for cid in considered:
+            report['visits'][cid] = report['visits'].get(cid, 0) + 1
+        report['considered'] = list(dict.fromkeys([*report['considered'], *group_ids]))
+        receipt = dict(id=period_id, start=start, end=period['actual_target'], actor_ids=considered,
+                       candidate_ids=group_ids,
+                       accepted_candidate_ids=[cid for g in period['accepted'] for cid in g['candidate_ids']],
+                       event_ids=[e['id'] for e in changes['events']])
+        report['periods'].append(receipt)
+        changes['state_changes'].append(dict(kind='long_term_period', turn_id=turn, execution_id=execution, **receipt))
+        for key in ('accepted', 'quiet', 'unresolved', 'diagnostics'):
+            report[key].extend(period[key])
+        report['actual_target'] = period['actual_target']
+        report['decisions'] = period['decisions']
+        report['interruption'] = period['interruption']
+        report['llm_calls'] += period['llm_calls']
+        if checkpoint:
+            # SQLite binds the next read to the just-accepted private History
+            # head. The player's save/variant still publishes in one transaction.
+            history = checkpoint(result, report, changes)
+        else:
+            for section, rows in changes.items():
+                batch[section].extend(rows)
+                history[section] = [*history.get(section, []), *rows]
+    result['world_state']['meta']['turn_id'] = turn
+    report['resumable'] = report['actual_target'] < target and not report['interruption']
+    report['coverage'] = dict(accepted_groups=len(report['accepted']), quiet_groups=len(report['quiet']),
+                              rejected_causes=sum(r['reason']=='rejected' for r in report['unresolved']),
+                              budget_unattempted=sum(r['reason']=='budget' for r in report['unresolved']))
+    for key in ('accepted_groups', 'quiet_groups', 'rejected_causes'):
+        report['coverage'][key] += previous_coverage.get(key, 0)
+    report['previous_calls'] = prior.get('previous_calls', 0) + prior['llm_calls'] if continuing else 0
+    if not limit:
+        report['status'] = 'calendar_only'
+    elif report['resumable'] or report['coverage']['rejected_causes'] or any(
+            row['reason'] != 'player_decision' for row in report['unresolved']):
+        report['status'] = 'incomplete'
+    elif report['coverage']['accepted_groups']:
+        report['status'] = 'developed'
+    elif report['coverage']['quiet_groups']:
+        report['status'] = 'quiet'
+    else:
+        report['status'] = 'calendar_only'
+
+    if report['actual_target'] == target and not report['interruption']:
+        if continuing and prior.get('pending_stages'):
+            report['pending_stages'] = list(prior['pending_stages'])
+        elif limit:
+            phone = result['world_state']['meta']['communication']
+            report['pending_stages'] = ['arrival']
+            if phone.get('presentation') == 'phone' and phone.get('social'):
+                report['pending_stages'].insert(0, 'social_activity')
+    result['last_long_term_advance'] = report
+    result.pop('last_time_skip', None)
+    batch['state_changes'].append(dict(kind='long_term_advance', turn_id=turn, minute=report['actual_target'],
+                                       before=now, after=report['actual_target'], report=deepcopy(report)))
+    return result, batch, report

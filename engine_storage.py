@@ -183,6 +183,10 @@ class EngineStorage:
                             else:
                                 config.pop(key,None)
                         request = db.execute("SELECT diagnostics_json FROM llm_requests WHERE job_id=? AND stage='narrative' AND status='complete' ORDER BY rowid DESC LIMIT 1",(v['job_id'],)).fetchone()
+                        if last['kind'] == 'long_term':
+                            for key in ('_lta_contract', '_advance_id', '_lta_auto_cap', 'long_term_advance'):
+                                if key in pinned:
+                                    config[key] = pinned[key]
                         if request:
                             config['_recorded_budget'] = json.loads(request[0]).get('budget_plan')
                         config['_extraction_contract'] = json.loads(original[0]).get('_extraction_contract', 1)
@@ -208,8 +212,14 @@ class EngineStorage:
             if not json.loads(before)['world_state']['characters']:
                 raise ValueError('В старом сохранении нет персонажей. Сначала подготовь мир для игры.')
             if kind == 'long_term':
-                from backend.runtime_v3.long_term import plan
-                plan(before_snapshot, config.get('long_term_advance', {}), version=config['_extraction_contract'])
+                if replaces is None and config['_extraction_contract'] >= 10:
+                    config['_lta_contract'] = 2
+                    config['_advance_id'] = uuid.uuid4().hex
+                from backend.runtime_v3.long_term import plan, period_budget
+                request = config.get('long_term_advance', {})
+                preview = plan(before_snapshot, request, version=config['_extraction_contract'])
+                if replaces is None and config.get('_lta_contract') == 2 and request.get('max_llm_calls') is None:
+                    _, config['_lta_auto_cap'] = period_budget(before_snapshot, preview.start, preview.actual_target, config)
             if kind == 'communication':
                 from backend.runtime_v3.communication import validate
                 validate(before_snapshot, config.get('communication', {}))
@@ -249,7 +259,7 @@ class EngineStorage:
             db.execute('UPDATE game_jobs SET pov_actor_id=? WHERE id=?',(None if kind=='background' else config.get('actor_id') if kind=='pov' else controlled(json.loads(before)),job_id))
             if recovery is not None:
                 db.execute("UPDATE game_jobs SET narrative=?,narrative_complete=1,status='extracting' WHERE id=?", (recovery['narrative'],job_id))
-            if kind == 'communication':
+            if kind == 'communication' or kind == 'long_term' and config.get('_lta_contract') == 2:
                 db.execute('UPDATE game_jobs SET narrative_complete=1 WHERE id=?',(job_id,))
         return job_id
 
@@ -342,7 +352,7 @@ class EngineStorage:
                        ('model','provider','budget_mode','context_length','max_tokens','update_tokens','thinking')):
                     settings.pop('_recorded_budget',None)
                     settings.pop('_budget_snapshot',None)
-                settings.update({k:v for k,v in config.items() if k not in ('target_turn_id','rollback_following','expected_revision','_prompts','_extraction_contract','_extraction_transport','actor_id','source_turn_id','source_node_id','communication','remote_command')})
+                settings.update({k:v for k,v in config.items() if k not in ('target_turn_id','rollback_following','expected_revision','_prompts','_extraction_contract','_extraction_transport','actor_id','source_turn_id','source_node_id','communication','remote_command','long_term_advance','_lta_contract','_advance_id')})
             if settings.get('_extraction_contract',1) >= 6 and previous_provider != (settings.get('provider','local'),settings.get('model')):
                 from backend.services.structured_extraction import transport
                 settings['_extraction_transport'] = transport(settings)
@@ -603,6 +613,8 @@ class EngineStorage:
                               choices=shape(choices))
                 db.execute("UPDATE game_jobs SET config_json=json_set(config_json,'$._published_scene',json(?)) WHERE id=?",
                            (json.dumps(marker), job_id))
+            if job['kind'] == 'long_term':
+                db.execute('UPDATE game_jobs SET lta_checkpoint_json=NULL WHERE id=?',(job_id,))
             self._archive_memory(db, job['save_id'], state)
             db.execute("UPDATE saves SET state_json=?,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?", (after, job['save_id']))
             db.execute("UPDATE game_jobs SET status=?,error='',timing_json=? WHERE id=?",

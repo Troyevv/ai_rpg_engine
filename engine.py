@@ -51,19 +51,25 @@ def check_config(config):
             raise ValueError('Некорректные параметры модели.')
 
 
+def calendar_only_lta(kind, config):
+    return kind == 'long_term' and config.get('long_term_advance', {}).get('max_llm_calls') == 0
+
+
 def submit(storage, save_id, user_text='', kind='turn', config=None, api_key=None):
     config = config or {}
     check_config(config)
-    if config.get('provider') == 'deepseek' and kind != 'regenerate':
+    if (config.get('provider') == 'deepseek' and kind != 'regenerate'
+            and not calendar_only_lta(kind, config)):
         api_key = deepseek_key(api_key)
     from engine_storage import ExistingJob
     try:
         job_id = storage.begin_job(save_id, user_text, kind, config)
     except ExistingJob as existing:
         return existing.job_id
-    effective = json.loads(storage.get_job(job_id)['config_json'])
+    job = storage.get_job(job_id)
+    effective = json.loads(job['config_json'])
     provider = effective.get('provider','local')
-    if provider != config.get('provider','local'):
+    if provider != config.get('provider','local') and not calendar_only_lta(job['kind'], effective):
         from backend.services.credentials import Credentials
         api_key = Credentials(storage).resolve(provider)
     if provider != 'local' and api_key:
@@ -80,7 +86,9 @@ def retry(storage, job_id, config, api_key=None, *, correct_chronology=False, re
     if live(job_id):
         raise ValueError('Предыдущий запрос ещё останавливается. Подожди немного.')
     if config.get('provider') == 'deepseek':
-        api_key = deepseek_key(api_key)
+        job = storage.get_job(job_id)
+        if not calendar_only_lta(job['kind'], json.loads(job['config_json'])):
+            api_key = deepseek_key(api_key)
     if correct_chronology:
         # Correction inherits the original effective model/config; a UI settings
         # change cannot silently turn it into a different experiment.
@@ -155,7 +163,7 @@ def run_job(path, job_id, handle):
                     from backend.services.communication import execute
                 else:
                     from backend.services.long_term_advance import execute
-                if job['kind']=='communication' or config['long_term_advance'].get('max_llm_calls') != 0:
+                if not calendar_only_lta(job['kind'], config):
                     config = prepare_job()
                 execute(storage, job, handle, chat_stream, config)
                 return

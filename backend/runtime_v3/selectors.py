@@ -7,7 +7,7 @@ from backend.runtime_v3.calendar import calendar_label, current_time, nearby_cal
 from backend.runtime_v3.lifecycle import active_texts
 
 
-def public_advance_choices(interruption, decisions):
+def public_advance_choices(interruption, decisions, *, state=None):
     """The preview and committed game view must have the same disclosure boundary."""
     if interruption and interruption.get('kind') == 'pregnancy_due':
         interruption = dict(kind='scene', minute=interruption['minute'])
@@ -17,6 +17,18 @@ def public_advance_choices(interruption, decisions):
             # The raw candidate includes canonical parents even when the POV knows none.
             decision = dict(id=decision['id'], kind='scene', domains=[],
                             context='Можно остаться наблюдать, помочь или не вмешиваться.')
+        elif state is not None:
+            # Candidate.context can be the GM-only rationale for a role or thread.
+            # The player receives only the owned decision or a visible appointment.
+            context = 'Есть возможность для решения героя.'
+            if decision['kind'] == 'scheduled':
+                from backend.runtime_v3.remote import visible_commitments
+                observer = state['camera']['pov_actor_id'] or state['camera']['controlled_actor_id']
+                row = visible_commitments(state, observer).get(decision['source_id'])
+                if not row:
+                    continue
+                context = row['description']
+            decision = dict(id=decision['id'], kind=decision['kind'], context=context, domains=decision.get('domains', []))
         result.append(decision)
     return dict(interruption=interruption, decisions=result)
 
@@ -239,7 +251,30 @@ def ui_view(snapshot, history=None):
     result['last_long_term_advance'] = ({k: deepcopy(report[k]) for k in ('start','requested_target','actual_target','interruption','llm_calls','max_llm_calls','decisions','accepted','unresolved','status','coverage') if k in report} if report else None)
     visible_report = result['last_long_term_advance']
     if visible_report:
-        visible_report.update(public_advance_choices(visible_report.get('interruption'), visible_report.get('decisions', [])))
+        visible_report.update(public_advance_choices(visible_report.get('interruption'), visible_report.get('decisions', []),
+                                                   state=state if report.get('execution_id') else None))
+        if report.get('execution_id'):
+            # Off-camera prose and diagnostic source IDs are GM history. A later
+            # disclosure of one fact does not authorize the whole scene summary.
+            observer = camera['pov_actor_id'] or camera['controlled_actor_id']
+            from backend.runtime_v3.secrets import visible_fact_ids
+            known = visible_fact_ids(state)
+            events = {e['id']: e for e in history.get('events', [])}
+            visible_report['accepted'] = [
+                dict(summaries=[events[eid]['text'] for eid in visible])
+                for group in report['accepted']
+                if (visible := [eid for eid in group['event_ids'] if eid in events
+                                and observer in events[eid].get('witnesses', [])
+                                and set(events[eid].get('fact_ids', [])) <= known])]
+            visible_report['unresolved'] = [dict(reason=row['reason']) for row in visible_report['unresolved']]
+            visible_report['event_mode'] = report['request']['event_mode']
+            visible_report['total_calls'] = report.get('previous_calls', 0) + report['llm_calls']
+            visible_report['next_stage'] = next(iter(report.get('pending_stages', [])), None)
+            visible_report['stop_reason'] = report.get('stop_reason')
+            visible_report['period_count'] = report['period_offset'] + len(report['periods'])
+            if (report['resumable'] and report['actual_target'] == now and report['turn_id'] == state['meta']['turn_id']
+                    and report['delegation']['actor_id'] == camera['controlled_actor_id']):
+                visible_report['continuation'] = dict(report['request'], resume_id=report['execution_id'])
     result['last_time_skip']=deepcopy(snapshot.get('last_time_skip'))
     from backend.runtime_v3.notifications import notifications
     result['notifications']=notifications(state, history)

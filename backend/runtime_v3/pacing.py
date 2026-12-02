@@ -50,7 +50,15 @@ def development_sources(state, scope, read, history=None):
     return sorted(result,key=lambda row:(-row['minute'],row['id']))[:6]
 
 
-def evaluate(state, scope, *, long_term=False):
+PERIOD_DIRECTIONS = {
+    'predictable': 'плавное продолжение сложившихся обстоятельств',
+    'balanced': 'естественное развитие с уместными неожиданностями',
+    'unpredictable': 'ищи неожиданные, причинно обоснованные возможности и знакомства',
+    'fateful': 'рассмотри крупные жизненные перемены, если у них есть основания',
+}
+
+
+def evaluate(state, scope, *, long_term=False, event_mode=None, focus=(), visits=None):
     pacing, risk = profiles(state)
     now = state['meta']['world_time']
     recent = state['meta'].get('pacing_recent', [])
@@ -116,7 +124,26 @@ def evaluate(state, scope, *, long_term=False):
             add('life_opportunity','scheduled_events',row,.45+.3*pacing['intensity'],row['description'],row['character_ids'])
     for source in sources:
         add('life_opportunity','milestones',source,.55*source['freshness']+.3*pacing['intensity'],source['summary'],source['actor_ids'])
-    candidates.sort(key=lambda row:(-row['relevance'],row['id']))
+    if event_mode:
+        for cid in focus:
+            add('life_opportunity', 'characters', state['characters'][cid],
+                .45 + .3 * pacing['intensity'], PERIOD_DIRECTIONS[event_mode], [cid])
+        # Ordering only among eligible proposals. Never override risk, cooldown or caps.
+        def preference(row):
+            if event_mode == 'predictable':
+                return row['family'] != 'existing_thread'
+            if event_mode == 'unpredictable':
+                return row['source_kind'] not in ('characters', 'residences')
+            if event_mode == 'fateful':
+                return row['family'] != 'external_disruption' and row['source_kind'] not in ('roles', 'objective_relations')
+            return False
+    # A rotating cast shares the existing Director candidate budget.
+    def rank(row):
+        return (min((visits.get(cid, 0) for cid in row['actor_ids']), default=0) if visits else 0,
+                preference(row) if event_mode else False,
+                min((focus.index(cid) for cid in row['actor_ids'] if cid in focus), default=len(focus)),
+                -row['relevance'], row['id'])
+    candidates.sort(key=rank)
     # Bound projection and the number of semantic proposals independently.
     candidates=candidates[:24]
     selected=[]
@@ -127,7 +154,7 @@ def evaluate(state, scope, *, long_term=False):
     main=state['meta'].get('current_protagonist_id')
     linked=[tid for tid in scope.thread_ids if main and main in (
         state['threads'][tid]['character_ids']+state['threads'][tid].get('stakes_for',[]))]
-    return dict(profile=pacing,risk=risk,outcome=dict(preference=state['meta'].get('outcome_preference','natural'),
+    return dict(**({'event_mode':event_mode,'period_direction':PERIOD_DIRECTIONS[event_mode]} if event_mode else {}), profile=pacing,risk=risk,outcome=dict(preference=state['meta'].get('outcome_preference','natural'),
         protagonist_id=main,linked_thread_ids=linked,guarantee='available_path_not_forced_result'),
         pressure=pressure,elapsed_signal=round(elapsed_signal,4),quiet=quiet,active_threads=active,selected_ids=selected,candidates=candidates,
         budget=dict(candidates=pacing['candidate_budget'],extra_llm_calls=0,used_extra_llm_calls=0),

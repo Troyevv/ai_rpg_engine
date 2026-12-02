@@ -1,6 +1,42 @@
-# Long-term Advance (#43)
+# Long-term Advance
 
-## Architecture
+## Sequential periods (LTA 01, #294)
+
+New Narrative jobs record LTA contract 2 alongside the Extraction contract. The
+request accepts weeks, months or years, a reason, an optional call ceiling
+(0–64), and an event mode (`predictable`, `balanced`, `unpredictable`, or
+`fateful`). The default is balanced. Pacing ranks eligible opportunities using
+that direction, canonical ties and previous consideration. The same risk policy
+and player-controlled agency apply in every mode.
+
+The preview estimates a bounded number of shared periods from calendar months,
+cast size, due processes and model context capacity. Each period uses the
+existing background Narrative and Extraction/10–11 Resolver. Due dates and
+accepted changes can introduce earlier boundaries. Later requests use the new
+History head, profiles, roles, relationships and Knowledge. Independent valid
+changes survive local rejection. A quiet period requires no invented outcome.
+
+Known-date age updates use `life_period()` and `visual_age()` at LTA boundaries.
+An automatic human descriptor changes stage and visual age on a category
+crossing. Its seed, style and individual features persist. Manual ages, uploaded
+assets and absent portraits keep their own presentation. Personality and values
+use accepted experience, including evidence from distinct periods of one turn.
+
+Each period writes a private History node and a revision- and attempt-fenced
+checkpoint on the existing job. The save publishes the selected head atomically.
+A worker retry starts at its checkpoint with the job's already-spent calls.
+When a positive ceiling runs out, the player can authorize another bounded
+job from the selected snapshot with its continuation ID. This retains the
+original destination, direction and execution ID. An explicit zero runs the
+calendar and objective processes. Phone activity and the player-facing arrival
+use the same ceiling. A continuation at the destination can finish a pending
+stage without replaying the intervening years. The historical variant owns its
+own before/after snapshots and History head.
+
+Tests: `tests/test_sequential_long_term.py`, `tests/test_long_term_advance.py`,
+`tests/test_portrait_visual_age.py` and `frontend/e2e/long-term.spec.ts`.
+
+## Recorded #43 contract
 
 `long_term.plan` produces a disposable deterministic projection over canonical
 v3 state and ContextScope. `long_term.run` resolves a bounded number of groups,

@@ -45,6 +45,8 @@ def inspect_choices(db, save_id, turn_id, variant):
     recovery = config.get('_narrative_recovery') or {}
     job_id = recovery.get('source_job_id') or turn['job_id']
     stage = 'long_term_narrative' if turn['kind'] == 'long_term' else 'narrative'
+    if turn['kind'] == 'long_term' and config.get('_lta_contract') == 2:
+        stage = 'long_term_arrival'
     receipt = db.execute("""SELECT response_text,context_json,diagnostics_json FROM llm_requests
         WHERE job_id=? AND save_id=? AND stage=? AND status='complete' ORDER BY rowid DESC LIMIT 1""",
                          (job_id, save_id, stage)).fetchone()
@@ -54,13 +56,13 @@ def inspect_choices(db, save_id, turn_id, variant):
     wire_format = None
     contract = None
     generating_build = None
-    if stage == 'narrative':
+    if stage in ('narrative', 'long_term_arrival'):
         contract = narrative_frame.contract_id(messages)
     if receipt:
         diagnostics = json.loads(receipt['diagnostics_json'] or '{}')
         generating_build = diagnostics.get('backend_build')
         raw = receipt['response_text']
-        if raw and stage == 'narrative':
+        if raw and stage in ('narrative', 'long_term_arrival'):
             decoded = narrative_frame.read(raw, complete=True)
             if decoded:
                 raw_rows = decoded[1].get('actions')

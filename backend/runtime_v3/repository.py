@@ -177,9 +177,13 @@ def advance_receipt_reader(storage, head):
                 JOIN lineage l ON h.id=l.id WHERE h.parent_id IS NOT NULL)
                 SELECT DISTINCT c.value FROM lineage l JOIN world_history_v3 h ON h.id=l.id,
                 json_each(h.payload_json,'$.state_changes') change,
-                json_each(change.value,'$.report.accepted') accepted,
+                json_each(CASE json_extract(change.value,'$.kind')
+                    WHEN 'long_term_advance' THEN json_extract(change.value,'$.report.accepted')
+                    WHEN 'long_term_period' THEN json_array(json_object(
+                        'candidate_ids',json_extract(change.value,'$.accepted_candidate_ids')))
+                    END) accepted,
                 json_each(accepted.value,'$.candidate_ids') c
-                WHERE json_extract(change.value,'$.kind')='long_term_advance'
+                WHERE json_extract(change.value,'$.kind') IN ('long_term_advance','long_term_period')
                   AND c.value IN (SELECT value FROM json_each(?)) LIMIT 64''',
                 (head,json.dumps(ids))).fetchall()
         return {row[0] for row in rows}
