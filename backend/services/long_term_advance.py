@@ -187,8 +187,9 @@ def execute(storage, job, handle, chat_stream, config):
         if not ((recovered or {}).get('final') or {}).get('complete'):
             report['llm_calls'] = max(report['llm_calls'], spent)
             save_stages()
-            progress('chapter', report)
-            arrival_history = read_at(after)
+            if 'arrival' in report.get('pending_stages', []):
+                progress('chapter', report)
+            arrival_history = read_at(after) if report.get('pending_stages') else history
             pinned = next((f for f in reversed(captured) if report.get('chapter_contract') and f['stage'] == 'long_term_arrival'), None)
             if pinned and recovered and 'arrival' in report.get('pending_stages', []):
                 # The worker may have died after the durable provider receipt and

@@ -263,12 +263,26 @@ def test_three_year_recovery_with_off_topic_scene_and_bad_extraction(tmp_path, m
         else:
             yield source
     monkeypatch.setattr(engine,'chat_stream',provider)
+    from backend.repositories.runtime import RuntimeStorage
+    publish = RuntimeStorage.save_lta_progress
+    progress = []
+
+    def observe(storage, job, snapshot):
+        publish(storage, job, snapshot)
+        progress.append(dict(snapshot))
+
+    monkeypatch.setattr(RuntimeStorage, 'save_lta_progress', observe)
     def play(request):
         jid=repo.begin_job(sid,'','long_term',dict(GAME,long_term_advance=request))
         engine.run_job(repo.path,jid,engine.Worker())
         assert repo.get_job(jid)['status']=='saved',repo.get_job(jid)['error']
         return jid
     play(dict(amount=3,unit='years',autonomy='full',wish_mode='authored',wishes=WISH,max_llm_calls=2))
+    seen = [p['stage'] for p in progress]
+    assert seen[-1] == 'budget' and 'chapter' not in seen and 'scene' not in seen
+    assert progress[-1]['calls'] == 2
+    assert all(a['sequence'] < b['sequence'] for a, b in zip(progress, progress[1:]))
+    progress.clear()
     repo=Repository(repo.path)
     partial=repo.get_snapshot(sid)['last_long_term_advance']
     assert partial['actual_target'] < partial['requested_target']
@@ -278,6 +292,11 @@ def test_three_year_recovery_with_off_topic_scene_and_bad_extraction(tmp_path, m
     resume=repo.get_save(sid)['state']['last_long_term_advance']['continuation']
     jid=play(dict(resume,max_llm_calls=32))
     assert damaged and repaired
+    seen = [p['stage'] for p in progress]
+    assert seen.count('authored') >= 2 and seen.count('extract') >= 2
+    assert 'validate' in seen and seen.count('repair') == 1
+    assert seen.index('chapter') < seen.index('scene') < seen.index('chronicle') < seen.index('complete')
+    assert progress[-1]['confirmed'] == 2 and progress[-1]['minute'] == progress[-1]['target']
     repo=Repository(repo.path)
     new=repo.get_snapshot(sid)
     report=new['last_long_term_advance']
