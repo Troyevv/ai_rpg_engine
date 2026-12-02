@@ -34,12 +34,59 @@ def execute(storage, job, handle, chat_stream, config):
 
     spent = counted_calls() if sequential else 0
 
+    from time import time
+    public = dict(config.get('_lta_progress') or {})
+    public.setdefault('started', time())
+    public.setdefault('visible_changes', 0)
+    public.setdefault('confirmed', 0)
+
+    previous = before.get('last_long_term_advance') or {}
+    if not recovered and config['long_term_advance'].get('resume_id') and previous:
+        from backend.repositories.advance_chronicle import project
+        with storage.connect() as db:
+            last_view = project(db, job['save_id'], before, before)
+        public.update(visible_changes=len(last_view['timeline']),
+                      confirmed=sum(w['status'] == 'fulfilled' for w in last_view.get('wishes', [])))
+    prior_calls = previous.get('previous_calls', 0) + previous.get('llm_calls', 0) if config['long_term_advance'].get('resume_id') else 0
+    public['previous_calls'] = prior_calls
+
+    def progress(stage, report=None, *, persist=True):
+        if not sequential:
+            return
+        public['stage'] = stage
+        public['calls'] = counted_calls()
+        public['sequence'] = public.get('sequence', 0) + 1
+        if report:
+            state = before['world_state']
+            # Only a durable checkpoint may move the calendar on this screen.
+            minute = report['actual_target'] if stage != 'commit' else public.get('minute', report['start'])
+            public.update(start=report['start'], target=report['requested_target'], minute=minute,
+                          start_label=calendar_label(state, report['start']), current_label=calendar_label(state, minute),
+                          target_label=calendar_label(state, report['requested_target']),
+                          limit=report['max_llm_calls'], period=report['period_offset']+len(report['periods'])+
+                          int(stage in ('threads','plan','authored','simulate','validate')),
+                          wishes=len(report.get('wish_threads', [])))
+        if persist:
+            storage.save_lta_progress(job, public)
+
+    progress('restore' if recovered else 'prepare', recovered['report'] if recovered else None)
+
     def checkpoint(snapshot, report, changes):
         report['llm_calls'] = counted_calls()
-        storage.save_lta_checkpoint(job, snapshot, report, captured, period_changes=changes)
+        from backend.repositories.advance_chronicle import project
+        with storage.connect() as db:
+            view = project(db, job['save_id'], before, dict(snapshot, last_long_term_advance=report), final=changes)
+        public['visible_changes'] = len(view['timeline'])
+        public['confirmed'] = sum(w['status'] == 'fulfilled' for w in view.get('wishes', []))
+        progress('saved_period', report, persist=False)
+        storage.save_lta_checkpoint(job, snapshot, report, captured, period_changes=changes, public_progress=public)
         return read_at(snapshot)
 
     def generate(stage, messages, limit, temperature, *, context_key, **extra):
+        stage_name = {'long_term_extraction':'extract','long_term_repair':'repair',
+                      'long_term_arrival':'scene','social_activity':'social'}.get(stage)
+        if stage_name:
+            progress(stage_name)
         # Only the root scene can reuse the original context unconditionally.
         # Later periods must see the regenerated branch's own accepted outcomes.
         if frames and stage == "long_term_narrative" and (not sequential or not captured):
@@ -59,7 +106,7 @@ def execute(storage, job, handle, chat_stream, config):
                 messages[:] = frame["messages"]
                 messages.selection = frame["selection"]
         if (stage == 'long_term_narrative' and config.get('provider') == 'deepseek'
-                and any('Верни JSON: scene — закрытая сцена этой группы' in m['content'] for m in messages)):
+                and any('Верни JSON: scene — закрытая сцена этой группы' in m['content'] or 'и wish_targets.' in m['content'] for m in messages)):
             extra['response_format'] = {'type':'json_object'}
         captured.append(
             dict(
@@ -109,7 +156,7 @@ def execute(storage, job, handle, chat_stream, config):
             history=history,
             cancelled=handle.cancelled,
             on_candidate=lambda messages,audit:storage.record_extraction_candidate(getattr(messages,'request_id',None),audit),
-            checkpoint=checkpoint if sequential else None, recovered=recovered, spent=spent,
+            checkpoint=checkpoint if sequential else None, recovered=recovered, spent=spent, progress=progress,
             recorded_groups=[f["context_key"] for f in frames if f["stage"]=="long_term_narrative"] if frames else None,
         )
         if output is None:
@@ -140,6 +187,7 @@ def execute(storage, job, handle, chat_stream, config):
         if not ((recovered or {}).get('final') or {}).get('complete'):
             report['llm_calls'] = max(report['llm_calls'], spent)
             save_stages()
+            progress('chapter', report)
             arrival_history = read_at(after)
             pinned = next((f for f in reversed(captured) if report.get('chapter_contract') and f['stage'] == 'long_term_arrival'), None)
             if pinned and recovered and 'arrival' in report.get('pending_stages', []):
@@ -183,8 +231,8 @@ def execute(storage, job, handle, chat_stream, config):
         text += "\nПереход остановлен. Продолжи обычным ходом: можно осмотреться, отреагировать или остаться в стороне."
     elif (report["interruption"] or {}).get("kind") == "hero_decision":
         from backend.runtime_v3.selectors import public_advance_choices
-        public = public_advance_choices(report['interruption'], report['decisions'], state=after['world_state'])
-        question = next(c['context'] for c in public['decisions'] if c['kind'] == 'hero_decision')
+        decision_view = public_advance_choices(report['interruption'], report['decisions'], state=after['world_state'])
+        question = next(c['context'] for c in decision_view['decisions'] if c['kind'] == 'hero_decision')
         text += "\n" + question + " Сделай обычный ход за героя."
     elif report["interruption"]:
         text += "\nПереход прерван: требуется решение игрока."
@@ -213,9 +261,14 @@ def execute(storage, job, handle, chat_stream, config):
     storage.job_progress(job["id"], "validating", narrative=text, complete=True)
     if not handle.cancelled.is_set():
         summary = {k:report[k] for k in ('start','requested_target','actual_target','status','llm_calls')} if sequential else report
+        progress('chronicle', report)
         from backend.repositories.advance_chronicle import project
         with storage.connect() as db:
             batch['advance_chronicle'] = project(db, job['save_id'], before, after, final=batch)
+        stage = ('decision' if report['interruption'] else 'scene_error' if report.get('stop_reason') == 'arrival_error'
+                 else 'error' if report.get('stop_reason') in ('story_review','provider_error')
+                 else 'budget' if report.get('resumable') or chapter_changes.get('retry_chapter') and not arrival else 'complete')
+        progress(stage, report)
         storage.commit_job(job['id'], after, choices, dict(long_term_advance=summary,
                            interpretation_warnings=warnings+social_warnings, **chapter_changes), history_batch=batch)
 
@@ -306,6 +359,10 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
                     decoded = (reply.strip(), {})
                 if not decoded or not decoded[0].strip() or (chapter and decoded[0] == reply and reply.lstrip().startswith('{')):
                     raise ValueError('Модель не вернула сцену прибытия.')
+                if chapter and config.get('_lta_recovery'):
+                    actions, _ = narrative_frame.menu(decoded[1], after['world_state'])
+                    if len(actions) != 6:
+                        raise ValueError('Для открытия главы нужны шесть доступных герою вариантов действий.')
                 if chapter:
                     title = decoded[1].get('chapter_title')
                     if not isinstance(title, str) or not title.isprintable() or not 1 <= len(title.strip()) <= 120:

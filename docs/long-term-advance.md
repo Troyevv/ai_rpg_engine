@@ -7,14 +7,15 @@ writes the opening scene, six proposed actions and `chapter_title`. It receives
 the accepted world, actual clock, current location and cast, POV-filtered
 history and Knowledge. The player input is empty. Delegation ends with the
 simulated interval. Choosing a card fills the ordinary composer, and submitting
-it starts an ordinary turn. A partial menu retains usable cards and the free
-composer. The selected variant records the menu diagnosis. Plain prose can
-also be played. A missing or invalid title displays «Новая глава».
+it starts an ordinary turn. New jobs validate all six distinct, POV-accessible
+actions before publishing a chapter. A missing scene or incomplete menu keeps
+the arrival checkpoint available for an explicit retry. Historical variants
+retain their original menus. A missing or invalid title displays «Новая глава».
 
 The first playable scene after a completed interval opens chapter II. The
 number belongs to the branch snapshot. A decision shows its actual stop date
-and keeps the current chapter. At the destination, «Создать сцену главы» or
-«Повторить только сцену» authorizes one arrival attempt. A failed arrival,
+and keeps the current chapter. At the destination, «Завершить переход» resumes the outstanding stages.
+«Повторить генерацию сцены» authorizes one arrival attempt after a scene error. A failed arrival,
 missing menu or calendar-only advance retains its final job checkpoint. A
 scene-only retry writes a sibling variant of the same turn from that checkpoint
 and uses the recorded arrival prompt when present. Its request count includes
@@ -51,11 +52,50 @@ role or scene step before recording progress. A visit alone cannot confirm
 a move. A shared household requires active residences at the same location
 for the named residents. A refusal can explain an obstacle when the POV witnessed it.
 The chronicle and opening scene project accepted evidence through Knowledge.
-Older jobs retain their recorded planning behavior. This adds no model stage.
+New authored periods focus on one line and retain earlier confirmed developments
+available to their viewpoint. Lines sharing participants keep player order across continuations. A confirmed
+obstacle or an explicit limit can release the next line. The existing author request can supply typed verification
+targets alongside the scene. Runtime compares these with accepted records even
+if Extraction drops the optional outcome annotation. Missing assent, a household
+member without an active home, or an unplayed decision cannot be filled by prose.
+
+One targeted Extraction repair per selected period may use remaining budget.
+It receives the original scene and validation diagnostics. A replacement must
+preserve independent accepted changes. After two periods without confirmed
+progress for a line, a resumable stop preserves the reached date. A transport
+failure stops at the last committed period. An explicit extension starts at
+that boundary. Authored mode and hero autonomy are separate settings. In
+natural mode the existing family decision boundary includes a new partner.
 
 The preview waits for a 300 ms pause in edits and keeps the last result
 while updating. Submission requires the preview for the current request and
 save revision.
+
+### Processing and recovery
+
+The existing job SSE stream sends ordered public snapshots. Accepted calendar
+minutes and visible counts are written with each period checkpoint. The client
+subscribes again on reload. Periods can split at a newly due event, so the
+display uses calendar progress and the current period number. A completed
+calendar can still have an outstanding scene. The local elapsed-time display
+does not drive backend stages. The public counts come from the same
+Knowledge-filtered projection as the chronicle.
+
+The automatic allocation includes two calls per estimated period, one arrival,
+an applicable phone stage and a bounded allowance for wish repairs. A smaller
+explicit cap can buy partial periods. It never expands automatically. On a
+saved partial interval the recovery card shows the actual date, stop reason,
+next operation and cap. An interrupted period and a failed arrival have
+different resume paths. The branch is locked against ordinary turns until
+completion, except at a player decision. Stopping an active job keeps its
+private checkpoints until retry or abandonment. Whole-transition rollback
+archives its published segments. No schema migration is needed.
+
+The chapter ruler integrates a smooth rise to peak velocity over the first
+quarter of its 6.5-second travel, holds that speed through the second quarter,
+and decelerates over the remaining half. The endpoint holds for one second.
+Directional blur affects the clipped ruler, and the particle playback rate
+follows its speed. The full sequence takes 12.4 seconds.
 
 ### Reproduce the acceptance run
 
@@ -65,8 +105,33 @@ Playwright Chromium installed, run from the repository root:
 ```sh
 python -m pytest -q tests/test_advance_wishes.py tests/test_chapter_opening.py tests/test_sequential_long_term.py tests/test_long_term_agency.py tests/test_long_term_advance.py tests/test_advance_chronicle.py
 npm --prefix frontend run build
-npm --prefix frontend run test:e2e -- advance-wishes.spec.ts chapter-transition.spec.ts long-term.spec.ts
+npm --prefix frontend run test:e2e -- advance-recovery.spec.ts advance-wishes.spec.ts chapter-transition.spec.ts long-term.spec.ts
 ```
+
+The recovery suite seeds 10 July 2026 at 21:06 and authorizes two calls for a
+three-year interval. It reloads while the local provider is gated, releases
+the provider, inspects the saved stop, adds budget via the card, opens the
+chapter on 10 July 2029 and plays the next turn. Both consent and the homes
+of all three residents are checked in the backend regression. The anonymized
+off-topic Extraction fixture is based on the supplied shift-closing example.
+The subsequent malformed or corrective replies are test cases. A second test kills a worker
+process just after SQLite commits the first period, runs the application's normal
+startup recovery and checks the period IDs and provider ledger after retry.
+The three-year simulation also runs under all twelve autonomy/event settings.
+Restricted autonomy stops at the player's relationship decision.
+
+In the supplied DeepSeek trace both wishes had four previous attempts and no
+confirmed receipts. Their cast lists included the intended characters. The
+effective instruction described the desired/open-ended mode and bundled both
+lines with an unrelated opportunity. The scene described a shift closing; the
+extracted character and thread updates supplied no partnership or housing
+changes. That period gives no evidence that the Resolver rejected either
+requested change. Earlier periods' Resolver diagnostics and the original UI
+submission were unavailable. The invalid home location in the regression is
+an independently reproducible rejection.
+
+[Graphite processing and recovery](manual_qa/lta-04/recovery-graphite.webp) ·
+[Parchment processing and recovery](manual_qa/lta-04/recovery-parchment.webp)
 
 The browser suites use SQLite and the local scripted author in
 `tests/e2e_server.py`. For a visible five-year transition, add

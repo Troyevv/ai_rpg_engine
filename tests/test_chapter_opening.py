@@ -47,11 +47,9 @@ def test_retry_chapter_as_variant_of_same_turn(tmp_path, monkeypatch, first_repl
                           max_llm_calls=0 if first_reply=='budget' else 48))
     changes = json.loads(source['changes_json'])
     assert changes['retry_chapter']
-    if first_reply in ('missing_menu', 'plain'):
-        assert changes['menu_available'] == 0
-        assert repo.get_snapshot(sid)['last_long_term_advance']['chapter'] == dict(number=2,title='Новая глава')
-    else:
-        assert 'chapter_number' not in changes
+    assert 'chapter_number' not in changes
+    if first_reply != 'budget':
+        assert repo.get_snapshot(sid)['last_long_term_advance']['pending_stages'] == ['arrival']
     save = repo.get_snapshot(sid)
     head = save['history_head']
     count = len(repo.list_turns(sid))

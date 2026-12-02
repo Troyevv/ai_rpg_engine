@@ -185,7 +185,7 @@ class EngineStorage:
                                 config.pop(key,None)
                         request = db.execute("SELECT diagnostics_json FROM llm_requests WHERE job_id=? AND stage='narrative' AND status='complete' ORDER BY rowid DESC LIMIT 1",(v['job_id'],)).fetchone()
                         if last['kind'] == 'long_term':
-                            for key in ('_lta_contract', '_wish_tracking', '_advance_id', '_lta_auto_cap', 'long_term_advance'):
+                            for key in ('_lta_contract', '_wish_tracking', '_lta_recovery', '_advance_id', '_lta_auto_cap', 'long_term_advance'):
                                 if key in pinned:
                                     config[key] = pinned[key]
                         if request:
@@ -226,6 +226,11 @@ class EngineStorage:
             from backend.runtime_v3.protagonist import initialize
             initialize(before_snapshot)
             before=json.dumps(before_snapshot,ensure_ascii=False)
+            prior = before_snapshot.get('last_long_term_advance') or {}
+            needs_chapter = prior.get('resumable') or (prior.get('status') == 'calendar_only' and not prior.get('chapter'))
+            if not replaces and prior.get('chapter_contract') and needs_chapter and not prior.get('interruption'):
+                if kind != 'long_term' or not (config.get('long_term_advance') or {}).get('resume_id'):
+                    raise ValueError('Продолжи незавершённый переход или откати его перед следующим действием.')
             validated_state = before_snapshot['world_state']
             if validated_state['meta'].get('protagonist_required') and replaces is None:
                 raise ValueError('Главный герой умер. Выбери нового главного героя, чтобы продолжить.')
@@ -236,6 +241,7 @@ class EngineStorage:
                 request = AdvanceRequest.model_validate(config.get('long_term_advance', {}))
                 if replaces is None and config['_extraction_contract'] >= 10:
                     config['_lta_contract'] = new_contract(before_snapshot, request, config['_extraction_contract'])
+                    config['_lta_recovery'] = config['_lta_contract'] == 4
                     config['_advance_id'] = uuid.uuid4().hex
                     if track_wishes(before_snapshot, request, config['_lta_contract']):
                         config['_wish_tracking'] = True

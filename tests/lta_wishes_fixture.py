@@ -30,7 +30,8 @@ def reply(stage, messages):
     if stage == 'long_term_arrival':
         changes = current['chapter_opening']['confirmed_period_changes']
         assert len(changes) == 4, changes
-        return json.dumps(dict(scene=SCENE, chapter_title='Второй ключ', actions=[]), ensure_ascii=False)
+        return json.dumps(dict(scene=SCENE, chapter_title='Второй ключ', actions=[dict(text=t,speech=None) for t in (
+            'Подойти к столу','Открыть окно','Достать чашки','Осмотреть ключ','Сесть рядом','Погладить Мёрф')]), ensure_ascii=False)
     direction = current['player_input']
     first = '"wish_id": "w1"' in direction
     second = '"wish_id": "w2"' in direction

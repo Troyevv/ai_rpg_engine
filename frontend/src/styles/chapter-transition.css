@@ -50,7 +50,10 @@
 .chapter-dust b {display:block;width:100%;height:100%;border-radius:50%;background:var(--accent);transform:scaleX(var(--stretch,1))}
 .chapter-screen[data-phase=out] .chapter-dust {opacity:0}
 @keyframes chapter-enter {from{opacity:0}to{opacity:1}}
-@keyframes chapter-float {0%{transform:translate(0,40px);opacity:0}40%{opacity:var(--alpha)}100%{transform:translate(20px,-90px);opacity:0}}
+.chapter-endpoint {position:absolute;height:26px;border-left:1px solid var(--accent)}
+/* Filter the clipped viewport once, independently of strip length. */
+.chapter-screen[data-cruising=true] .chapter-window {filter:url(#chapter-speed-blur)}
+@keyframes chapter-float {0%{transform:translate(0,40px);opacity:0}40%{opacity:var(--alpha)}100%{transform:translate(-100px,-35px);opacity:0}}
 @media(max-width:600px),(max-height:500px) {
   .chapter-dust i:nth-child(n+15) {display:none}
   .chapter-screen:is([data-phase=title],[data-phase=out]) .chapter-time {filter:blur(1px)}

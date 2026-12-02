@@ -6,6 +6,7 @@ from backend.runtime_v3.commitments import temporal_boundaries
 from backend.runtime_v3.long_term import _run_period, destination, period_budget, plan
 from backend.runtime_v3.long_term_agency import PeriodAuthority
 from backend.runtime_v3.models import WorldHistoryV3, identity
+from backend.runtime_v3.simulation import BackgroundGenerationError
 
 
 def select_group(projection, visits, considered, *, hero_focus=None, wish_attempts=None):
@@ -30,7 +31,7 @@ def select_group(projection, visits, considered, *, hero_focus=None, wish_attemp
 
 
 def advance(snapshot, request, *, generate, config, history, cancelled, on_candidate,
-            checkpoint, recovered, spent):
+            checkpoint, recovered, spent, progress):
     state = snapshot['world_state']
     now = state['meta']['world_time']
     target = destination(snapshot, request, calendar_weeks=config.get('_lta_contract') == 4)
@@ -65,9 +66,13 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         report['delegation'].update(mode=request.autonomy, branch_root=(
             prior['delegation'].get('branch_root', snapshot.get('history_head')) if continuing
             else snapshot.get('history_head')))
+    if config.get('_lta_recovery'):
+        report['recovery_contract'] = True
+    if not recovered:
+        progress('threads', report)
     if config.get('_wish_tracking') and not recovered:
         from backend.runtime_v3.advance_wishes import threads
-        report['wish_threads'] = deepcopy(prior['wish_threads']) if continuing else threads(snapshot, request.wishes)
+        report['wish_threads'] = deepcopy(prior['wish_threads']) if continuing else threads(snapshot, request.wishes, ordered=config.get('_lta_recovery'))
     if recovered:
         result, report = recovered['snapshot'], recovered['report']
         limit = report['max_llm_calls']
@@ -77,12 +82,16 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
     while report['actual_target'] < target and not report['interruption']:
         if cancelled and cancelled.is_set():
             return None
+        if any(n >= 2 for n in report.get('stalled', {}).values()):
+            report['stop_reason'] = 'story_review'
+            break
         start = report['actual_target']
         end = target if limit == 0 else min(start + span, target)
         if limit:
             end = min([end, *(b['due_minute'] for b in temporal_boundaries(result['world_state'])
                                if start < b['due_minute'] < end)])
         wishes = report.get('wish_threads', [])
+        progress('plan', report)
         projection = plan(result, request, history, version=config.get('_extraction_contract', 11),
                           until=end, visits=report['visits'], hero_periods=hero_periods, wish_threads=wishes)
         actor_id = report['delegation']['actor_id']
@@ -91,7 +100,16 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
                              hero_focus=actor_id if hero_turn else None,
                              wish_attempts={w['id']:w['attempts'] for w in wishes} if wishes and (
                                  request.wish_mode == 'authored' or hero_turn) else None)
+        if config.get('_lta_recovery') and group and group[0].kind == 'wish' and request.wish_mode == 'authored':
+            group = [group[0]]
         remaining = limit - report['llm_calls']
+        phone = result['world_state']['meta']['communication']
+        reserve = 1 + int(bool(phone.get('social') and phone.get('presentation') == 'phone'))
+        # Hold completion calls when this allocation can reach the target.
+        # A smaller explicit extension still buys complete pairs of period calls.
+        intervals_left = ceil((target-start)/span)
+        if config.get('_lta_recovery') and limit > 2 and (remaining >= intervals_left*2+reserve or end == target):
+            remaining = max(0, remaining - reserve)
         if group and limit and remaining < 2 and projection.actual_target > start:
             report['stop_reason'] = 'budget'
             report['unresolved'].extend(dict(id=c.id, reason='budget') for c in group)
@@ -117,16 +135,33 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
                 raise ValueError('Полномочия периода больше не действуют.')
             authority = PeriodAuthority(actor_id, period_id, turn, start, projection.actual_target,
                                         request.autonomy, frozenset(request.forbidden), '' if wishes else request.wishes, request.limits)
-        output = _run_period(result, request.model_copy(update={'max_llm_calls': max(0, remaining)}),
-                             generate=generate, config=config, history=history, cancelled=cancelled,
-                             on_candidate=on_candidate, projection=projection, turn_id=turn,
-                             period_id=period_id, authority=authority, wishes=selected_wishes, selected_group=group if group_ids else [])
+        if group_ids:
+            progress('authored' if selected_wishes and request.wish_mode == 'authored' else 'simulate', report)
+        proofs_before = {w['id']:len(w['proofs']) for w in selected_wishes}
+        staged_wishes = deepcopy(selected_wishes)
+        try:
+            output = _run_period(result, request.model_copy(update={'max_llm_calls': max(0, remaining)}),
+                                 generate=generate, config=config, history=history, cancelled=cancelled,
+                                 on_candidate=on_candidate, projection=projection, turn_id=turn,
+                                 period_id=period_id, authority=authority, wishes=staged_wishes, preceding=[w for w in wishes if w not in selected_wishes], progress=lambda stage:progress(stage, report), selected_group=group if group_ids else [])
+        except BackgroundGenerationError as exc:
+            report['stop_reason'] = 'provider_error'
+            report['llm_calls'] += exc.calls
+            report['diagnostics'].append(dict(kind='provider_error', code=exc.code))
+            break
+        for original, staged in zip(selected_wishes, staged_wishes):
+            original.update(staged)
         if output is None:
             return None
         result, changes, period = output
         if period['llm_calls']:
             for item in selected_wishes:
                 item['attempts'] += 1
+                if config.get('_lta_recovery') and request.wish_mode == 'authored':
+                    stalls = report.setdefault('stalled', {})
+                    cid = item['id']
+                    stalled = not item['complete'] and not item.get('obstacle') and item.get('blocked') != 'lta_explicit_limit'
+                    stalls[cid] = stalls.get(cid, 0)+1 if stalled and len(item['proofs']) == proofs_before[cid] else 0
         considered = sorted({cid for c in group for cid in c.actor_ids}) if group_ids else []
         if hero_periods and not authority and actor_id in considered:
             considered.remove(actor_id)
@@ -145,6 +180,7 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         report['decisions'] = period['decisions']
         report['interruption'] = period['interruption']
         report['llm_calls'] += period['llm_calls']
+        progress('commit', report)
         if checkpoint:
             # SQLite binds the next read to the just-accepted private History
             # head. The player's save/variant still publishes in one transaction.

@@ -386,7 +386,7 @@ def build(before, after, batches, partial=False, current_facts=None):
     from backend.runtime_v3.advance_wishes import public_results
     wish_results = public_results(report, state, known, events)
     return dict(version=1, **({'wishes':wish_results} if wish_results else {}), calendar=calendar, start=date(start), end=date(end), target=date(report['requested_target']),
-                stop=reason if reason in ('decision', 'budget', 'arrival_error', 'call', 'protagonist', 'boundary') else None,
+                stop=reason if reason in ('decision', 'budget', 'arrival_error', 'call', 'protagonist', 'boundary', 'story_review', 'provider_error') else None,
                 incomplete=partial, calendar_only=report.get('status') == 'calendar_only',
                 rejected=bool((report.get('coverage') or {}).get('rejected_causes') or 'rejected' in unresolved),
                 unattempted=bool(unresolved & {'budget', 'group_limit'}),

@@ -25,6 +25,8 @@ test('Пожелания периода: набор, подтверждённа�
   await chooseOption(dialog.getByLabel('Автономия героя'),'full');
   await chooseOption(dialog.getByLabel('Режим пожеланий'),'authored');
   await expect(confirm).toBeEnabled();
+  await dialog.getByLabel('Количество единиц перехода').fill('3');
+  await expect(confirm).toBeEnabled();
   const wishes=dialog.getByLabel('Пожелания на период');
   const destination=dialog.locator('.advance-destination strong').last();
   const originalDate=await destination.innerText();

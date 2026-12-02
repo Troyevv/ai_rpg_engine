@@ -78,6 +78,10 @@ class Repository(PresentationStorage, DraftStorage, Storage):
                    narrative_reauthor_required=reauthor, prose_correction_available=editable,
                    chronology_correction_available=editable and bool(chronology_correction(diagnostics)))
         publication = json.loads(job.get('config_json') or '{}').get('_published_scene')
+        if job.get('kind') == 'long_term':
+            progress = json.loads(job.get('config_json') or '{}').get('_lta_progress')
+            if progress:
+                job['advance_progress'] = progress
         if publication:
             job['published_revision'] = publication['revision']
         journal = json.loads(job.get('response_journal') or '{}')

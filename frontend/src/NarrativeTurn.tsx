@@ -10,8 +10,8 @@ import {Timing} from './Timing';
 import {Button} from './components/ui/button';
 import {api} from './api';
 import type {Job,Save,World,Preferences,Turn} from './types';
-export const NarrativeTurn=memo(function NarrativeTurn({latest,hidden,t,i,save,world,prefs,busy,running,mainActor,turn,run,setSubmitted,refresh,setDiagnosticJob,setDiagnostics,openCharacter,showChronicle,job,reconnecting,stop,identity,committed,onPresented,liveTextRef,showTools=true,toolsOnly=false}: {
- latest:boolean;hidden?:boolean;liveTextRef?:React.RefObject<HTMLDivElement|null>;
+export const NarrativeTurn=memo(function NarrativeTurn({systemCard,latest,hidden,t,i,save,world,prefs,busy,running,mainActor,turn,run,setSubmitted,refresh,setDiagnosticJob,setDiagnostics,openCharacter,showChronicle,job,reconnecting,stop,identity,committed,onPresented,liveTextRef,showTools=true,toolsOnly=false}: {
+ systemCard?:React.ReactNode;latest:boolean;hidden?:boolean;liveTextRef?:React.RefObject<HTMLDivElement|null>;
  showChronicle?:(variant:string)=>void;showTools?:boolean;toolsOnly?:boolean;
  t:Turn;i:number;save:Save;world:World;prefs:Preferences;mobile:boolean;busy:boolean;running:boolean;mainActor?:string;
  turn:(kind:'start'|'turn'|'regenerate'|'background',text?:string,target?:number,rollback?:boolean)=>Promise<void>;
@@ -35,7 +35,8 @@ export const NarrativeTurn=memo(function NarrativeTurn({latest,hidden,t,i,save,w
                   variants={turnMotion}
                 >
                   {toolsOnly&&<h4>Ход {t.sequence}</h4>}
-                  {!toolsOnly&&<>
+                  {!toolsOnly&&systemCard}
+                  {!toolsOnly&&!systemCard&&<>
                   {t.kind==='communication'&&!!t.changes?.communication?.rejected?.length&&<div role="alert"><strong>Старая ошибочная обработка связи</strong><p>Этот результат был сохранён прежней версией. «Ещё вариант» повторит обработку от исходного события без повторной отправки. При наличии следующих ходов потребуется их откат в архив. Исходный вариант останется доступен.</p></div>}
                   {t.kind==='pov'&&<motion.div className="pov-divider" variants={povMotion}><span>Другая точка зрения</span><strong>{save.state.characters.find(c=>c.id===t.pov_actor_id)?.name}</strong></motion.div>}
                   {t.kind==='background'&&<div className="narrative-divider">Тем временем</div>}
@@ -51,7 +52,9 @@ export const NarrativeTurn=memo(function NarrativeTurn({latest,hidden,t,i,save,w
                       {latest&&t.kind!=='background'&&save.state.world_clock?.projection?.time&&<span className="turn-clock"> · {save.state.world_clock.projection.time}</span>}
                     </p>}
                   {committed&&t.presentation?.physical_reconciliation&&!t.read_only_projection&&<p role="status" className="muted small">{phoneText('physicalReconciled')}</p>}
-                  <NarrativeText liveTextRef={liveTextRef} identity={identity} onPresented={onPresented} text={t.assistant_text} complete={committed||!!job?.narrative_complete||!!job&&['error','stopped'].includes(job.status)} saveId={save.id} worldId={world.id} links={prefs.link_names} onCharacter={openCharacter}/>
+                  {t.kind==='long_term'&&committed&&t.changes?.long_term_advance&&!t.changes.chapter_number&&t.chronicle_available?
+                    <aside className="advance-record"><BookOpen aria-hidden size={17}/><span>{t.assistant_text}</span></aside>:
+                  <NarrativeText liveTextRef={liveTextRef} identity={identity} onPresented={onPresented} text={t.assistant_text} complete={committed||!!job?.narrative_complete||!!job&&['error','stopped'].includes(job.status)} saveId={save.id} worldId={world.id} links={prefs.link_names} onCharacter={openCharacter}/>}
                   {!committed&&showTools&&<JobView job={job?.status==='saved'?{...job,status:'committing'}:job} statusOnly reconnecting={reconnecting} stop={stop}/>}
                   </>}
                   {committed&&showTools&&!t.read_only_projection&&<>
@@ -64,7 +67,7 @@ export const NarrativeTurn=memo(function NarrativeTurn({latest,hidden,t,i,save,w
                       <p>Историю можно продолжить. Часы и место показывают последние сохранённые данные и могут отставать от текста. Место, участников и знания можно поправить в инспекторе сцены.</p>
                     </details>}
                   {toolsOnly&&t.timing?.total!=null&&<details className="turn-timing"><summary>Время хода: {t.timing.total.toFixed(1)} с</summary><Timing timing={t.timing}/></details>}
-                  {t.chronicle_available&&showChronicle&&<Button variant="outline" onClick={()=>showChronicle(t.active_variant_id)}>
+                  {!systemCard&&t.chronicle_available&&showChronicle&&<Button variant="outline" onClick={()=>showChronicle(t.active_variant_id)}>
                     <BookOpen size={16}/> Открыть хронику перехода</Button>}
                   <div className="variant-controls">
                     <span>Вариант</span>
@@ -81,11 +84,11 @@ export const NarrativeTurn=memo(function NarrativeTurn({latest,hidden,t,i,save,w
                         }}>{step<0?<ChevronLeft/>:<ChevronRight/>}</Button>
                       </span>;
                     })}
-                    <Button size="sm" variant="ghost" title={t.variants?.some(v=>v.can_regenerate) ? "" : "У старого хода нет сохранённого контекста"} disabled={busy||running||!t.variants?.some(v=>v.can_regenerate)} onClick={()=>{
+                    {!systemCard&&<Button size="sm" variant="ghost" title={t.variants?.some(v=>v.can_regenerate) ? "" : "У старого хода нет сохранённого контекста"} disabled={busy||running||!t.variants?.some(v=>v.can_regenerate)} onClick={()=>{
                       const later=i<save.turns.length-1;
                       if(later&&!window.confirm("После успешной генерации последующие ходы будут откачены в архив. Продолжить?"))return;
                       void turn("regenerate","",t.id,later);
-                    }}><Plus/>Ещё вариант</Button>
+                    }}><Plus/>Ещё вариант</Button>}
                     <Button size="sm" variant="ghost" onClick={()=>{setDiagnosticJob(t.variants?.find(v=>v.id===t.active_variant_id)?.job_id||undefined);setDiagnostics(true)}}><ChartNoAxesCombined/>Контекст / usage</Button>
                     {!!t.memory_archived&&<span className="muted small">В архиве памяти · полный текст сохранён</span>}
                   </div>

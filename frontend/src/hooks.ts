@@ -10,6 +10,11 @@ function latestSnapshot(previous:Job|null,incoming:Job|null):Job|null {
   // Resume's queued HTTP snapshot can arrive after SSE already announced review.
   // The same attempt never returns to the unstarted phase; retain its observed state.
   if(active(previous)&&active(incoming)&&previous.phase&&!incoming.phase)return previous;
+  if(active(previous) && active(incoming) && previous.advance_progress) {
+    const prior=previous.advance_progress;
+    const next=incoming.advance_progress;
+    if(!next || next.sequence<prior.sequence || (next.sequence===prior.sequence && next.calls<prior.calls))return previous;
+  }
   const rank:Record<string,number>={generating:0,extracting:1,validating:2,error:3,stopped:3,saved:4,abandoned:4};
   if((rank[incoming.status]??0)<(rank[previous.status]??0))return previous;
   if(previous.narrative.length>incoming.narrative.length&&previous.narrative.startsWith(incoming.narrative))return {...incoming,narrative:previous.narrative};
@@ -18,32 +23,39 @@ function latestSnapshot(previous:Job|null,incoming:Job|null):Job|null {
 export function useJob(initial: Job | null | undefined, completed: () => void) {
   const [job, setJob] = useState(initial ?? null);
   const [reconnecting, setReconnecting] = useState(false);
+  const observed=useRef<Job|null>(initial??null);
   const callback = useRef(completed);
   callback.current = completed;
   useEffect(() => {
-    setJob(previous=>latestSnapshot(previous,initial??null));
+    observed.current=latestSnapshot(observed.current,initial??null);
+    setJob(observed.current);
   }, [initial]);
   const id = initial?.id;
   const running = active(initial)||!!initial?.live&&initial.status!=="saved";
   useEffect(() => {
     setReconnecting(false);
     if (!id || !running) return;
+    let connected=true;
     const stream = new EventSource(`/api/jobs/${id}/events`);
     stream.onopen = () => setReconnecting(false);
     stream.onerror = () => setReconnecting(true);
     stream.addEventListener("snapshot", (event) => {
       const next = JSON.parse((event as MessageEvent).data) as Job;
-      setJob(previous=>latestSnapshot(previous,next));
+      if(!connected || next.id!==id || observed.current?.id!==id)return;
+      const accepted=latestSnapshot(observed.current,next);
+      if(accepted===observed.current)return;
+      observed.current=accepted;
+      setJob(accepted);
       setReconnecting(false);
       if (!active(next)&&(next.status==="saved"||!next.live)) {
         stream.close();
         callback.current();
         if (next.error && next.kind==='smartphone') {
           toast.error(next.presentation?.app==='dating'?'Знакомства: генерация не завершена. Можно повторить в приложении.':'Запись сохранена. Ответы можно повторить в соцсети.');
-        } else if (next.error) toast.error(['phone','call'].includes(next.presentation?.surface||'')?phoneText('responseFailed'):next.error);
+        } else if (next.error && next.kind !== 'long_term') toast.error(['phone','call'].includes(next.presentation?.surface||'')?phoneText('responseFailed'):next.error);
       }
     });
-    return () => stream.close();
+    return () => {connected=false;stream.close()};
   }, [id, running, initial?.attempt_epoch]);
   return { job, reconnecting };
 }

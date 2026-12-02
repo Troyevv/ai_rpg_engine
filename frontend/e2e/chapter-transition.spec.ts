@@ -37,8 +37,9 @@ for (const period of ['month', '5 years', '20 years', '100 years'] as const) {
     const book=page.getByRole('dialog',{name:'Что изменилось за это время'});
     const open=book.getByRole('button',{name:'Начать главу'});
     if(period==='month') {
-      await book.getByRole('button',{name:'Вернуться к игре'}).click();
-      await page.getByRole('button',{name:'Создать сцену главы · 1 запрос'}).click();
+      await page.getByRole('region',{name:'Незавершённый длительный переход'}).getByRole('button',{name:'Открыть хронику перехода'}).click();
+      await book.getByRole('button',{name:'К результату перехода'}).click();
+      await page.getByRole('region',{name:'Незавершённый длительный переход'}).getByRole('button',{name:'Завершить переход'}).click();
     }
     await expect(open).toBeVisible({timeout:45000});
     const completed=await saved();
@@ -104,6 +105,9 @@ for (const period of ['month', '5 years', '20 years', '100 years'] as const) {
     else if(period==='20 years') {
       if(mobile) {await page.setViewportSize({width:780,height:width});await centre();}
       await expect(film).toHaveAttribute('data-phase','hold');
+      const end=await film.locator('.chapter-endpoint').boundingBox();
+      const needle=await film.locator('.chapter-needle').boundingBox();
+      expect(Math.abs(end!.x-needle!.x)).toBeLessThan(1.1);
       await page.keyboard.press('Escape');
     } else {
       await expect(film).toHaveAttribute('data-phase','title');

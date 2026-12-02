@@ -20,6 +20,7 @@ import llm
 import backend.runtime_v3.player_actions as extraction_versions
 CURRENT_SCENE_VERSION = extraction_versions.EXTRACTION_VERSION
 extraction_versions.EXTRACTION_VERSION = 5  # Historical browser replies are v5.
+wish_gate = threading.Event()
 scene255_mode = False
 scene264_gate = None
 scene255_attempts = 0
@@ -122,10 +123,18 @@ def scripted_stream(**kwargs):
         else:
             yield berezovsk_followup['data']['narrative']
         return
-    if kwargs.get('model') == 'wish-test':
+    if kwargs.get('model') in ('wish-test','wish-recovery-test'):
+        if kwargs['model']=='wish-recovery-test' and not wish_gate.is_set():
+            wish_gate.wait(25)
         from backend.services.provider_attempt import identity
         from lta_wishes_fixture import reply
-        yield reply(identity()['stage'], kwargs['messages'])
+        stage = identity()['stage']
+        if stage.startswith('long_term_'):
+            yield reply(stage, kwargs['messages'])
+        elif stage == 'narrative':
+            yield json.dumps(dict(scene='Соня ставит на стол третью чашку.',actions=[]))
+        else:
+            yield '{}'
         return
     if kwargs.get('model') in ('lta295-test','lta297-test','lta297-quiet'):
         from backend.services.provider_attempt import identity
@@ -927,7 +936,7 @@ fixture_windows = {
     'local-model': 32768, 'test': 32768, 'test-model': 32768,
     'handoff-test': 131072, 'provenance-test': 40960, 'integrated-test': 49152,
     'agency249-test': 49152, 'berezovsk-followup-test': 131072, 'scene255-test': 65536,
-    'wish-test': 65536, 'lta295-test': 65536, 'lta297-test': 65536, 'lta297-quiet': 65536, 'lta250-test': 49152, 'policy252-test': 65536, 'scene263-test': 65536,
+    'wish-recovery-test': 65536, 'wish-test': 65536, 'lta295-test': 65536, 'lta297-test': 65536, 'lta297-quiet': 65536, 'lta250-test': 49152, 'policy252-test': 65536, 'scene263-test': 65536,
     'frame263-test': 65536, 'blank263-test': 65536,
     'chat-fixture': 65536, 'chat-summary-fixture': 65536, 'chat-small-fixture': 8192,
     'chat-markdown-fixture': 65536, 'chat-mobile-fixture': 65536,
@@ -1130,6 +1139,11 @@ if __name__ == '__main__':
         result=load_fixture(app.state.repository,'appearance')
         return {'world':result['world'],'save':result['save']}
 
+    @app.post('/test/lta-provider-gate')
+    def lta_provider_gate(release: bool):
+        (wish_gate.set if release else wish_gate.clear)()
+        return {'released':release}
+
     @app.post('/test/long-term-seed')
     def long_term_seed(pregnancy: bool = False, sequential: bool = False, custom: bool = False, wishes: bool = False):
         from devtools.narrative_test_world import load_fixture
@@ -1144,6 +1158,9 @@ if __name__ == '__main__':
             if wishes:
                 from lta_wishes_fixture import household
                 household(snapshot)
+                minute = world['meta']['world_time']//1440*1440+21*60+6
+                world['meta']['world_time'] = minute
+                world['meta']['calendar'].update(start_date='2026-07-10', start_minute=minute)
             if custom:
                 cal = world['meta']['calendar']
                 cal['start_date'] = '2026-13-03'

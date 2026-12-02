@@ -69,7 +69,7 @@ def install(app, repo, credentials, public_job):
         prior = snapshot.get('last_long_term_advance') or {}
         wishes = prior.get('wish_threads', []) if body.resume_id else []
         if not body.resume_id and body.wishes.strip() and contract == 4:
-            wishes = threads(snapshot, body.wishes)
+            wishes = threads(snapshot, body.wishes, ordered=True)
         p = plan(
             snapshot,
             body,
@@ -82,7 +82,7 @@ def install(app, repo, credentials, public_job):
             visits=(snapshot.get("last_long_term_advance") or {}).get("visits", {}),
         )
         periods, estimate = period_budget(snapshot, p.start, p.actual_target,
-                                          {"context_length": context_length})
+                                          {"context_length": context_length, "_lta_recovery":contract == 4, "long_term_advance":body.model_dump()})
         choices = public_advance_choices(p.interruption, [asdict(c) for c in p.candidates if c.requires_player],
                                          state=snapshot["world_state"])
         return dict(

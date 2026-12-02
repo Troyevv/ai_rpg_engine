@@ -46,6 +46,32 @@ def test_partner_and_shared_home_require_separate_accepted_outcomes(mode):
     assert advance_chronicle.build(before, after, [history])['wishes'][1]['status'] == 'unfulfilled'
 
 
+@pytest.mark.parametrize('mode', ['predictable', 'balanced', 'unpredictable', 'fateful'])
+@pytest.mark.parametrize('autonomy', ['player_controlled', 'natural', 'full'])
+def test_three_year_authored_periods_respect_policy_and_player_decision(mode, autonomy):
+    snapshot = household(fixture())
+    calls = []
+
+    def generate(stage, messages, *args, **kwargs):
+        calls.append(stage)
+        return [reply(stage, messages)]
+
+    after, history, report = run(snapshot, dict(amount=3, unit='years', autonomy=autonomy,
+        event_mode=mode, wish_mode='authored', wishes=WISH, max_llm_calls=32), generate=generate,
+        config=dict(CONFIG, _lta_contract=4, _lta_recovery=True, _wish_tracking=True))
+    wishes = advance_chronicle.build(snapshot, after, [history])['wishes']
+    assert report['llm_calls'] == len(calls) <= 32
+    assert report['request']['event_mode'] == mode
+    if autonomy == 'full':
+        assert report['actual_target'] == report['requested_target']
+        assert [w['status'] for w in wishes] == ['fulfilled', 'fulfilled']
+    else:
+        assert report['interruption']['kind'] == 'hero_decision'
+        assert report['actual_target'] < report['requested_target']
+        assert after['world_state']['objective_relations'] == snapshot['world_state']['objective_relations']
+        assert all(w['status'] != 'fulfilled' for w in wishes)
+
+
 @pytest.mark.parametrize('options,reason', [
     (dict(autonomy='player_controlled'), 'решения игрока'),
     (dict(forbidden=['family','relationships']), 'ограничения'),
@@ -124,7 +150,7 @@ def test_continue_after_budget_preserves_wishes_and_does_not_replay_partnership(
         turn = repo.list_turns(sid)[-1]
         return read(repo,sid,turn['id'],turn['active_variant_id'])
     first = commit(dict(amount=1,unit='years',max_llm_calls=2,autonomy='full',wish_mode='authored',wishes=WISH))
-    assert [w['status'] for w in first['wishes']] == ['fulfilled','unfulfilled']
+    assert [w['status'] for w in first['wishes']] == ['fulfilled','pending']
     continuation = repo.get_save(sid)['state']['last_long_term_advance']['continuation']
     assert continuation['wish_mode'] == 'authored'
     with pytest.raises(ValueError):
@@ -159,3 +185,144 @@ def test_later_period_can_confirm_a_rolled_forward_change_without_repeating_it()
         config=dict(CONFIG,_lta_contract=4,_wish_tracking=True))
     assert extraction_calls == 2 and report['wish_threads'][0]['complete']
     assert len(after['world_state']['objective_relations']) == 1
+
+
+@pytest.mark.extraction_current
+@pytest.mark.parametrize('fault,reason', [('missing_agency','lta_assessment_missing'),
+                                         ('bad_json','long_term_outcome_invalid'),
+                                         ('wrong_home','residence_transition_invalid')])
+def test_three_year_recovery_with_off_topic_scene_and_bad_extraction(tmp_path, monkeypatch, fault, reason):
+    """First period replays the reported off-topic result, with anonymized names/IDs."""
+    import engine
+    import json
+    from backend.repositories.preparation import Repository
+    from backend.repositories.advance_chronicle import read
+    from backend.services.provider_attempt import identity
+    from backend.runtime_v3.calendar import current_time
+    from devtools.narrative_test_world import load_fixture
+    from test_narrative_test_world import CONFIG as GAME
+
+    repo = Repository(tmp_path/'advance.sqlite')
+    sid = load_fixture(repo, 'long-term')['save']
+    snapshot = household(repo.get_snapshot(sid))
+    state = snapshot['world_state']
+    minute = state['meta']['world_time']//1440*1440+21*60+6
+    state['meta'].update(world_time=minute)
+    state['meta']['calendar'].update(start_date='2026-07-10', start_minute=minute)
+    with repo.connect() as db:
+        db.execute('UPDATE saves SET state_json=? WHERE id=?',(json.dumps(snapshot),sid))
+    first_period = True
+    damaged = False
+    repaired = False
+    relation = dict(kind='relation', actor='ilya', target='sonya', value='partner')
+    home = dict(kind='household', actor='sonya', target='flat', co_residents=['ilya','murph'])
+    duty = 'Дежурная закрыла смену вместо отсутствующего сотрудника и ушла.'
+    def provider(**options):
+        nonlocal first_period, damaged, repaired
+        stage = identity()['stage']
+        messages = options['messages']
+        current = json.loads(next(m['content'].split('\n',1)[1] for m in messages if m['content'].startswith('Текущий ввод\n')))
+        direction = current['player_input']
+        w1 = '"wish_id": "w1"' in direction
+        w2 = '"wish_id": "w2"' in direction
+        if first_period and stage=='long_term_narrative':
+            assert w1 and not w2
+            yield duty
+            return
+        if first_period:
+            first_period = False
+            # Same semantic response as the July report: staffing and a family
+            # thread, external agency, no relationship, home or wish receipt.
+            yield json.dumps(dict(scene=dict(situation=duty,elapsed_minutes=0,ending=dict(location_id='flat',present_ids=[])),
+                character_changes=[dict(id='qa_vera',situation=duty,emotion='усталость',evidence=duty)],
+                thread_changes=[dict(id='family',state=duty,relevance=.8,evidence=duty)],
+                hero_agency=dict(domains=[],choice='external',conflicts_with_limits=False,assent_steps=[]),wish_outcomes=[]))
+            return
+        source=reply(stage,messages)
+        if stage=='long_term_narrative' and (w1 or w2):
+            yield json.dumps(dict(scene=source,wish_targets=[dict(wish_id='w1' if w1 else 'w2',evidence=[relation if w1 else home])]))
+        elif stage in ('long_term_extraction','long_term_repair') and (w1 or w2):
+            wire=json.loads(source)
+            wire['wish_outcomes']=[]  # No model claim; actual records must satisfy the intended target.
+            if not damaged and (w2 if fault=='wrong_home' else w1):
+                damaged=True
+                if fault=='bad_json':
+                    yield '{"scene_steps": ['
+                    return
+                if fault=='missing_agency':
+                    wire.pop('hero_agency')
+                else:
+                    wire['residence_changes'][0]['location_id']='unknown-apartment'
+            elif stage=='long_term_repair':
+                feedback = next(m['content'].split('{"repair_mode":',1)[1] for m in messages if '{"repair_mode":' in m['content'])
+                assert reason in feedback, reason
+                if fault=='wrong_home':
+                    assert 'Runtime v3: unknown residence location' in feedback
+                repaired=True
+            yield json.dumps(wire)
+        else:
+            yield source
+    monkeypatch.setattr(engine,'chat_stream',provider)
+    def play(request):
+        jid=repo.begin_job(sid,'','long_term',dict(GAME,long_term_advance=request))
+        engine.run_job(repo.path,jid,engine.Worker())
+        assert repo.get_job(jid)['status']=='saved',repo.get_job(jid)['error']
+        return jid
+    play(dict(amount=3,unit='years',autonomy='full',wish_mode='authored',wishes=WISH,max_llm_calls=2))
+    repo=Repository(repo.path)
+    partial=repo.get_snapshot(sid)['last_long_term_advance']
+    assert partial['actual_target'] < partial['requested_target']
+    assert all(not w['complete'] for w in partial['wish_threads'])
+    with pytest.raises(ValueError,match='переход'):
+        repo.begin_job(sid,'Осмотреть кухню','turn',dict(GAME))
+    resume=repo.get_save(sid)['state']['last_long_term_advance']['continuation']
+    jid=play(dict(resume,max_llm_calls=32))
+    assert damaged and repaired
+    repo=Repository(repo.path)
+    new=repo.get_snapshot(sid)
+    report=new['last_long_term_advance']
+    turn=repo.list_turns(sid)[-1]
+    assert report['periods'][0]['start']==partial['actual_target']
+    assert current_time(new['world_state'])['date']=='2029-07-10' and current_time(new['world_state'])['time']=='21:06'
+    assert all(w['complete'] for w in report['wish_threads'])
+    assert any(r['kind']=='partner' and r['status']=='active' for r in new['world_state']['objective_relations'].values())
+    assert {r['actor_id'] for r in new['world_state']['residences'].values()
+            if r['location_id']=='flat' and r['status']=='active'}=={'ilya','sonya','murph'}
+    assert [r['status'] for r in read(repo,sid,turn['id'],turn['active_variant_id'])['wishes']]==['fulfilled','fulfilled']
+    assert len(json.loads(turn['choices_json']))==6 and 'Соня вешает' in turn['assistant_text']
+    stages=[r['stage'] for r in repo.request_log(job_id=jid)]
+    assert stages.count('long_term_repair')==1 and stages.count('long_term_arrival')==1 and len(stages)<=32
+
+
+def test_specific_stops_without_consuming_optional_budget_or_uncommitted_time():
+    import json
+    from backend.runtime_v3.calendar import current_time
+    before=household(fixture())
+    request=dict(amount=3,unit='years',wish_mode='authored',autonomy='full',wishes=WISH,max_llm_calls=32)
+    config=dict(CONFIG,_lta_contract=4,_wish_tracking=True,_lta_recovery=True)
+    def silent(stage,*args,**kwargs):
+        yield ('Дежурная закрыла смену.' if stage=='long_term_narrative' else json.dumps(dict(
+            hero_agency=dict(domains=[],choice='external',conflicts_with_limits=False), wish_outcomes=[])))
+    _, _, stalled=run(before,request,config=config,generate=silent)
+    assert stalled['stop_reason']=='story_review' and stalled['resumable']
+    assert stalled['llm_calls']==4 and len(stalled['periods'])==2
+    def offline(*args,**kwargs):
+        raise OSError('offline')
+    after, _, interrupted=run(before,request,config=config,generate=offline)
+    assert interrupted['stop_reason']=='provider_error' and interrupted['resumable']
+    assert interrupted['llm_calls']==1 and not interrupted['periods']
+    assert current_time(after['world_state'])==current_time(before['world_state'])
+
+
+def test_wish_aliases_do_not_choose_a_namesake():
+    from backend.runtime_v3.advance_wishes import threads
+    before=household(fixture())
+    sonya=next(c for c in before['character_cards'] if c['id']=='sonya')
+    sonya.update(name='Софья Антонова', aliases=['Софи'])
+    before['world_state']['characters']['sonya']['display_name']='Софья'
+    for name in ('Соней','Софья Антонова','Софи'):
+        assert threads(before,'Илья разговаривает с '+name)[0]['actors']==['ilya','sonya']
+    second=next(c for c in before['character_cards'] if c['id']=='murph')
+    second['name']='София Мирова'
+    assert 'sonya' not in threads(before,'Соня дома.')[0]['actors']
+    assert threads(before,'Илья пришёл к Мерф.')[0]['actors']==['ilya','murph']

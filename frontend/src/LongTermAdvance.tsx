@@ -395,7 +395,7 @@ export function LongTermAdvance({
           )}
           <footer className="advance-confirmation">
             <p>
-              {autonomyModes[effective.autonomy]} · {directions[effective.event_mode]}.
+              {autonomyModes[effective.autonomy]} · {directions[effective.event_mode]} · {effective.wish_mode === "authored" ? "Заданный сюжет" : "Желаемое развитие"}.
               {" "}После перехода ты снова управляешь героем.
               {effective.forbidden.length > 0 && <span className="advance-review">Запрещены решения: {effective.forbidden.map(key => restrictions[key]).join(", ")}.</span>}
               {effective.limits && <span className="advance-review">Другие запреты: {effective.limits}</span>}

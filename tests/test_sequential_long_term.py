@@ -136,7 +136,64 @@ def quiet_provider(**kwargs):
     from backend.services.provider_attempt import identity
     stage = identity()['stage']
     yield {'long_term_narrative': 'Тихий период.', 'social_activity': '{"actions":[]}',
-           'long_term_arrival': '{"scene":"Тихое утро.","actions":[]}'}.get(stage, '{}')
+           'long_term_arrival': json.dumps(dict(scene='Тихое утро.', actions=[dict(text=f'Осмотреть предмет {n}', speech=None) for n in range(6)]))}.get(stage, '{}')
+
+
+def _run_until_process_loss(db_path, job_id):
+    import os
+    from unittest.mock import patch
+    import engine
+    from backend.repositories.runtime import RuntimeStorage
+
+    persist = RuntimeStorage.save_lta_checkpoint
+
+    def lose_worker(storage, *args, **kwargs):
+        persist(storage, *args, **kwargs)
+        if kwargs.get('period_changes') is not None:
+            os._exit(23)  # No exception handler or shutdown hook gets to run.
+
+    with patch.object(engine, 'chat_stream', quiet_provider), patch.object(RuntimeStorage, 'save_lta_checkpoint', lose_worker):
+        engine.run_job(db_path, job_id, engine.Worker())
+
+
+@pytest.mark.extraction_current
+def test_server_startup_recovers_after_abrupt_worker_exit(tmp_path, monkeypatch):
+    import multiprocessing
+    import engine
+    from fastapi.testclient import TestClient
+    from backend.api.app import create_app
+    from backend.repositories.preparation import Repository
+    from devtools.narrative_test_world import load_fixture
+
+    path = tmp_path / 'restart.sqlite'
+    repo = Repository(path)
+    sid = load_fixture(repo, 'long-term')['save']
+    req = dict(amount=5, unit='years', max_llm_calls=4)
+    jid = repo.begin_job(sid, '', 'long_term', dict(CONFIG, long_term_advance=req))
+    process = multiprocessing.get_context('spawn').Process(target=_run_until_process_loss, args=(path, jid))
+    process.start()
+    try:
+        process.join(45)
+        assert process.exitcode == 23
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+
+    previous = json.loads(repo.get_job(jid)['lta_checkpoint_json'])['report']['periods']
+    assert len(previous) == 1
+    monkeypatch.setattr(engine, 'chat_stream', quiet_provider)
+    app = create_app(path)
+    with TestClient(app):
+        recovered = app.state.repository
+        assert recovered.get_job(jid)['status'] == 'stopped'
+        recovered.retry_job(jid)
+        engine.run_job(path, jid, engine.Worker(epoch=1))
+        assert recovered.get_job(jid)['status'] == 'saved'
+        report = recovered.get_snapshot(sid)['last_long_term_advance']
+        assert report['periods'][:1] == previous
+        assert len(report['periods']) == len({p['id'] for p in report['periods']}) == 2
+        assert report['llm_calls'] == len(recovered.request_log(job_id=jid)) == 4
 
 
 @pytest.mark.extraction_current

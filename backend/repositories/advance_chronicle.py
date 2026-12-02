@@ -121,6 +121,8 @@ def read(repo, sid, tid, variant, *, image=None):
                 raise LookupError
             return world_asset(db, row['world_id'], aid)
         advance = after['last_long_term_advance']
+        if report.get('wishes'):
+            report['wish_mode'] = advance.get('request', {}).get('wish_mode', 'desired')
         if chapter := advance.get('chapter'):
             from backend.runtime_v3.long_term_calendar import chapter_timeline
             report['chapter'] = dict(chapter, amount=advance['request']['amount'], unit=advance['request']['unit'],

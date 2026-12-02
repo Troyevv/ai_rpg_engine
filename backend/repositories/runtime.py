@@ -90,7 +90,13 @@ class RuntimeStorage:
                 config['_context_selection'] = selection
                 db.execute('UPDATE game_jobs SET config_json=? WHERE id=?', (dump(config), job_id))
 
-    def save_lta_checkpoint(self, job, snapshot, report, frames, *, period_changes=None, final=None):
+    def save_lta_progress(self, job, public):
+        with self.connect() as db:
+            db.execute("""UPDATE game_jobs SET config_json=json_set(config_json,'$._lta_progress',json(?))
+                          WHERE id=? AND attempt_epoch=? AND status IN ('generating','extracting','validating')""",
+                       (dump(public), job['id'], job['attempt_epoch']))
+
+    def save_lta_checkpoint(self, job, snapshot, report, frames, *, period_changes=None, final=None, public_progress=None):
         """Keep staged History off the save lineage until commit_job publishes the variant."""
         from backend.runtime_v3.repository import append_history
         with self.connect() as db:
@@ -105,6 +111,9 @@ class RuntimeStorage:
                 (dump(saved), job['id'], job['attempt_epoch']))
             if not updated.rowcount:
                 raise ValueError('Попытка перехода остановлена или сейв изменился.')
+            if public_progress is not None:
+                db.execute("UPDATE game_jobs SET config_json=json_set(config_json,'$._lta_progress',json(?)) WHERE id=?",
+                           (dump(public_progress), job['id']))
 
     def save_lta_context(self, job, frames, before):
         with self.connect() as db:
@@ -154,6 +163,11 @@ class RuntimeStorage:
               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''', (rid, job_id, job['save_id'] if job else save_id, workspace,
               job['session_id'] if job else None, stage, config.get('provider','local'), config['model'], config.get('thinking','off'),
               dump(messages), dump(diagnostics), dump(config), dump(price_snapshot(config, datetime.now(timezone.utc)))))
+            if stage.startswith('long_term_'):
+                db.execute("""UPDATE game_jobs SET config_json=json_set(config_json,'$._lta_progress.calls',
+                              (SELECT count(*) FROM llm_requests WHERE job_id=?))
+                              WHERE id=? AND json_type(config_json,'$._lta_progress')='object' AND attempt_epoch=?""",
+                           (job_id, job_id, diagnostics['provider_attempt']['attempt_epoch']))
         return rid
 
     def record_extraction_candidate(self, request_id, audit):

@@ -44,7 +44,7 @@ test('209: father can play the delivery scene and advance again', async ({ page,
     const before = await saved();
     await dialog.getByRole('button', {name: 'Подтвердить длительный переход'}).click();
     await expect.poll(async () => (await saved()).turns.length).toBe(before.turns.length + 1);
-    await page.getByRole('button',{name:'Вернуться к игре',exact:true}).click();
+    await page.getByRole('button',{name:'К результату перехода',exact:true}).click();
     return (await saved()).state.last_long_term_advance;
   }
   const previewResponse = await request.post(`/api/saves/${selected.save}/long-term/preview`, {
@@ -138,7 +138,7 @@ test('LTA 01 preserves the goal, event mode and portrait identity across reload'
   await dialog.getByLabel('Лимит обращений к модели').fill('1');
   const confirm = dialog.getByRole('button',{name:'Подтвердить длительный переход'});
   await confirm.click();
-  await expect(page.locator('.advance-result')).toContainText('исходной дате');
+  await expect(page.getByRole('region',{name:'Незавершённый длительный переход'})).toContainText('Следующий период');
   const partial = (await saved()).state.last_long_term_advance;
   await page.reload();
   await gameAction(page,'Длительный переход');
@@ -150,7 +150,7 @@ test('LTA 01 preserves the goal, event mode and portrait identity across reload'
   await confirm.click();
   await expect.poll(async () => (await saved()).state.last_long_term_advance.actual_target).toBe(partial.requested_target);
   expect(await art()).toEqual({...before,stage:'adult',visual_age:'young_adult'});
-  await page.getByRole('button',{name:'Вернуться к игре',exact:true}).click();
+  await expect(page.getByRole('region',{name:'Незавершённый длительный переход'})).toBeVisible();
   await portrait('after');
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
 });
@@ -187,7 +187,13 @@ test('LTA 02 stops for a choice and continues only the remainder on this branch'
   await confirm.click();
   const result = page.locator('.advance-result');
   await expect(result).toContainText('Поступить на обучение или отказаться');
-  const stopped = (await saved()).state.last_long_term_advance;
+  const decisionSave=await saved();
+  const decisionTurn=decisionSave.turns.at(-1);
+  const id=decisionTurn.variants.find((v:{id:string})=>v.id===decisionTurn.active_variant_id).job_id;
+  const checkpoint=(await (await request.get('/api/jobs/'+id)).json()).advance_progress;
+  expect(checkpoint).toMatchObject({stage:'decision',started:expect.any(Number),visible_changes:expect.any(Number)});
+  expect(checkpoint).not.toHaveProperty('decisions');
+  const stopped = decisionSave.state.last_long_term_advance;
   expect(stopped.actual_target).toBeLessThan(stopped.requested_target);
   expect(stopped.continuation).toBeUndefined();
   await page.reload();
@@ -209,7 +215,7 @@ test('LTA 02 stops for a choice and continues only the remainder on this branch'
   await confirm.click();
   await expect.poll(async () => (await saved()).state.last_long_term_advance.actual_target).toBe(stopped.requested_target);
   expect((await saved()).state.last_long_term_advance.continuation).toBeUndefined();
-  await expect(input).toBeEnabled();
+  await expect(input).toBeDisabled();
   expect(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
@@ -263,6 +269,8 @@ test('LTA 03 compares historical portraits and reopens the selected chronicle fr
   await dialog.getByLabel('Лимит обращений к модели').fill('0');
   await dialog.getByRole('button',{name:'Подтвердить длительный переход'}).click();
   const book=page.getByRole('dialog',{name:'Что изменилось за это время'});
+  await page.getByRole('region',{name:'Незавершённый длительный переход'}).filter({hasText:'Периоды сохранены'})
+    .getByRole('button',{name:'Открыть хронику перехода'}).click();
   await expect(book).toBeVisible();
   await chooseOption(book.getByLabel('Персонаж хроники'),'qa_timur');
   const pair=book.locator('.chronicle-portraits');
@@ -279,7 +287,7 @@ test('LTA 03 compares historical portraits and reopens the selected chronicle fr
   await chooseOption(book.getByLabel('Персонаж хроники'),'qa_kirill');
   await expect(book.locator('.chronicle-timeline')).toContainText('Долгая стажировка');
   await expect(book.locator('.chronicle-timeline h3').first()).toContainText('День');
-  await book.getByRole('button',{name:'Вернуться к игре'}).click();
+  await book.getByRole('button',{name:'К результату перехода'}).click();
   await page.reload();
   await page.getByRole('button',{name:'Управление игрой'}).click();
   await page.getByRole('tab',{name:'Хронология'}).click();
@@ -289,7 +297,7 @@ test('LTA 03 compares historical portraits and reopens the selected chronicle fr
   await page.getByRole('button',{name:/Хроника · ход/}).last().click();
   await expect(book.getByRole('alert')).toContainText('Архив временно недоступен');
   await book.getByRole('button',{name:'Повторить загрузку'}).click();
-  await expect(book).toContainText('Исчерпан лимит');
+  await expect(book).toContainText('Оставшегося лимита недостаточно');
   await chooseOption(book.getByLabel('Категория хроники'),'Образование');
   await expect(book.locator('.chronicle-person')).toContainText('Долгая стажировка');
   await book.getByRole('button',{name:'Карточка',exact:true}).first().click();

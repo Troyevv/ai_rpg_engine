@@ -272,6 +272,7 @@ def ui_view(snapshot, history=None):
         if report.get('execution_id'):
             visible_report['event_mode'] = report['request'].get('event_mode', 'balanced')
             visible_report['total_calls'] = report.get('previous_calls', 0) + report['llm_calls']
+            visible_report['current_label'] = calendar_label(state, report['actual_target'])
             visible_report['next_stage'] = next(iter(report.get('pending_stages', [])), None)
             visible_report['stop_reason'] = report.get('stop_reason')
             visible_report['period_count'] = report['period_offset'] + len(report['periods'])
