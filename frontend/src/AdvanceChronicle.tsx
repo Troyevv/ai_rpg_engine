@@ -19,7 +19,7 @@ type Report = {
   wish_mode?:'authored'|'desired';
   wishes?:{text:string; status:'fulfilled'|'partial'|'unfulfilled'|'unconfirmed'|'pending'; reason:string}[];
   calendar?:{system?:string;month_names?:string[]};unknown?:boolean;start:string;end:string;target:string;stop:'decision'|'budget'|'arrival_error'|'call'|'protagonist'|'boundary'|'provider_error'|'story_review'|null;
-  calendar_only:boolean;incomplete:boolean;rejected:boolean;unattempted:boolean;people:Person[];timeline:Entry[];
+  calendar_only:boolean;intermediate:boolean;incomplete:boolean;rejected:boolean;unattempted:boolean;people:Person[];timeline:Entry[];
 };
 
 function ageLabel(n:number) {
@@ -142,7 +142,7 @@ export function AdvanceChronicle({save,turn,close,openCharacter,opening,consume}
   if(playing && report?.chapter) return <ChapterTransition chapter={report.chapter} finish={close}/>;
   return <Dialog open onOpenChange={open=>{if(!open)leave()}}>
     <DialogContent className="chronicle-dialog" onOpenAutoFocus={e=>{e.preventDefault();heading.current?.focus({preventScroll:true})}}>
-      <header className="chronicle-heading"><span><BookOpen size={18}/> {report&&!report.chapter?'Промежуточная хроника':'Хроника перехода'}</span>
+      <header className="chronicle-heading"><span><BookOpen size={18}/> {report?.intermediate?'Промежуточная хроника':'Хроника перехода'}</span>
         <DialogTitle ref={heading} tabIndex={-1}>Что изменилось за это время</DialogTitle>
         <DialogDescription>Ход {turn.sequence} · Вариант {turn.variants.find(v=>v.id===turn.active_variant_id)?.ordinal??1}</DialogDescription>
       </header>
@@ -151,7 +151,7 @@ export function AdvanceChronicle({save,turn,close,openCharacter,opening,consume}
           report?<Contents report={report} save={save} path={path} openCard={id=>{if(!opening)close();openCharacter(id)}}/>:<p role="status">Загружаем хронику…</p>}
       </div>
       <footer>{report?.chapter&&!opening&&<Button variant="ghost" onClick={play}>Повторить переход</Button>}
-        <Button variant="outline" disabled={loadingOpening} onClick={leave}>{loadingOpening||opening&&report?.chapter?'Начать главу':report&&!report.chapter?'К результату перехода':'Вернуться к игре'} <ArrowRight size={16}/></Button></footer>
+        <Button variant="outline" disabled={loadingOpening} onClick={leave}>{loadingOpening||opening&&report?.chapter?'Начать главу':report?.intermediate?'К результату перехода':'Вернуться к игре'} <ArrowRight size={16}/></Button></footer>
     </DialogContent>
   </Dialog>;
 }

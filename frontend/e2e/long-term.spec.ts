@@ -34,7 +34,7 @@ test('209: father can play the delivery scene and advance again', async ({ page,
   await page.addInitScript(s => localStorage.setItem('selection', JSON.stringify(s)), selected);
   const saved = async () => (await request.get(`/api/saves/${selected.save}`)).json();
   await page.goto('/');
-  async function advance() {
+  async function advance(intermediate: boolean) {
     await gameAction(page, 'Длительный переход');
     const dialog = page.getByRole('dialog').last();
     await chooseOption(dialog.getByLabel('Единица перехода'), 'weeks');
@@ -44,7 +44,7 @@ test('209: father can play the delivery scene and advance again', async ({ page,
     const before = await saved();
     await dialog.getByRole('button', {name: 'Подтвердить длительный переход'}).click();
     await expect.poll(async () => (await saved()).turns.length).toBe(before.turns.length + 1);
-    await page.getByRole('button',{name:'К результату перехода',exact:true}).click();
+    await page.getByRole('button',{name:intermediate?'К результату перехода':'Вернуться к игре',exact:true}).click();
     return (await saved()).state.last_long_term_advance;
   }
   const previewResponse = await request.post(`/api/saves/${selected.save}/long-term/preview`, {
@@ -52,7 +52,7 @@ test('209: father can play the delivery scene and advance again', async ({ page,
   });
   expect(previewResponse.ok()).toBeTruthy();
   const preview = await previewResponse.json();
-  const stopped = await advance();
+  const stopped = await advance(true);
   expect(stopped.actual_target).toBe(1980);
   for (const report of [preview, stopped]) {
     expect(report.interruption).toEqual({kind: 'scene', minute: 1980});
@@ -67,7 +67,7 @@ test('209: father can play the delivery scene and advance again', async ({ page,
   await page.getByRole('button', {name: 'Отправить действие', exact: true}).click();
   await expect(page.locator('.turn').last()).toContainText('Вера родила.');
   await expect.poll(async () => (await saved()).job.status).toBe('saved');
-  const resumed = await advance();
+  const resumed = await advance(false);
   expect(resumed.interruption).toBeNull();
   expect(resumed.actual_target).toBe(1981 + 14 * 1440);
 });

@@ -146,15 +146,28 @@ def scripted_stream(**kwargs):
             return
         current_interval = any('Рабочая память ведущего' in m['content'] or 'пронумерованного эпизода' in m['content'] for m in kwargs['messages'])
         if current_interval and stage == 'long_term_narrative':
-            yield json.dumps(dict(plan=[dict(line='Стажировка реставратора')], episodes=[dict(day=0,
-                actor_ids=['qa_kirill'], text='Кириллу предложили длительную стажировку.')]))
+            state_message = next(m['content'] for m in kwargs['messages'] if m['content'].startswith('Текущее состояние / GM-only\n'))
+            state = json.loads(state_message.split('\n', 1)[1])
+            enrolled = any(role['actor_id'] == 'qa_kirill' and role['status'] == 'active'
+                           and role['title'] == 'Долгая стажировка' for role in state.get('roles', []))
+            if enrolled or kwargs['model'] == 'lta297-quiet':
+                reason = ('Кирилл продолжал учиться в мастерской по прежней программе.' if enrolled
+                          else 'Работа мастерской продолжалась в привычном составе.')
+                yield json.dumps(dict(plan=[dict(line='Работа мастерской')], episodes=[], quiet_reason=reason))
+            else:
+                yield json.dumps(dict(plan=[dict(line='Стажировка реставратора')], episodes=[dict(day=0,
+                    actor_ids=['qa_kirill'], text='Кирилл согласился на длительную стажировку и приступил к учёбе.')]))
             return
         if current_interval and stage == 'long_term_extraction':
-            delta = dict(hero_agency=dict(domains=[],choice='routine',conflicts_with_limits=False))
-            if kwargs['model'] != 'lta297-quiet':
-                delta.update(hero_agency=dict(domains=['career'],choice='irreversible',conflicts_with_limits=False),
-                    role_changes=[dict(actor_id='qa_kirill',kind='education',title='Долгая стажировка',significance='major',perceived_by=['qa_kirill'])])
-            yield json.dumps(dict(coverage='interval',episodes=[dict(episode=1,delta=delta)]))
+            completed = next(m['content'] for m in kwargs['messages'] if m['content'].startswith('completed_narrative\n'))
+            source = json.loads(json.loads(completed.split('\n', 1)[1]))
+            if not source['episodes']:
+                yield json.dumps(dict(coverage='quiet', episodes=[]))
+            else:
+                delta = dict(hero_agency=dict(domains=['career'], choice='irreversible', conflicts_with_limits=False),
+                    role_changes=[dict(actor_id='qa_kirill', kind='education', title='Долгая стажировка',
+                                       significance='major', perceived_by=['qa_kirill'])])
+                yield json.dumps(dict(coverage='interval', episodes=[dict(episode=1, delta=delta)]))
             return
         if kwargs.get('model') != 'lta295-test' and stage == 'long_term_arrival':
             instruction = json.loads(kwargs['messages'][-1]['content'].split('\n', 1)[1])['chapter_opening']

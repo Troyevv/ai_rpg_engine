@@ -387,6 +387,8 @@ def build(before, after, batches, partial=False, current_facts=None):
     wish_results = public_results(report, state, known, events)
     return dict(version=1, **({'wishes':wish_results} if wish_results else {}), calendar=calendar, start=date(start), end=date(end), target=date(report['requested_target']),
                 stop=reason if reason in ('decision', 'budget', 'arrival_error', 'call', 'protagonist', 'boundary', 'story_review', 'provider_error') else None,
+                intermediate=bool(end < report['requested_target'] or report.get('interruption') or report.get('pending_stages')
+                                  or (report.get('chapter_contract') and not report.get('chapter'))),
                 incomplete=partial, calendar_only=report.get('status') == 'calendar_only',
                 rejected=bool((report.get('coverage') or {}).get('rejected_causes') or 'rejected' in unresolved),
                 unattempted=bool(unresolved & {'budget', 'group_limit'}),
