@@ -140,6 +140,7 @@ def test_sqlite_variant_assets_regeneration_legacy_reload_and_rollback(tmp_path,
     turn, url = commit('long_term')
     result = client.get(url)
     assert result.status_code == 200
+    assert 'no-store' in result.headers['cache-control']
     person = next(p for p in result.json()['people'] if p['id'] == cid)
     assert person['before']['portrait']['asset_id'] == ref['asset_id']
     asset = f"{url}/{cid}/before/{ref['asset_id']}"

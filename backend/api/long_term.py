@@ -22,18 +22,19 @@ def install(app, repo, credentials, public_job):
     base = "/api/saves/{sid}/turns/{tid}/chronicle/{variant}"
 
     @app.get(base)
-    def chronicle(sid: int, tid: int, variant: str):
+    def chronicle(sid: int, tid: int, variant: str, response: Response):
+        response.headers['Cache-Control'] = 'private, no-store'
         try:
             return read_chronicle(repo, sid, tid, variant)
         except LookupError:
-            raise HTTPException(404, "Хроника этого варианта недоступна.")
+            raise HTTPException(404, "Хроника этого варианта недоступна.", headers={"Cache-Control": "no-store"})
 
     @app.get(base + "/{cid}/{side}/{aid}")
     def portrait(sid: int, tid: int, variant: str, cid: str, side: Literal["before", "after"], aid: str):
         try:
             content = read_chronicle(repo, sid, tid, variant, image=(cid, side, aid))
         except (LookupError, ValueError):
-            raise HTTPException(404, "Портрет недоступен.")
+            raise HTTPException(404, "Портрет недоступен.", headers={"Cache-Control": "no-store"})
         return Response(content, media_type="image/png", headers={"Cache-Control": "private, no-store",
                         "X-Content-Type-Options": "nosniff"})
 
