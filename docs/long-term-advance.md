@@ -1,5 +1,21 @@
 # Long-term Advance
 
+## Period chronicle (LTA 03, #296)
+
+After a published advance, the game opens «Что изменилось за это время».
+Players can reopen the selected variant from the turn or from «Управление
+игрой → Хронология → Хроники длительных переходов». Character comparisons
+use the two historical cards, including the original crop, uploaded asset or
+procedural descriptor. The timeline retains witnessed events and visible domain
+transitions even when a later event restores the original value.
+
+The final History packet stores the report in the same commit as the variant.
+Older packets can be read from the active turn’s snapshots and the immutable
+History interval. A continuation uses the first segment on that branch.
+Reopening later checks the historical POV and current disclosure rules.
+Loading this view makes no provider calls and writes no Knowledge. The SQLite
+schema and recorded simulation contracts are unchanged.
+
 ## Hero autonomy (LTA 02, #295)
 
 New Narrative advances record LTA contract 3. The request stores the autonomous

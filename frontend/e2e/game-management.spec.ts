@@ -140,7 +140,7 @@ test("advance invalidates stale preview and preserves request after launch error
   );
   await page.goto("/");
   await gameAction(page, "Длительный переход");
-  const dialog = page.getByRole("dialog");
+  const dialog = page.getByRole("dialog", { name: "Длительный переход", exact: true });
   const submit = dialog.getByRole("button", {
     name: "Подтвердить длительный переход",
   });
@@ -170,12 +170,17 @@ test("advance invalidates stale preview and preserves request after launch error
   await page.unroute("**/long-term");
   await submit.click();
   await expect(dialog).toHaveCount(0);
+  const chronicle = page.getByRole("dialog", { name: "Что изменилось за это время" });
+  await expect(chronicle).toBeVisible();
+  await chronicle.getByRole("button", { name: "Вернуться к игре" }).click();
   await expect(
     page.locator(".skip-diagnostics").filter({ hasText: "Длительный переход" }),
   ).toBeVisible();
   await page.reload();
   const save = await (await request.get(`/api/saves/${selected.save}`)).json();
-  expect(save.state.last_long_term_advance.llm_calls).toBe(0);
+  const advance = save.state.last_long_term_advance;
+  expect(advance.requested_target - advance.start).toBe(14 * 24 * 60);
+  expect(advance.llm_calls).toBe(0);
 });
 
 test("ordinary time skip commits and remains independent of long-term advance", async ({

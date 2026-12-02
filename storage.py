@@ -204,6 +204,9 @@ class Storage(EngineStorage, RuntimeStorage, DocumentStorage):
                 if items is not None:
                     clause += f' AND {key} IN (SELECT value FROM json_each(?))'
                     params.append(json.dumps(sorted(items)))
+            temporal += """, CASE WHEN kind='long_term' THEN coalesce(json_extract(after_json,'$.world_state.camera.pov_actor_id'),
+                                      json_extract(after_json,'$.world_state.camera.controlled_actor_id')) END AS chronicle_observer,
+                                      CASE WHEN kind='long_term' THEN json_extract(after_json,'$.world_state.camera.controlled_actor_id') END AS chronicle_owner"""
             rows = [dict(row) for row in db.execute(
                 'SELECT id,sequence,user_text,assistant_text,kind,choices_json,changes_json,node_id,active_variant_id,memory_archived,pov_actor_id,audience_json,timing_json,CASE WHEN json_extract(changes_json,\'$.presentation.surface\') IS NOT NULL THEN \'{}\' ELSE before_json END AS before_json'
                 + temporal + ' FROM turns' + clause + ' ORDER BY sequence', params)]

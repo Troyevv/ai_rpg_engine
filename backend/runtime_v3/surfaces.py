@@ -1,5 +1,6 @@
 """Read projections of the one canonical history, including conservative legacy routing."""
 import json
+import re
 
 
 def route(snapshot, kind, config=None):
@@ -100,6 +101,13 @@ def physical_choice_source(turns, state, after_for=None):
     return None
 
 
+def visible_turn_text(kind, text):
+    # Before LTA 03, the generated footer counted private candidate groups.
+    if kind in ('long_term', 'regenerate') and text and text.startswith('Длительный переход: '):
+        return re.sub(r'\nРазрешено групп: [0-9]+\. Нерешённых причин: [0-9]+\.\Z', '', text)
+    return text
+
+
 def visible_changes(changes, state, actor):
     """Gameplay summaries only; omniscient Extraction/patches stay author-side."""
     from copy import deepcopy
@@ -111,6 +119,9 @@ def visible_changes(changes, state, actor):
     # the original recorded prose and canonical source remain untouched.
     from backend.runtime_v3.secrets import visible_fact_ids
     allowed=visible_fact_ids(state)
+    if 'long_term_advance' in result:
+        report = result['long_term_advance']
+        result['long_term_advance'] = {k: report[k] for k in ('start','actual_target','requested_target','llm_calls') if k in report}
     if 'facts' in result:
         result['facts']=[dict(f,known_by=[actor] if state['knowledge'].get(str(actor)+':'+f.get('id',''),{}).get('status')=='known' else [])
                          for f in result['facts'] if f.get('id') in allowed]

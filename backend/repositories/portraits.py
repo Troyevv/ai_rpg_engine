@@ -54,9 +54,13 @@ def asset(repo,sid,cid,aid):
         row,snapshot=load(db,sid,cid)
         if not any(p['asset_id']==aid and not p['deleted'] for p in snapshot['world_state']['characters'][cid]['portraits']):
             raise ValueError('Портрет недоступен.')
-        value=db.execute("SELECT content FROM portrait_assets WHERE id=? AND (world_id=? OR EXISTS (SELECT 1 FROM portrait_asset_access a WHERE a.asset_id=portrait_assets.id AND a.scope='world' AND a.owner=?))",(aid,row['world_id'],str(row['world_id']))).fetchone()
-        if value is None: raise ValueError('Портрет недоступен.')
-        return value[0]
+        return world_asset(db, row['world_id'], aid)
+
+
+def world_asset(db, world_id, aid):
+    value=db.execute("SELECT content FROM portrait_assets WHERE id=? AND (world_id=? OR EXISTS (SELECT 1 FROM portrait_asset_access a WHERE a.asset_id=portrait_assets.id AND a.scope='world' AND a.owner=?))",(aid,world_id,str(world_id))).fetchone()
+    if value is None: raise ValueError('Портрет недоступен.')
+    return value[0]
 
 
 def procedural_access(state,cid):

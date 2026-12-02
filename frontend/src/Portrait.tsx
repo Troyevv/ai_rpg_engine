@@ -26,10 +26,10 @@ function cropStyle(p:PortraitRef):CSSProperties {
  return {width:'100%',height:'100%',maxWidth:'none',left:0,top:0,objectFit:'cover',
   objectPosition:`${c.x*100}% ${c.y*100}%`,transform:`scale(${c.zoom})`,transformOrigin:`${c.x*100}% ${c.y*100}%`};
 }
-export function CharacterAvatar({subject,saveId,workspaceId,author=false,onClick,size=48,framing='avatar'}:{framing?:'avatar'|'plate';subject:PortraitSubject;saveId?:number;workspaceId?:string;author?:boolean;onClick?:()=>void;size?:number|string}) {
+export function CharacterAvatar({subject,saveId,workspaceId,imageUrl,author=false,onClick,size=48,framing='avatar'}:{framing?:'avatar'|'plate';imageUrl?:string;subject:PortraitSubject;saveId?:number;workspaceId?:string;author?:boolean;onClick?:()=>void;size?:number|string}) {
  const p=subject.portrait;
  // Keep failed requests tied to their identity: a late error cannot hide a new owner's image.
- const imageKey=`${workspaceId||saveId}:${author}:${subject.id}:${p?.asset_id}`;
+ const imageKey=`${imageUrl||workspaceId||saveId}:${author}:${subject.id}:${p?.asset_id}`;
  const [failedKey,setFailedKey]=useState<string|null>(null);
  useEffect(()=>setFailedKey(null),[imageKey]);
  const hasImage=!!(p&&(saveId||workspaceId)&&failedKey!==imageKey);
@@ -39,7 +39,7 @@ export function CharacterAvatar({subject,saveId,workspaceId,author=false,onClick
  const descriptor=subject.procedural_portrait;
  const generated=hasImage?null:proceduralPortrait(descriptor);
  const faceCrop=framing==='avatar'&&(descriptor?.version===4||descriptor?.version===3&&!descriptor.body_revision&&(descriptor.face_revision===3||descriptor.face_revision===4));
- const content=hasImage?<img key={imageKey} alt="" loading="lazy" decoding="async" src={portraitUrl(saveId,subject.id,p!,workspaceId,author)} style={cropStyle(p!)} onError={()=>setFailedKey(imageKey)}/>:generated?<img className={faceCrop?"procedural-portrait face-framing":"procedural-portrait"} src={generated} alt="" loading="lazy" decoding="async"/>:<>
+ const content=hasImage?<img key={imageKey} alt="" loading="lazy" decoding="async" src={imageUrl||portraitUrl(saveId,subject.id,p!,workspaceId,author)} style={cropStyle(p!)} onError={()=>setFailedKey(imageKey)}/>:generated?<img className={faceCrop?"procedural-portrait face-framing":"procedural-portrait"} src={generated} alt="" loading="lazy" decoding="async"/>:<>
   <svg viewBox="0 0 100 100" aria-hidden="true" data-silhouette={silhouette}>
    {silhouette==='female'?<>
     <path d="M67 27 C92 20 84 47 91 57 C77 59 69 49 73 35Z"/>
@@ -52,13 +52,14 @@ export function CharacterAvatar({subject,saveId,workspaceId,author=false,onClick
     <path d="M43 52 H57 L60 59 Q82 60 89 77 L93 96 H7 L11 77 Q18 60 40 59Z"/>
    </>:<><circle cx="50" cy="32" r="18"/><path d="M18 96 V82 A32 27 0 0 1 82 82 V96Z"/></>}
   </svg><span className="portrait-initials" data-count={Array.from(initials).length}>{initials}</span></>;
+ if(imageUrl && failedKey===imageKey)return <span className="chronicle-missing" role="img" aria-label="Сохранённое изображение недоступно">Изображение недоступно</span>;
  const className=`character-avatar${hasImage||generated?'':` avatar-fallback avatar-${silhouette}`}`;
  return onClick&&(hasImage||generated)?<button type="button" className={className} style={style} onClick={onClick} aria-label={`Открыть портрет: ${subject.name}`}>{content}</button>:<span className={className} style={style} role="img" aria-label={`Портрет: ${subject.name}`}>{content}</span>;
 }
 export function ViewablePortrait(props:Parameters<typeof CharacterAvatar>[0]) {
  const [open,setOpen]=useState(false);
  const p=props.subject.portrait;
- const src=p&&(props.workspaceId||props.saveId)?portraitUrl(props.saveId,props.subject.id,p,props.workspaceId,props.author):proceduralPortrait(props.subject.procedural_portrait);
+ const src=props.imageUrl||(p&&(props.workspaceId||props.saveId)?portraitUrl(props.saveId,props.subject.id,p,props.workspaceId,props.author):proceduralPortrait(props.subject.procedural_portrait));
  return <><CharacterAvatar {...props} onClick={src?()=>setOpen(true):undefined}/>
   {open&&src&&<OriginalViewer src={src} label={props.subject.name} onClose={()=>setOpen(false)}/>}</>;
 }

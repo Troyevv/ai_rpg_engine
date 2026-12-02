@@ -173,13 +173,13 @@ def test_profile_and_goals_keep_accepted_experience_across_hero_periods():
         if stage == 'long_term_narrative':
             calls.append(str(messages))
             return [NOTE]
-        wire = dict(hero_agency=ASSESSMENT, scene_steps=[dict(occurrence(), advance_candidate_ids=context_key[1:])],
+        wire = dict(hero_agency=ASSESSMENT, scene_steps=[dict(occurrence(), witnesses=['a'], advance_candidate_ids=context_key[1:])],
                     development_evidence=[dict(actor_id='a', source_event_id='experience', meaning='Освоил новый инструмент.',
                                                theme='craft', develops=dict(field='habits', text='Бережёт инструменты.'))])
         if len(calls) == 1:
             wire['character_changes'] = [dict(id='a', goals=['Открыть мастерскую'])]
         return [json.dumps(wire, ensure_ascii=False)]
-    after, _, report = run(before, dict(amount=5, unit='years', autonomy='full', max_llm_calls=6),
+    after, history, report = run(before, dict(amount=5, unit='years', autonomy='full', max_llm_calls=6),
                            config=CONFIG, generate=generate)
     profile = after['world_state']['characters']['a']['personality']
     habit, = profile['items'].values()
@@ -187,6 +187,12 @@ def test_profile_and_goals_keep_accepted_experience_across_hero_periods():
     assert {e['source_period'] for e in profile['evidence'].values()} == {p['id'] for p in report['periods']}
     assert 'Открыть мастерскую' in calls[1]
     assert ui_view(after)['characters'][0]['fields']['Привычки'] == 'Бережёт инструменты.'
+    from backend.runtime_v3.advance_chronicle import build
+    chronicle = build(before, after, [history])
+    hero, = chronicle['people']
+    assert any(c['label'] == 'Привычки' and c['after'] == habit['text'] for c in hero['changes'])
+    assert any(c['label'] == 'Цели' and c['after'] == 'Открыть мастерскую' for c in hero['changes'])
+    assert any(e['label'] == 'Привычки' and e['after'] == habit['text'] and e['basis'] for e in chronicle['timeline'])
 
 
 @pytest.mark.parametrize('evidence', [False, True])

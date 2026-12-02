@@ -36,6 +36,7 @@ it("clears chronology immediately on revision changes and ignores late responses
           save={save}
           timeSkip={noop}
           longTerm={noop}
+          showChronicle={noop}
           notices
           policy={noop}
           protagonist={noop}

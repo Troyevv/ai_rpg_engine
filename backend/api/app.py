@@ -19,6 +19,7 @@ from character_links import linked_markdown
 from backend.api.schemas import (World, Named, Generation, Turn, Retry, Revision, AbandonJob, Scene,
                                  Models, ModelIdentity, Load, Preferences, Markdown, Credential, VariantSelection, Actor, DocumentChange, Camera, Motivation, RelationshipEdit, Presentation)
 from backend.repositories.preparation import Repository
+from backend.runtime_v3.surfaces import visible_turn_text
 from backend.services.preparation import Preparation
 from backend.services.scene import scene_metadata
 from backend.services.coordinator import LOCAL_MODEL_LOCK
@@ -171,6 +172,8 @@ def create_app(db_path=None, recover=True):
         value['repairs'] = json.loads(value.get('repair_diagnostics_json') or '[]')
         value['warnings'] = json.loads(value.get('warnings_json','[]'))
         result = repo.public_job(value)
+        if result.get('narrative'):
+            result['narrative'] = visible_turn_text(value.get('kind'), result['narrative'])
         route = result.get('presentation', {})
         if route.get('surface') in ('phone', 'call') and value.get('save_id'):
             owner = repo.get_snapshot(value['save_id'])['world_state']['camera']['controlled_actor_id']
@@ -202,6 +205,11 @@ def create_app(db_path=None, recover=True):
         owner = value['state'].get('controlled_actor_id')
         projected=[]
         for t in value['turns']:
+            report_actor=t.pop('chronicle_observer', None)
+            report_owner=t.pop('chronicle_owner', None)
+            if t['kind']=='long_term':
+                t['assistant_text'] = visible_turn_text(t['kind'], t['assistant_text'])
+                t['chronicle_available']=report_owner==owner and report_actor==(value['state']['camera'].get('pov_actor_id') or owner)
             route=t['presentation']
             if route['surface']=='physical' or route.get('actor_id')==owner:
                 projected.append(t)
@@ -491,7 +499,7 @@ def create_app(db_path=None, recover=True):
             from backend.runtime_v3.selectors import ui_view
             state=ui_view(json.loads(row['after_json']))
             return {'mode':'playback','turn_id':tid,'sequence':row['sequence'],
-                    'narrative':row['assistant_text'],'user_text':row['user_text'],
+                    'narrative':visible_turn_text(row['kind'], row['assistant_text']),'user_text':row['user_text'],
                     'scene':scene_metadata(state),'pov_actor_id':row['pov_actor_id'],
                     'camera':state.get('camera'), 'world_clock':state.get('world_clock')}
 

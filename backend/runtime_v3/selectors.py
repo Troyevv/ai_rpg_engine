@@ -11,6 +11,8 @@ def public_advance_choices(interruption, decisions, *, state=None):
     """The preview and committed game view must have the same disclosure boundary."""
     if interruption and interruption.get('kind') == 'pregnancy_due':
         interruption = dict(kind='scene', minute=interruption['minute'])
+    if interruption:
+        interruption = {k:interruption[k] for k in ('kind','minute') if k in interruption}
     result = []
     for decision in decisions:
         if decision.get('kind') == 'birth':
@@ -35,6 +37,9 @@ def public_advance_choices(interruption, decisions, *, state=None):
                 if not row:
                     continue
                 context = row['description']
+            if decision['kind'] not in ('scheduled', 'hero_decision'):
+                # A planner opportunity may name a hidden relationship or goal.
+                continue
             decision = dict(id=decision['id'], kind=decision['kind'], context=context, domains=domains)
         result.append(decision)
     return dict(interruption=interruption, decisions=result)
@@ -255,25 +260,16 @@ def ui_view(snapshot, history=None):
     result['phone'] = phone_projection(dict(snapshot,world_state=state))
     result['runtime_version']=3
     report = snapshot.get('last_long_term_advance')
-    result['last_long_term_advance'] = ({k: deepcopy(report[k]) for k in ('start','requested_target','actual_target','interruption','llm_calls','max_llm_calls','decisions','accepted','unresolved','status','coverage') if k in report} if report else None)
+    result['last_long_term_advance'] = ({k: deepcopy(report[k]) for k in ('start','requested_target','actual_target','interruption','llm_calls','max_llm_calls','decisions','status') if k in report} if report else None)
     visible_report = result['last_long_term_advance']
     if visible_report:
-        visible_report.update(public_advance_choices(visible_report.get('interruption'), visible_report.get('decisions', []),
-                                                   state=state if report.get('execution_id') else None))
+        visible_report.update(public_advance_choices(visible_report.get('interruption'), visible_report.get('decisions', []), state=state))
+        # Candidate counts and off-camera summaries belong to GM diagnostics.
+        visible_report.update(accepted=[], unresolved=[])
+        if visible_report.get('status') in ('developed', 'quiet'):
+            visible_report['status'] = 'complete'
+        visible_report['rejected'] = any(r.get('reason') == 'rejected' for r in report.get('unresolved', []))
         if report.get('execution_id'):
-            # Off-camera prose and diagnostic source IDs are GM history. A later
-            # disclosure of one fact does not authorize the whole scene summary.
-            observer = camera['pov_actor_id'] or camera['controlled_actor_id']
-            from backend.runtime_v3.secrets import visible_fact_ids
-            known = visible_fact_ids(state)
-            events = {e['id']: e for e in history.get('events', [])}
-            visible_report['accepted'] = [
-                dict(summaries=[events[eid]['text'] for eid in visible])
-                for group in report['accepted']
-                if (visible := [eid for eid in group['event_ids'] if eid in events
-                                and observer in events[eid].get('witnesses', [])
-                                and set(events[eid].get('fact_ids', [])) <= known])]
-            visible_report['unresolved'] = [dict(reason=row['reason']) for row in visible_report['unresolved']]
             visible_report['event_mode'] = report['request'].get('event_mode', 'balanced')
             visible_report['total_calls'] = report.get('previous_calls', 0) + report['llm_calls']
             visible_report['next_stage'] = next(iter(report.get('pending_stages', [])), None)
@@ -292,6 +288,12 @@ def ui_view(snapshot, history=None):
     result['notifications']=notifications(state, history)
     from backend.runtime_v3.secrets import secure_game_view
     secure_game_view(result, state)
+    if visible_report and camera.get('pov_actor_id') in (observer, None):
+        # Preserve older clients' witnessed summaries, including historical
+        # LTA/1 groups, without serializing an omniscient scene.
+        safe_events = world['events']
+        visible_report['accepted'] = [dict(summaries=texts) for group in report.get('accepted', [])
+            if (texts := [safe_events[eid]['text'] for eid in group.get('event_ids', []) if eid in safe_events])]
     from backend.runtime_v3.notifications import story_notifications, visible_threads
     story_records = history.get('_story_receipts', history.get('state_changes', []))
     world['threads'] = visible_threads(state, story_records)

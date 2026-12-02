@@ -276,7 +276,8 @@ def test_lta_rejected_groups_report_survives_sqlite_reload_and_rollback(db,budge
     assert len(history(repo,sid)['events'])==len(history(Repository(repo.path),sid)['events'])==(0 if budget==4 else 1)
     assert after['world_state']['knowledge']==original['world_state']['knowledge']
     assert history(repo,sid)['state_changes'][-1]['report']==report
-    assert repo.get_save(sid)['state']['last_long_term_advance']['coverage']==report['coverage']
+    public = repo.get_save(sid)['state']['last_long_term_advance']
+    assert public['rejected'] and 'coverage' not in public
     repo.rollback_last(sid)
     assert repo.get_snapshot(sid)==original
 

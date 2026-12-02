@@ -6,7 +6,9 @@ from backend.runtime_v3.long_term import AdvanceRequest, new_contract, plan, per
 from backend.runtime_v3.calendar import calendar_label
 from backend.runtime_v3.selectors import public_advance_choices
 from pydantic import Field
-from fastapi import Query
+from fastapi import HTTPException, Query, Response
+from typing import Literal
+from backend.repositories.advance_chronicle import read as read_chronicle
 import engine
 
 
@@ -17,6 +19,25 @@ class Advance(Credential):
 
 
 def install(app, repo, credentials, public_job):
+    base = "/api/saves/{sid}/turns/{tid}/chronicle/{variant}"
+
+    @app.get(base)
+    def chronicle(sid: int, tid: int, variant: str, response: Response):
+        response.headers['Cache-Control'] = 'private, no-store'
+        try:
+            return read_chronicle(repo, sid, tid, variant)
+        except LookupError:
+            raise HTTPException(404, "Хроника этого варианта недоступна.", headers={"Cache-Control": "no-store"})
+
+    @app.get(base + "/{cid}/{side}/{aid}")
+    def portrait(sid: int, tid: int, variant: str, cid: str, side: Literal["before", "after"], aid: str):
+        try:
+            content = read_chronicle(repo, sid, tid, variant, image=(cid, side, aid))
+        except (LookupError, ValueError):
+            raise HTTPException(404, "Портрет недоступен.", headers={"Cache-Control": "no-store"})
+        return Response(content, media_type="image/png", headers={"Cache-Control": "private, no-store",
+                        "X-Content-Type-Options": "nosniff"})
+
     @app.post("/api/saves/{sid}/long-term/preview")
     def preview(sid: int, body: AdvanceRequest, context_length: int = Query(32768, ge=2048)):
         saved = repo.get_save(sid)
@@ -37,15 +58,15 @@ def install(app, repo, credentials, public_job):
         )
         periods, estimate = period_budget(snapshot, p.start, p.actual_target,
                                           {"context_length": context_length})
+        choices = public_advance_choices(p.interruption, [asdict(c) for c in p.candidates if c.requires_player],
+                                         state=snapshot["world_state"])
         return dict(
             estimated_calls=estimate, estimated_periods=periods, event_mode=body.event_mode, autonomy=body.autonomy,
             revision=saved["revision"],
             requested_target=p.requested_target,
             actual_target=p.actual_target,
             label=calendar_label(snapshot["world_state"], p.actual_target),
-            candidate_count=len(p.candidates),
-            **public_advance_choices(p.interruption, [asdict(c) for c in p.candidates if c.requires_player],
-                                     state=snapshot["world_state"] if EXTRACTION_VERSION >= 10 else None),
+            candidate_count=len(choices["decisions"]), **choices,
         )
 
     @app.post("/api/saves/{sid}/long-term")

@@ -128,7 +128,7 @@ def scripted_stream(**kwargs):
         if stage == 'long_term_extraction':
             yield json.dumps(dict(hero_agency=dict(domains=['career'], choice='irreversible',
                 conflicts_with_limits=False), role_changes=[dict(actor_id='qa_kirill', kind='education',
-                title='Долгая стажировка', significance='major')]), ensure_ascii=False)
+                title='Долгая стажировка', significance='major', perceived_by=['qa_kirill'])]), ensure_ascii=False)
         elif stage == 'long_term_narrative':
             yield 'Кириллу предложили длительную стажировку.'
         elif stage in ('narrative', 'long_term_arrival'):
