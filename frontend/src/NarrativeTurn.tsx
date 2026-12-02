@@ -1,4 +1,4 @@
-import {Plus, ChartNoAxesCombined, ChevronLeft, ChevronRight} from 'lucide-react';
+import {BookOpen, Plus, ChartNoAxesCombined, ChevronLeft, ChevronRight} from 'lucide-react';
 import {phoneText} from './lib/phone';
 import {memo, useRef} from 'react';
 import {motion,useReducedMotion} from 'framer-motion';
@@ -10,9 +10,9 @@ import {Timing} from './Timing';
 import {Button} from './components/ui/button';
 import {api} from './api';
 import type {Job,Save,World,Preferences,Turn} from './types';
-export const NarrativeTurn=memo(function NarrativeTurn({latest,hidden,t,i,save,world,prefs,busy,running,mainActor,turn,run,setSubmitted,refresh,setDiagnosticJob,setDiagnostics,openCharacter,job,reconnecting,stop,identity,committed,onPresented,liveTextRef,showTools=true,toolsOnly=false}: {
+export const NarrativeTurn=memo(function NarrativeTurn({latest,hidden,t,i,save,world,prefs,busy,running,mainActor,turn,run,setSubmitted,refresh,setDiagnosticJob,setDiagnostics,openCharacter,showChronicle,job,reconnecting,stop,identity,committed,onPresented,liveTextRef,showTools=true,toolsOnly=false}: {
  latest:boolean;hidden?:boolean;liveTextRef?:React.RefObject<HTMLDivElement|null>;
- showTools?:boolean;toolsOnly?:boolean;
+ showChronicle?:(variant:string)=>void;showTools?:boolean;toolsOnly?:boolean;
  t:Turn;i:number;save:Save;world:World;prefs:Preferences;mobile:boolean;busy:boolean;running:boolean;mainActor?:string;
  turn:(kind:'start'|'turn'|'regenerate'|'background',text?:string,target?:number,rollback?:boolean)=>Promise<void>;
  run:(fn:()=>Promise<void>)=>Promise<void>;setSubmitted:(j:Job|null)=>void;refresh:()=>void;
@@ -63,6 +63,8 @@ export const NarrativeTurn=memo(function NarrativeTurn({latest,hidden,t,i,save,w
                       <p>Историю можно продолжить. Часы и место показывают последние сохранённые данные и могут отставать от текста. Место, участников и знания можно поправить в инспекторе сцены.</p>
                     </details>}
                   {toolsOnly&&t.timing?.total!=null&&<details className="turn-timing"><summary>Время хода: {t.timing.total.toFixed(1)} с</summary><Timing timing={t.timing}/></details>}
+                  {t.chronicle_available&&showChronicle&&<Button variant="outline" onClick={()=>showChronicle(t.active_variant_id)}>
+                    <BookOpen size={16}/> Открыть хронику перехода</Button>}
                   <div className="variant-controls">
                     <span>Вариант</span>
                     {[-1,1].map(step=>{

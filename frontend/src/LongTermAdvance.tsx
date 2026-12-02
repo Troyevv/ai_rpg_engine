@@ -65,7 +65,6 @@ type Preview = {
   revision: number;
   label: string;
   interruption: { kind: string } | null;
-  candidate_count: number;
   decisions: { id: string; context: string; kind: string }[];
 };
 
@@ -333,7 +332,6 @@ export function LongTermAdvance({
               </p>
               {preview && (
                 <p>
-                  Причин для рассмотрения: {preview.candidate_count}.
                   Возможностей для героя: {preview.decisions.length}.
                 </p>
               )}

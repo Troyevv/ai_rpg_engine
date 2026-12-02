@@ -37,7 +37,7 @@ type Milestone = {
   actor_ids: string[];
   category: string;
 };
-function Chronology({ save }: { save: Save }) {
+function Chronology({ save,openReport }: { save: Save; openReport:(id:string)=>void }) {
   const [actor, setActor] = useState("");
   const [page, setPage] = useState(0);
   const [retry, setRetry] = useState(0);
@@ -92,6 +92,12 @@ function Chronology({ save }: { save: Save }) {
           Известные события этого прохождения, от новых к ранним.
         </p>
       </header>
+      {save.turns.some(t=>t.chronicle_available)&&<details className="management-card">
+        <summary>Хроники длительных переходов</summary>
+        {save.turns.filter(t=>t.chronicle_available).reverse().map(t=><p key={t.id}>
+          <Button variant="outline" onClick={()=>openReport(t.active_variant_id)}>Хроника · ход {t.sequence} <ArrowRight size={16}/></Button>
+        </p>)}
+      </details>}
       <details className="management-card">
         <summary>История главных героев</summary>
         {save.state.protagonist_periods?.length ? (
@@ -199,6 +205,7 @@ export function CurrentGame({
   save,
   timeSkip,
   longTerm,
+  showChronicle,
   notices,
   onNotices,
   policy,
@@ -211,6 +218,7 @@ export function CurrentGame({
   save: Save;
   timeSkip: () => void;
   longTerm: () => void;
+  showChronicle: (id:string)=>void;
   notices: boolean;
   onNotices: (v: boolean) => void;
   policy: () => void;
@@ -344,7 +352,7 @@ export function CurrentGame({
               </section>
             )}
             {tab === "history" && (
-              <Chronology
+              <Chronology openReport={id=>act(()=>showChronicle(id))}
                 key={`${save.id}:${save.state.controlled_actor_id}`}
                 save={save}
               />

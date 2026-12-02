@@ -941,6 +941,11 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
             for section, rows in resolved.history.items():
                 if section == 'turns' and config.get('_lta_contract') == 3 and partial:
                     continue  # Rejected actions in the draft cannot become literary canon.
+                if section in ('movements', 'relationship_changes', 'state_changes'):
+                    # Several accepted groups may share a turn ID. Keep the
+                    # instant of each transition for historical comparisons.
+                    for row in rows:
+                        row.setdefault('minute', minute)
                 batch[section].extend(rows)
             developed = bool(resolved.history["events"]) or bool(period_id and any(
                 resolved.state[key] != resolution_state[key] for key in resolution_state

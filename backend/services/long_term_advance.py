@@ -173,9 +173,6 @@ def execute(storage, job, handle, chat_stream, config):
         text += "\nНа этом этапе продвинулись календарь и объективные процессы."
     elif report['status'] == 'calendar_only':
         text += "\nИзменился календарь. Жизнь NPC в этом переходе не моделировалась."
-    elif report['status'] == 'quiet':
-        text += "\nРассмотренные ситуации пока не привели к новым событиям."
-    text += f"\nРазрешено групп: {len(report['accepted'])}. Нерешённых причин: {len(report['unresolved'])}."
     choices, warnings = [], []
     arrival = after.pop('_public_arrival', None)
     if arrival:
@@ -185,6 +182,9 @@ def execute(storage, job, handle, chat_stream, config):
     storage.job_progress(job["id"], "validating", narrative=text, complete=True)
     if not handle.cancelled.is_set():
         summary = {k:report[k] for k in ('start','requested_target','actual_target','status','llm_calls')} if sequential else report
+        from backend.repositories.advance_chronicle import project
+        with storage.connect() as db:
+            batch['advance_chronicle'] = project(db, job['save_id'], before, after, final=batch)
         storage.commit_job(job['id'], after, choices, dict(long_term_advance=summary,
                            interpretation_warnings=warnings+social_warnings), history_batch=batch)
 

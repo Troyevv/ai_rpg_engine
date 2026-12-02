@@ -44,6 +44,7 @@ test('209: father can play the delivery scene and advance again', async ({ page,
     const before = await saved();
     await dialog.getByRole('button', {name: 'Подтвердить длительный переход'}).click();
     await expect.poll(async () => (await saved()).turns.length).toBe(before.turns.length + 1);
+    await page.getByRole('button',{name:'Вернуться к игре',exact:true}).click();
     return (await saved()).state.last_long_term_advance;
   }
   const previewResponse = await request.post(`/api/saves/${selected.save}/long-term/preview`, {
@@ -94,12 +95,13 @@ test('#250 rejected LTA groups show incomplete coverage after reload', async ({p
   const view = async () => (await request.get(`/api/saves/${selected.save}`)).json();
   await expect.poll(async () => (await view()).state.last_long_term_advance?.status).toBe('incomplete');
   const before = await view();
-  expect(before.state.last_long_term_advance.coverage.rejected_causes).toBeGreaterThan(0);
+  expect(before.state.last_long_term_advance.rejected).toBe(true);
+  expect(before.state.last_long_term_advance).not.toHaveProperty('coverage');
   expect(before.state.last_long_term_advance.llm_calls).toBeLessThanOrEqual(4);
   await page.reload();
   const result = page.locator('.advance-result');
   await expect(result).toContainText('Симуляция неполная');
-  await expect(result).toContainText('Отклонено причин:');
+  await expect(result).toContainText('отклонена при проверке');
   expect((await view()).state.last_long_term_advance).toEqual(before.state.last_long_term_advance);
   await expect(page.getByLabel('Своё действие или реплика')).toBeEnabled();
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
@@ -148,6 +150,7 @@ test('LTA 01 preserves the goal, event mode and portrait identity across reload'
   await confirm.click();
   await expect.poll(async () => (await saved()).state.last_long_term_advance.actual_target).toBe(partial.requested_target);
   expect(await art()).toEqual({...before,stage:'adult',visual_age:'young_adult'});
+  await page.getByRole('button',{name:'Вернуться к игре',exact:true}).click();
   await portrait('after');
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
 });
@@ -231,4 +234,64 @@ test('LTA 02 previews every pairing of autonomy and event direction', async ({pa
       await expect(dialog.getByRole('button', {name:'Подтвердить длительный переход'})).toBeEnabled();
     }
   }
+});
+
+test('LTA 03 compares historical portraits and reopens the selected chronicle from history', async ({page,request},info)=>{
+  const {defaults}=await import('../src/types');
+  const selected=await (await request.post('/test/long-term-seed?sequential=true')).json();
+  const profile='lta296-'+selected.save;
+  const url=`/api/saves/${selected.save}`;
+  const config={...defaults.game,model:'lta295-test',context_length:65536};
+  await request.put(`/api/settings/${profile}`,{data:{...defaults,game:config}});
+  await request.put(`/api/worlds/${selected.world}/presentation`,{data:{theme_id:info.project.name==='desktop'?'graphite':'parchment'}});
+  const saved=async()=>(await request.get(url)).json();
+  const before=await saved();
+  // An accepted, observed education phase precedes the calendar-only continuation.
+  const start=await request.post(url+'/long-term',{data:{revision:before.revision,config,
+    request:{amount:8,unit:'years',autonomy:'full',max_llm_calls:2}}});
+  expect(start.ok()).toBe(true);
+  await expect.poll(async()=>(await saved()).turns.length).toBe(before.turns.length+1);
+  await page.addInitScript(({selected,profile})=>{
+    localStorage.setItem('selection',JSON.stringify(selected));
+    localStorage.setItem('profile',profile);
+  },{selected,profile});
+  await page.goto('/');
+  await gameAction(page,'Длительный переход');
+  const dialog=page.getByRole('dialog');
+  await chooseOption(dialog.getByLabel('Продолжение перехода'),'resume');
+  await dialog.getByText(/Подробности симуляции/).click();
+  await dialog.getByLabel('Лимит обращений к модели').fill('0');
+  await dialog.getByRole('button',{name:'Подтвердить длительный переход'}).click();
+  const book=page.getByRole('dialog',{name:'Что изменилось за это время'});
+  await expect(book).toBeVisible();
+  await chooseOption(book.getByLabel('Персонаж хроники'),'qa_timur');
+  const pair=book.locator('.chronicle-portraits');
+  await expect(pair).toContainText('12 лет');
+  await expect(pair).toContainText('20 лет');
+  const art=pair.locator('img');
+  await expect(art).toHaveCount(2);
+  await expect.poll(()=>art.evaluateAll(images=>images.every(img=>(img as HTMLImageElement).naturalWidth>0))).toBe(true);
+  expect(await art.nth(0).getAttribute('src')).not.toEqual(await art.nth(1).getAttribute('src'));
+  expect(await book.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
+  await book.screenshot({path:info.outputPath('chronicle.png')});
+  await book.getByRole('button',{name:'Хронология',exact:true}).click();
+  await chooseOption(book.getByLabel('Категория хроники'),'Образование');
+  await chooseOption(book.getByLabel('Персонаж хроники'),'qa_kirill');
+  await expect(book.locator('.chronicle-timeline')).toContainText('Долгая стажировка');
+  await expect(book.locator('.chronicle-timeline h3').first()).toContainText('День');
+  await book.getByRole('button',{name:'Вернуться к игре'}).click();
+  await page.reload();
+  await page.getByRole('button',{name:'Управление игрой'}).click();
+  await page.getByRole('tab',{name:'Хронология'}).click();
+  await page.getByText('Хроники длительных переходов',{exact:true}).click();
+  await page.route('**/chronicle/*', route=>route.fulfill({status:503, json:{detail:'Архив временно недоступен'}}),{times:1});
+  // The earlier segment has its own report after the continuation.
+  await page.getByRole('button',{name:/Хроника · ход/}).last().click();
+  await expect(book.getByRole('alert')).toContainText('Архив временно недоступен');
+  await book.getByRole('button',{name:'Повторить загрузку'}).click();
+  await expect(book).toContainText('Исчерпан лимит');
+  await chooseOption(book.getByLabel('Категория хроники'),'Образование');
+  await expect(book.locator('.chronicle-person')).toContainText('Долгая стажировка');
+  await book.getByRole('button',{name:'Карточка',exact:true}).first().click();
+  await expect(page.locator('.character-profile')).toBeVisible();
 });
