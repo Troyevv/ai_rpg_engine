@@ -69,13 +69,13 @@ class PeriodAuthority:
     wishes: str
     limits: str
 
-    def instructions(self):
+    def instructions(self, *, tracked=False):
         settings = dict(mode=self.mode, wishes=self.wishes, limits=self.limits, forbidden=sorted(self.blocked))
         return (
             f'Герой периода {self.actor}. Настройки игрока на этот интервал: '
             + json.dumps(settings, ensure_ascii=False)
-            + '. Пожелания задают направление, а не исход или чувства других людей. '
-            'Учитывай характер, возраст, доступные герою сведения и опыт. В player_controlled оставь '
+            + ('. Пожелания задают направление, а не исход или чувства других людей. ' if not tracked else '. ')
+            + 'Учитывай характер, возраст, доступные герою сведения и опыт. В player_controlled оставь '
             'значимый выбор открытым, в natural остановись перед необратимым выбором (переезд, семья, '
             'крупная перемена карьеры, постоянная смена внешности или ценностей); в full возможен '
             'самостоятельный путь. Запреты обязательны везде. При остановке опиши возможность без исхода.'

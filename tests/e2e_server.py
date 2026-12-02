@@ -122,6 +122,11 @@ def scripted_stream(**kwargs):
         else:
             yield berezovsk_followup['data']['narrative']
         return
+    if kwargs.get('model') == 'wish-test':
+        from backend.services.provider_attempt import identity
+        from lta_wishes_fixture import reply
+        yield reply(identity()['stage'], kwargs['messages'])
+        return
     if kwargs.get('model') in ('lta295-test','lta297-test','lta297-quiet'):
         from backend.services.provider_attempt import identity
         stage = identity()['stage']
@@ -922,7 +927,7 @@ fixture_windows = {
     'local-model': 32768, 'test': 32768, 'test-model': 32768,
     'handoff-test': 131072, 'provenance-test': 40960, 'integrated-test': 49152,
     'agency249-test': 49152, 'berezovsk-followup-test': 131072, 'scene255-test': 65536,
-    'lta295-test': 65536, 'lta297-test': 65536, 'lta297-quiet': 65536, 'lta250-test': 49152, 'policy252-test': 65536, 'scene263-test': 65536,
+    'wish-test': 65536, 'lta295-test': 65536, 'lta297-test': 65536, 'lta297-quiet': 65536, 'lta250-test': 49152, 'policy252-test': 65536, 'scene263-test': 65536,
     'frame263-test': 65536, 'blank263-test': 65536,
     'chat-fixture': 65536, 'chat-summary-fixture': 65536, 'chat-small-fixture': 8192,
     'chat-markdown-fixture': 65536, 'chat-mobile-fixture': 65536,
@@ -1126,7 +1131,7 @@ if __name__ == '__main__':
         return {'world':result['world'],'save':result['save']}
 
     @app.post('/test/long-term-seed')
-    def long_term_seed(pregnancy: bool = False, sequential: bool = False, custom: bool = False):
+    def long_term_seed(pregnancy: bool = False, sequential: bool = False, custom: bool = False, wishes: bool = False):
         from devtools.narrative_test_world import load_fixture
         extraction_versions.EXTRACTION_VERSION = 5
         result=load_fixture(app.state.repository,'pregnancy' if pregnancy else 'long-term')
@@ -1136,6 +1141,9 @@ if __name__ == '__main__':
             repo = app.state.repository
             snapshot = repo.get_snapshot(result['save'])
             world = snapshot['world_state']
+            if wishes:
+                from lta_wishes_fixture import household
+                household(snapshot)
             if custom:
                 cal = world['meta']['calendar']
                 cal['start_date'] = '2026-13-03'

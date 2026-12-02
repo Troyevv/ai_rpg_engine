@@ -244,6 +244,10 @@ def arrival_context(after, before, batch, report, config, history, turns, pinned
             'Покажи знакомые POV перемены через обстановку, поведение и реплики. '
             'Оставь живую ситуацию для ответа, не пересказывай хронику. '
             'Делегирование закончилось: никаких решений или реплик за игрока.')
+        if report.get('wish_threads'):
+            from backend.runtime_v3.advance_wishes import known_progress
+            pov = current['camera'].get('pov_actor_id') or current['camera']['controlled_actor_id']
+            direction['confirmed_period_changes'] = known_progress(report['wish_threads'], current, pov, history['events'])
         history = dict(history, events=[*history['events'], *batch['events']])
     return build_context(camera_view, turns, instruction, 'turn', config.get('context_length', 32768), limit,
                          world_history=history, extraction_contract=config['_extraction_contract'],

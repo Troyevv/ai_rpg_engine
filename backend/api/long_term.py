@@ -65,6 +65,11 @@ def install(app, repo, credentials, public_job):
 
         from backend.runtime_v3.player_actions import EXTRACTION_VERSION
         contract = new_contract(snapshot, body, EXTRACTION_VERSION)
+        from backend.runtime_v3.advance_wishes import threads
+        prior = snapshot.get('last_long_term_advance') or {}
+        wishes = prior.get('wish_threads', []) if body.resume_id else []
+        if not body.resume_id and body.wishes.strip() and contract == 4:
+            wishes = threads(snapshot, body.wishes)
         p = plan(
             snapshot,
             body,
@@ -73,7 +78,7 @@ def install(app, repo, credentials, public_job):
                     repo, snapshot.get("history_head")
                 ),
                 "_milestone_query": reader(repo, snapshot.get("history_head")),
-            }, version=EXTRACTION_VERSION, hero_periods=contract >= 3, calendar_weeks=contract == 4,
+            }, version=EXTRACTION_VERSION, hero_periods=contract >= 3, calendar_weeks=contract == 4, wish_threads=wishes,
             visits=(snapshot.get("last_long_term_advance") or {}).get("visits", {}),
         )
         periods, estimate = period_budget(snapshot, p.start, p.actual_target,

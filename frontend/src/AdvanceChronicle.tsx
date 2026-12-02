@@ -16,6 +16,7 @@ type Person = {id:string;name:string;hero:boolean;before:Side|null;after:Side;ch
 type Entry = Change & {minute:number|null;date:string|null;actors:string[];basis?:string};
 type Report = {
   chapter?:Chapter;
+  wishes?:{text:string; status:'fulfilled'|'partial'|'unfulfilled'; reason:string}[];
   calendar?:{system?:string;month_names?:string[]};unknown?:boolean;start:string;end:string;target:string;stop:'decision'|'budget'|'arrival_error'|'call'|'protagonist'|'boundary'|null;
   calendar_only:boolean;incomplete:boolean;rejected:boolean;unattempted:boolean;people:Person[];timeline:Entry[];
 };
@@ -75,6 +76,13 @@ function Contents({report,save,path,openCard}:{report:Report;save:Save;path:stri
       {report.unattempted&&<p>Часть возможностей осталась без рассмотрения.</p>}
       {report.calendar_only&&<p>В этом периоде календарь и объективные процессы обновились автоматически.</p>}
     </aside>}
+    {!!report.wishes?.length && <section className="chronicle-wishes" aria-label="Пожелания на период">
+      <h3>Пожелания на период</h3><ul>{report.wishes.map((wish,index)=><li key={index}>
+        <strong>{wish.text}</strong>
+        <span>{{fulfilled:'Реализовано полностью',partial:'Реализовано частично',unfulfilled:'Не реализовано'}[wish.status]}</span>
+        <p>{wish.reason}</p>
+      </li>)}</ul>
+    </section>}
     <nav className="chronicle-tabs" aria-label="Разделы хроники">{(['people','events'] as const).map(value=>
       <button key={value} type="button" aria-pressed={tab===value} onClick={()=>{setTab(value);setPage(0);setActor('');setCategory('')}}>
         {value==='people'?<UsersRound size={17}/>:<ListTree size={17}/>}

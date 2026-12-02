@@ -38,6 +38,7 @@ type Restriction = keyof typeof restrictions;
 
 export type AdvanceRequest = {
   autonomy: keyof typeof autonomyModes;
+  wish_mode?: "desired" | "authored";
   wishes: string;
   limits: string;
   forbidden: Restriction[];
@@ -89,7 +90,7 @@ export function LongTermAdvance({
     max_llm_calls: null,
     event_mode: "balanced",
     reason: "",
-    autonomy: "player_controlled", wishes: "", limits: "", forbidden: [],
+    autonomy: "player_controlled", wish_mode: "desired", wishes: "", limits: "", forbidden: [],
   });
   const continuation = save.state.last_long_term_advance?.continuation;
   const [resume, setResume] = useState(!!save.state.last_long_term_advance?.decision_played && !!continuation);
@@ -97,7 +98,7 @@ export function LongTermAdvance({
   const [resumeBudget, setResumeBudget] = useState<number | null>();
   const effective = continuing ? {
     ...request, ...continuation, autonomy: continuation.autonomy ?? "player_controlled",
-    wishes: continuation.wishes ?? "", limits: continuation.limits ?? "", forbidden: continuation.forbidden ?? [],
+    wish_mode: continuation.wish_mode ?? "desired", wishes: continuation.wishes ?? "", limits: continuation.limits ?? "", forbidden: continuation.forbidden ?? [],
     max_llm_calls: resumeBudget === undefined ? continuation.max_llm_calls : resumeBudget,
   } : request;
   const [result, setResult] = useState<{ key: string; value: Preview } | null>(
@@ -123,26 +124,27 @@ export function LongTermAdvance({
   useEffect(() => {
     if (!open || !valid) return;
     const controller = new AbortController();
-    setResult(null);
-    setFailure(null);
-    api<Preview>(
-      `/saves/${save.id}/long-term/preview?context_length=${contextLength}`,
-      effective,
-      "POST",
-      controller.signal,
-    )
-      .then((value) => {
-        if (!controller.signal.aborted) setResult({ key, value });
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setFailure({ key, message: e.message });
-      });
-    return () => controller.abort();
+    const timer = window.setTimeout(() => {
+      api<Preview>(
+        `/saves/${save.id}/long-term/preview?context_length=${contextLength}`,
+        effective,
+        "POST",
+        controller.signal,
+      )
+        .then((value) => {
+          if (!controller.signal.aborted) { setFailure(null); setResult({ key, value }); }
+        })
+        .catch((e) => {
+          if (!controller.signal.aborted) setFailure({ key, message: e.message });
+        });
+    }, 300);
+    return () => { window.clearTimeout(timer); controller.abort(); };
   }, [key, valid]);
   useEffect(() => {
     setSubmitError("");
   }, [open, request]);
-  const preview = result?.key === key ? result.value : null;
+  const preview = result?.value;
+  const currentPreview = failure?.key !== key && valid && result?.key === key && result.value.revision === save.revision;
   const error = failure?.key === key ? failure.message : null;
   return (
     <Dialog
@@ -183,8 +185,7 @@ export function LongTermAdvance({
               locked.current ||
               disabled ||
               !valid ||
-              !preview ||
-              preview.revision !== save.revision
+              !currentPreview
             )
               return;
             locked.current = true;
@@ -254,11 +255,21 @@ export function LongTermAdvance({
               <span className="muted">{boundaries[effective.autonomy]}</span>
             </label>
             <label className="management-field">
+              Режим пожеланий
+              <Choice aria-label="Режим пожеланий" value={effective.wish_mode ?? "desired"} disabled={continuing}
+                onValueChange={value => setRequest({...request, wish_mode: value as AdvanceRequest["wish_mode"]})}>
+                <option value="desired">Желаемое развитие</option>
+                <option value="authored">Заданный сюжет</option>
+              </Choice>
+            </label>
+            <label className="management-field">
               Пожелания на период
               <textarea rows={2} disabled={continuing} maxLength={1000} value={effective.wishes}
                 placeholder="Например, уделять больше времени учёбе и близким"
                 onChange={e => setRequest({...request, wishes: e.target.value})} />
-              <span className="muted">Пожелания задают направление. Исход и взаимность зависят от обстоятельств.</span>
+              <span className="muted">{effective.wish_mode === "authored"
+                ? "Ты задаёшь ключевые события. Ведущий раскрывает их причины и последствия. За пределами выбранной автономии игра остановится для твоего решения. Запреты и согласие участников сохраняются."
+                : "Пожелания задают направление. Исход и взаимность зависят от обстоятельств."}</span>
             </label>
             <details className="advance-details">
               <summary>Ограничения героя{effective.forbidden.length ? ` · ${effective.forbidden.length}` : ""}</summary>
@@ -340,7 +351,7 @@ export function LongTermAdvance({
           <div
             className="advance-destination"
             aria-live="polite"
-            aria-busy={valid && !preview && !error}
+            aria-busy={valid && !currentPreview && !error}
           >
             <div>
               <span className="management-kicker">Сейчас</span>
@@ -406,8 +417,7 @@ export function LongTermAdvance({
                   disabled ||
                   submitting ||
                   !valid ||
-                  !preview ||
-                  preview.revision !== save.revision
+                  !currentPreview
                 }
               >
                 Подтвердить длительный переход

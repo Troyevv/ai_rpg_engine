@@ -1,0 +1,199 @@
+"""Player-authored period directions and receipts for accepted outcomes on this branch."""
+import json
+import re
+from typing import Literal
+
+from pydantic import Field, ValidationError
+from backend.runtime_v3.models import StrictModel, identity
+from backend.runtime_v3.scope import actor_aliases, mentions
+
+
+def threads(snapshot, text):
+    cards = snapshot['character_cards']
+    state = snapshot['world_state']
+    names = {c['id']: actor_aliases(dict(c, name=state['characters'][c['id']].get('display_name') or c['name']))
+             for c in cards if c['id'] in state['characters']}
+    lines = re.split(r'(?<=[.!?])\s+|[\r\n]+', text.strip())
+    return [dict(id=f'w{i+1}', text=line, actors=[cid for cid, aliases in names.items() if mentions(line, aliases)],
+                 start=state['meta']['world_time'], first_turn=state['meta']['turn_id']+1,
+                 attempts=0, complete=False, proofs=[]) for i, line in enumerate(lines) if line.strip()]
+
+
+class Evidence(StrictModel):
+    kind: Literal['relation', 'residence', 'household', 'role', 'event']
+    actor: str = ''
+    target: str = ''
+    co_residents: list[str] = Field(default_factory=list, max_length=32)
+    value: str = ''
+
+
+class Outcome(StrictModel):
+    wish_id: str
+    status: Literal['unfulfilled', 'partial', 'fulfilled']
+    obstacle: Literal['deferred', 'declined', 'circumstances'] | None = None
+    evidence: list[Evidence] = Field(min_length=1, max_length=12)
+
+
+def known_progress(items, state, actor, history_events=()):
+    from backend.runtime_v3.reproduction import known_birth
+    from backend.runtime_v3.secrets import visible_fact_ids
+    from backend.runtime_v3.kinship import knowledge_status
+    # Use the POV's disclosure rules, including domain-specific protected facts.
+    proofs = [p for w in items for p in w['proofs']]
+    if not proofs:
+        return []
+    view = dict(state, camera=dict(state['camera'], controlled_actor_id=actor))
+    allowed = visible_fact_ids(view)
+    known = {fid for fid in allowed if knowledge_status(state, actor, fid) == 'known'}
+    public = known | {fid for fid in allowed if state['facts'][fid]['visibility'] == 'public'}
+    ids = {p['event'] for p in proofs if 'event' in p}
+    events = {e['id']:e for e in history_events if e['id'] in ids and actor in e.get('witnesses', [])
+              and set(e.get('fact_ids', [])) <= public and not e.get('remote_interaction_id')
+              and all(known_birth(state, cid, actor) for cid in e.get('participants', []) + e.get('witnesses', []))} if ids else {}
+    return list(dict.fromkeys(text for item in items for text in visible_evidence(item, state, known, events)))
+
+
+def instructions(items, mode, state, actor, history_events):
+    direction = ('Автор задал события периода. Раскрой, как они происходят, их причины и последствия. '
+                 'Если мешают канон, риск, запрет или граница полномочий, остановись у этой границы.'
+                 if mode == 'authored' else
+                 'Это предпочтительное направление; развивай его при подходящих обстоятельствах. Исход открыт.')
+    return (' Сюжетные линии этого периода: ' + json.dumps([
+        dict(wish_id=w['id'], text=w['text'], actors=w['actors'], previous_attempts=w['attempts'],
+             confirmed=known_progress([w], state, actor, history_events))
+        for w in items], ensure_ascii=False) + '. ' + direction +
+        ' Участники перечислены для планирования, это не их Knowledge, согласие или физическое присутствие. '
+        'Сверяйся с каноном: продолжай начатое, не повторяй совершённое. '
+        'Покажи собственные решения участников и различай предложение, взаимность, визит и постоянное жильё.')
+
+
+EXTRACTION = ('wish_outcomes связывает каждое продвинувшееся пожелание с результатами ЭТОЙ сцены. '
+              'fulfilled — достигнут весь исход с учётом прежнего канона, partial — только часть. '
+              'Для отношений evidence={kind:"relation",actor:ID,target:ID,value:вид связи}; '
+              'для жилья {kind:"residence",actor:ID,target:ID места}; для роли {kind:"role",actor:ID,value:название}. '
+              'Для совместного проживания используй household с actor переезжающего, target места и '
+              'co_residents — ID всех, с кем он теперь живёт. Проверь их активное жильё. '
+              'Эти ссылки требуют обычных social_relation_changes, residence_changes или role_changes. '
+              'Для другого самостоятельного события используй {kind:"event",value:локальный id scene_step}. '
+              'Не подменяй доменную запись событием. При состоявшемся отказе или препятствии укажи '
+              'unfulfilled, obstacle=declined/deferred/circumstances и ссылку на само событие. Иначе оставь список пустым.')
+
+
+def established_in_interval(row, item):
+    # A previous period or an intervening ordinary decision can own the phase.
+    return (row.get('since') is not None and row['since'] >= item['start']
+            and row.get('source_turn') is not None and row['source_turn'] >= item['first_turn'])
+
+
+def receipt(ref, before, resolved, turn, namespace, item):
+    actors = set(item['actors'])
+    if ref.kind == 'event':
+        for event in resolved.history['events']:
+            if (event.get('local_id') == identity('scene-step', turn, namespace, ref.value)
+                    and (not actors or actors.intersection(event.get('participants', [])))):
+                return dict(event=event['id'])
+        return None
+    if actors and not actors.intersection([ref.actor, ref.target]):
+        return None
+    section = {'relation':'objective_relations', 'residence':'residences', 'role':'roles'}[ref.kind]
+    for key, row in resolved.state[section].items():
+        if row['status'] != 'active' or (before[section].get(key) == row and not established_in_interval(row, item)):
+            continue
+        if ref.kind == 'relation':
+            matches = {row['source_id'], row['target_id']} == {ref.actor, ref.target} and row['kind'] == ref.value
+        elif ref.kind == 'residence':
+            matches = row['actor_id'] == ref.actor and row['location_id'] == ref.target
+        else:
+            matches = row['actor_id'] == ref.actor and row['title'] == ref.value
+        if matches:
+            return dict(section=section, entity=key, fact=row.get('fact_id'))
+    return None
+
+
+def household_receipts(ref, before, resolved, item):
+    actors = set(item['actors'])
+    members = {ref.actor, *ref.co_residents}
+    if len(members) < 2 or (actors and not actors.intersection(members)):
+        return [None]
+    homes = {row['actor_id']:row for row in resolved.state['residences'].values()
+             if row['actor_id'] in members and row['location_id'] == ref.target and row['status'] == 'active'}
+    changed = {cid for cid, row in homes.items()
+               if before['residences'].get(row['id']) != row or established_in_interval(row, item)}
+    if not changed:
+        return [None]
+    return [dict(section='residences', entity=homes[cid]['id'], fact=homes[cid].get('fact_id'),
+                 preexisting=cid not in changed)
+            if cid in homes else None for cid in sorted(members)]
+
+
+def record(items, outcomes, before, resolved, turn, namespace, partial):
+    by_id = {w['id']: w for w in items}
+    for data in outcomes if isinstance(outcomes, list) else []:
+        try:
+            claim = Outcome.model_validate(data)
+        except ValidationError:
+            continue  # Optional report metadata cannot invalidate an accepted world change.
+        item = by_id.get(claim.wish_id)
+        if item is None:
+            continue
+        evidence = []
+        for ref in claim.evidence:
+            if ref.kind == 'household':
+                evidence.extend(household_receipts(ref, before, resolved, item))
+            else:
+                evidence.append(receipt(ref, before, resolved, turn, namespace, item))
+        if claim.status == 'unfulfilled':
+            # An accepted refusal explains the obstacle; it does not fulfill the wish.
+            witness = next((p for p in evidence if p and 'event' in p), None)
+            if witness and claim.obstacle:
+                item['obstacle'] = dict(kind=claim.obstacle, event=witness['event'])
+            continue
+        for proof in evidence:
+            if proof and proof not in item['proofs']:
+                item['proofs'].append(proof)
+        if claim.status == 'fulfilled' and all(evidence) and (not partial or all('fact' in p for p in evidence)):
+            item['complete'] = True
+            item.pop('obstacle', None)
+
+
+def visible_evidence(item, state, facts, events):
+    texts = []
+    changed = False
+    for proof in item['proofs']:
+        if proof.get('fact') in facts:
+            texts.append(state['facts'][proof['fact']]['text'])
+        elif proof.get('event') in events:
+            texts.append(events[proof['event']]['text'])
+        else:
+            continue
+        changed |= not proof.get('preexisting', False)
+    # Knowing the old residents cannot reveal that someone secretly moved in.
+    return texts if changed else []
+
+
+def public_results(report, state, facts, events):
+    results = []
+    for item in report.get('wish_threads', []):
+        visible = visible_evidence(item, state, facts, events)
+        complete = item['complete'] and bool(visible) and len(visible) == len(item['proofs'])
+        obstacle = item.get('obstacle') or {}
+        barrier = events.get(obstacle.get('event'))
+        status = 'fulfilled' if complete else 'partial' if visible else 'unfulfilled'
+        if visible:
+            reason = ' '.join(dict.fromkeys(visible))
+        elif barrier:
+            reason = barrier['text']
+        elif report.get('awaiting_decision'):
+            reason = 'Переход остановлен для решения игрока.'
+        elif not report.get('max_llm_calls') or report.get('stop_reason') == 'budget':
+            reason = 'В пределах выделенного бюджета подтверждения не получено.'
+        elif item.get('blocked') == 'lta_npc_assent_missing':
+            reason = 'В доступной истории нет подтверждения взаимного согласия.'
+        elif item.get('blocked') == 'lta_explicit_limit':
+            reason = 'Предложенное развитие выходит за заданные игроком ограничения.'
+        else:
+            reason = 'Доступная герою история периода не подтверждает этот исход.'
+        if status == 'partial':
+            reason += ' ' + (barrier['text'] if barrier else 'Остальная часть пожелания пока не подтверждена.')
+        results.append(dict(text=item['text'], status=status, reason=reason))
+    return results

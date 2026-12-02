@@ -34,15 +34,38 @@ chronicle in History. Animation, replay, title fallback and report viewing
 make zero provider calls. Escape or «Пропустить» opens the scene immediately.
 The «Плавные анимации» setting and system reduced-motion preference also apply.
 
+### Period wishes
+
+«Желаемое развитие» prioritizes a possible direction. «Заданный сюжет» gives
+the author key events to develop within the selected autonomy, consent, risk
+policy and explicit limits. When the hero must decide personally, the usual
+decision boundary applies. A dated obligation keeps priority in either mode.
+
+The planner keeps each sentence or line of the player's wishes with the
+selected branch. Named characters use the same aliases and inflections as
+Narrative context retrieval. Both hero and NPC periods can work on a wish.
+Unfinished wishes remain eligible in later periods and after continuation.
+The existing period Extraction associates developments with specific wishes.
+Runtime checks its references against the accepted relationship, residence,
+role or scene step before recording progress. A visit alone cannot confirm
+a move. A shared household requires active residences at the same location
+for the named residents. A refusal can explain an obstacle when the POV witnessed it.
+The chronicle and opening scene project accepted evidence through Knowledge.
+Older jobs retain their recorded planning behavior. This adds no model stage.
+
+The preview waits for a 300 ms pause in edits and keeps the last result
+while updating. Submission requires the preview for the current request and
+save revision.
+
 ### Reproduce the acceptance run
 
 With the project’s Python environment active and frontend dependencies and
 Playwright Chromium installed, run from the repository root:
 
 ```sh
-python -m pytest -q tests/test_chapter_opening.py tests/test_sequential_long_term.py tests/test_long_term_agency.py tests/test_long_term_advance.py tests/test_advance_chronicle.py
+python -m pytest -q tests/test_advance_wishes.py tests/test_chapter_opening.py tests/test_sequential_long_term.py tests/test_long_term_agency.py tests/test_long_term_advance.py tests/test_advance_chronicle.py
 npm --prefix frontend run build
-npm --prefix frontend run test:e2e -- chapter-transition.spec.ts long-term.spec.ts
+npm --prefix frontend run test:e2e -- advance-wishes.spec.ts chapter-transition.spec.ts long-term.spec.ts
 ```
 
 The browser suites use SQLite and the local scripted author in

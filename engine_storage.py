@@ -185,7 +185,7 @@ class EngineStorage:
                                 config.pop(key,None)
                         request = db.execute("SELECT diagnostics_json FROM llm_requests WHERE job_id=? AND stage='narrative' AND status='complete' ORDER BY rowid DESC LIMIT 1",(v['job_id'],)).fetchone()
                         if last['kind'] == 'long_term':
-                            for key in ('_lta_contract', '_advance_id', '_lta_auto_cap', 'long_term_advance'):
+                            for key in ('_lta_contract', '_wish_tracking', '_advance_id', '_lta_auto_cap', 'long_term_advance'):
                                 if key in pinned:
                                     config[key] = pinned[key]
                         if request:
@@ -232,11 +232,13 @@ class EngineStorage:
             if not json.loads(before)['world_state']['characters']:
                 raise ValueError('В старом сохранении нет персонажей. Сначала подготовь мир для игры.')
             if kind == 'long_term':
-                from backend.runtime_v3.long_term import AdvanceRequest, new_contract, plan, period_budget
+                from backend.runtime_v3.long_term import AdvanceRequest, new_contract, plan, period_budget, track_wishes
                 request = AdvanceRequest.model_validate(config.get('long_term_advance', {}))
                 if replaces is None and config['_extraction_contract'] >= 10:
                     config['_lta_contract'] = new_contract(before_snapshot, request, config['_extraction_contract'])
                     config['_advance_id'] = uuid.uuid4().hex
+                    if track_wishes(before_snapshot, request, config['_lta_contract']):
+                        config['_wish_tracking'] = True
                 preview = plan(before_snapshot, request, version=config['_extraction_contract'],
                                hero_periods=config.get('_lta_contract', 1) >= 3, calendar_weeks=config.get('_lta_contract') == 4)
                 if (not replaces and request.resume_id and config.get('_lta_contract') == 4

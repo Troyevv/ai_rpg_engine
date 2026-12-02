@@ -8,7 +8,7 @@ from backend.runtime_v3.long_term_agency import PeriodAuthority
 from backend.runtime_v3.models import WorldHistoryV3, identity
 
 
-def select_group(projection, visits, considered, *, hero_focus=None):
+def select_group(projection, visits, considered, *, hero_focus=None, wish_attempts=None):
     eligible = [c for c in projection.candidates if not c.requires_player
                 and any(projection.relevance[cid] != 'archived' for cid in c.actor_ids)]
     if not eligible:
@@ -16,6 +16,8 @@ def select_group(projection, visits, considered, *, hero_focus=None):
     def priority(c):
         due = c.kind in ('scheduled', 'birth') and c.id not in considered
         return (not due, c.minute if due else 0,
+                c.kind != 'wish' if wish_attempts is not None else False,
+                (wish_attempts or {}).get(c.source_id, 0),
                 bool(hero_focus and c.actor_ids != (hero_focus,)),
                 min(visits.get(cid, 0) for cid in c.actor_ids), c.id in considered,
                 -c.score, c.id)
@@ -37,9 +39,12 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
     prior = snapshot.get('last_long_term_advance') or {}
     hero_periods = config.get('_lta_contract', 1) >= 3
     recorded_request = request.model_dump(exclude={'resume_id'} if hero_periods else
-                                          {'resume_id', 'autonomy', 'wishes', 'limits', 'forbidden'})
+                                          {'resume_id', 'autonomy', 'wishes', 'wish_mode', 'limits', 'forbidden'})
+    if not config.get('_wish_tracking') and request.wish_mode == 'desired':
+        recorded_request.pop('wish_mode', None)
     execution = prior['execution_id'] if request.resume_id else config.get('_advance_id') or identity(
-        'advance-execution', snapshot.get('history_head'), now, state['meta']['turn_id'], request.model_dump())
+        'advance-execution', snapshot.get('history_head'), now, state['meta']['turn_id'],
+        request.model_dump(exclude=set() if config.get('_wish_tracking') else {'wish_mode'}))
     continuing = bool(request.resume_id)
     previous_coverage = prior.get('coverage', {}) if continuing else {}
     origin = prior['start'] if continuing else now
@@ -60,6 +65,9 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         report['delegation'].update(mode=request.autonomy, branch_root=(
             prior['delegation'].get('branch_root', snapshot.get('history_head')) if continuing
             else snapshot.get('history_head')))
+    if config.get('_wish_tracking') and not recovered:
+        from backend.runtime_v3.advance_wishes import threads
+        report['wish_threads'] = deepcopy(prior['wish_threads']) if continuing else threads(snapshot, request.wishes)
     if recovered:
         result, report = recovered['snapshot'], recovered['report']
         limit = report['max_llm_calls']
@@ -74,12 +82,15 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         if limit:
             end = min([end, *(b['due_minute'] for b in temporal_boundaries(result['world_state'])
                                if start < b['due_minute'] < end)])
+        wishes = report.get('wish_threads', [])
         projection = plan(result, request, history, version=config.get('_extraction_contract', 11),
-                          until=end, visits=report['visits'], hero_periods=hero_periods)
+                          until=end, visits=report['visits'], hero_periods=hero_periods, wish_threads=wishes)
         actor_id = report['delegation']['actor_id']
         hero_turn = hero_periods and (report['period_offset'] + len(report['periods'])) % 2 == 0
         group = select_group(projection, report['visits'], report['considered'],
-                             hero_focus=actor_id if hero_turn else None)
+                             hero_focus=actor_id if hero_turn else None,
+                             wish_attempts={w['id']:w['attempts'] for w in wishes} if wishes and (
+                                 request.wish_mode == 'authored' or hero_turn) else None)
         remaining = limit - report['llm_calls']
         if group and limit and remaining < 2 and projection.actual_target > start:
             report['stop_reason'] = 'budget'
@@ -99,19 +110,23 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             c for c in projection.candidates
             if c.id in selected_ids or (c.requires_player and c.minute <= projection.actual_target)
         ]
+        selected_wishes = [w for w in wishes if any(c.kind == 'wish' and c.source_id == w['id'] for c in group)]
         authority = None
         if hero_periods and group_ids and group[0].actor_ids == (actor_id,):
             if actor_id != result['world_state']['camera']['controlled_actor_id'] or not origin <= start <= end <= target:
                 raise ValueError('Полномочия периода больше не действуют.')
             authority = PeriodAuthority(actor_id, period_id, turn, start, projection.actual_target,
-                                        request.autonomy, frozenset(request.forbidden), request.wishes, request.limits)
+                                        request.autonomy, frozenset(request.forbidden), '' if wishes else request.wishes, request.limits)
         output = _run_period(result, request.model_copy(update={'max_llm_calls': max(0, remaining)}),
                              generate=generate, config=config, history=history, cancelled=cancelled,
                              on_candidate=on_candidate, projection=projection, turn_id=turn,
-                             period_id=period_id, authority=authority, selected_group=group if group_ids else [])
+                             period_id=period_id, authority=authority, wishes=selected_wishes, selected_group=group if group_ids else [])
         if output is None:
             return None
         result, changes, period = output
+        if period['llm_calls']:
+            for item in selected_wishes:
+                item['attempts'] += 1
         considered = sorted({cid for c in group for cid in c.actor_ids}) if group_ids else []
         if hero_periods and not authority and actor_id in considered:
             considered.remove(actor_id)
