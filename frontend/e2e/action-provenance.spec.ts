@@ -1,4 +1,5 @@
 import {expect, test} from '@playwright/test';
+import {submitTurn} from './turn-job';
 import {defaults} from '../src/types';
 
 for (const scenario of [
@@ -24,9 +25,9 @@ for (const scenario of [
     await page.goto('/');
     const input = page.getByLabel('Своё действие или реплика');
     await input.fill(scenario.action);
-    await page.getByRole('button', {name: 'Отправить действие', exact: true}).click();
-    await expect.poll(async () => (await view()).job.status).toBe(scenario.repeat ? 'error' : 'saved');
+    const jobId = await submitTurn(page, path, scenario.repeat ? 'error' : 'saved');
     const after = await view();
+    expect(after.job.id).toBe(jobId);
     const requests = async () => (await (await request.get(path + '/accounting')).json()).requests;
     const spent = await requests();
     expect(spent.filter((r: {job_id: string}) => r.job_id === after.job.id).map((r: {stage: string}) => r.stage).sort()).toEqual(['extraction', 'extraction_repair', 'narrative']);
