@@ -2,7 +2,7 @@
 
 ## Playable chapter opening (LTA 04, #297)
 
-New Narrative advances record LTA/4. The last budgeted Narrative request
+New Narrative advances record LTA/4. The arrival Narrative request
 writes the opening scene, six proposed actions and `chapter_title`. It receives
 the accepted world, actual clock, current location and cast, POV-filtered
 history and Knowledge. The player input is empty. Delegation ends with the
@@ -15,7 +15,8 @@ retain their original menus. A missing or invalid title displays «Новая г
 The first playable scene after a completed interval opens chapter II. The
 number belongs to the branch snapshot. A decision shows its actual stop date
 and keeps the current chapter. At the destination, «Завершить переход» resumes the outstanding stages.
-«Повторить генерацию сцены» authorizes one arrival attempt after a scene error. A failed arrival,
+The recovery card shows the additional allowance for a scene attempt and its consistency check.
+A client that authorizes only one call can resume the outstanding check from the saved draft. A failed arrival,
 missing menu or calendar-only advance retains its final job checkpoint. A
 scene-only retry writes a sibling variant of the same turn from that checkpoint
 and uses the recorded arrival prompt when present. Its request count includes
@@ -35,37 +36,59 @@ chronicle in History. Animation, replay, title fallback and report viewing
 make zero provider calls. Escape or «Пропустить» opens the scene immediately.
 The «Плавные анимации» setting and system reduced-motion preference also apply.
 
-### Period wishes
+### Interval authoring and period wishes
 
-«Желаемое развитие» prioritizes a possible direction. «Заданный сюжет» gives
-the author key events to develop within the selected autonomy, consent, risk
-policy and explicit limits. When the hero must decide personally, the usual
-decision boundary applies. A dated obligation keeps priority in either mode.
+New LTA/4 jobs pin the interval contract in their job configuration. Regeneration
+of a recorded job and continuation of an earlier execution retain their original
+contract. The private checkpoint belongs to one execution and active History branch.
 
-The planner keeps each sentence or line of the player's wishes with the
-selected branch. Named characters use the same aliases and inflections as
-Narrative context retrieval. Both hero and NPC periods can work on a wish.
-Unfinished wishes remain eligible in later periods and after continuation.
-The existing period Extraction associates developments with specific wishes.
-Runtime checks its references against the accepted relationship, residence,
-role or scene step before recording progress. A visit alone cannot confirm
-a move. A shared household requires active residences at the same location
-for the named residents. A refusal can explain an obstacle when the POV witnessed it.
-The chronicle and opening scene project accepted evidence through Knowledge.
-New authored periods focus on one line and retain earlier confirmed developments
-available to their viewpoint. Lines sharing participants keep player order across continuations. A confirmed
-obstacle or an explicit limit can release the next line. The existing author request can supply typed verification
-targets alongside the scene. Runtime compares these with accepted records even
-if Extraction drops the optional outcome annotation. Missing assent, a household
-member without an active home, or an unplayed decision cannot be filled by prose.
+The first scheduled Narrative request returns a provisional plan for the complete
+horizon, plus the episodes lived in the current window. The Director selects
+canonical context about ongoing threads, personalities, relationships, commitments
+and settings. DeepSeek chooses the cast, initiatives, connections, turning points
+and opportunities for player decisions. Each later author request receives the
+current world, its provisional plan, unresolved wishes and recent accepted changes.
+The author can revise the plan or pursue a new thread. Only episode prose enters
+Extraction. A plan cannot create a Fact or grant Knowledge.
 
-One targeted Extraction repair per selected period may use remaining budget.
-It receives the original scene and validation diagnostics. A replacement must
-preserve independent accepted changes. After two periods without confirmed
-progress for a line, a resumable stop preserves the reached date. A transport
-failure stops at the last committed period. An explicit extension starts at
-that boundary. Authored mode and hero autonomy are separate settings. In
-natural mode the existing family decision boundary includes a new partner.
+Episodes have offsets from the period start in world minutes or whole days, and
+may cite earlier episodes as prerequisites. A single Extraction returns indexed
+deltas for these episodes. Runtime applies them chronologically with the existing
+StateResolver and stamps accepted consequences at their own dates. A newly
+established deadline can shorten the window. A player decision stops execution.
+A quiet period requires an explanation. Extraction reviews temporal coverage as
+part of its usual request. If it identifies a single end scene standing in for
+months, the job saves a recoverable review at the preceding confirmed date.
+
+«Желаемое развитие» lets a line evolve toward a different outcome. «Заданный сюжет»
+sets key developments within the selected authority, consent, risk and campaign
+rules. Both modes carry outstanding wishes across periods. The author can specify
+dependencies even when wishes mention different people. Natural autonomy permits
+dating, an ordinary change of residence, education and ordinary career decisions.
+Individual assent, explicit restrictions, and radical decisions retain their
+respective checks. Delegation expires when the period ends.
+
+The period author and Extraction can provide verification targets. Runtime checks
+accepted relationship, home and role records independently of the optional
+`wish_outcomes` annotations. Household verification checks the moving resident and
+each named co-resident. A witnessed refusal or intermediate step can explain
+progress. The chronicle distinguishes missing POV confirmation from an observed
+alternative outcome. Old residence rows without a disclosed fact can limit the
+public explanation. The job records rejected records with a period, episode and
+Resolver diagnostic. An Extraction correction can spend at most one more call
+in a period and must preserve independently accepted changes. After two attempted
+periods without confirmed progress on an available line, the player can review
+the partial result and authorize continuation.
+
+The opening uses the same branch-bounded, Knowledge-filtered timeline as the
+chronicle, including changes unrelated to wishes. For a dense interval the
+context builder can sample across its dates to fit the model window. The new
+chapter includes the final clock, camera and cast. A separately metered read-only
+interpretation of the actual opening prose checks place, physical actors, time
+and agency. A contradiction keeps the draft out of the playable history and
+provides feedback for the next scene attempt. If the cap runs out after writing
+the draft, continuation buys only its outstanding verification. A recovered
+worker reuses the verification receipt when its exact input matches.
 
 The preview waits for a 300 ms pause in edits and keeps the last result
 while updating. Submission requires the preview for the current request and
@@ -81,9 +104,9 @@ calendar can still have an outstanding scene. The local elapsed-time display
 does not drive backend stages. The public counts come from the same
 Knowledge-filtered projection as the chronicle.
 
-The automatic allocation includes two calls per estimated period, one arrival,
+The automatic allocation includes two calls per estimated period, an arrival and its read-only check,
 an applicable phone stage and a bounded allowance for wish repairs. A smaller
-explicit cap can buy partial periods. It never expands automatically. On a
+explicit cap can buy complete periods within a partial advance. It never expands automatically. On a
 saved partial interval the recovery card shows the actual date, stop reason,
 next operation and cap. An interrupted period and a failed arrival have
 different resume paths. The branch is locked against ordinary turns until
@@ -103,7 +126,7 @@ With the project’s Python environment active and frontend dependencies and
 Playwright Chromium installed, run from the repository root:
 
 ```sh
-python -m pytest -q tests/test_advance_wishes.py tests/test_chapter_opening.py tests/test_sequential_long_term.py tests/test_long_term_agency.py tests/test_long_term_advance.py tests/test_advance_chronicle.py
+python -m pytest -q tests/test_lta_intervals.py tests/test_advance_wishes.py tests/test_chapter_opening.py tests/test_sequential_long_term.py tests/test_long_term_agency.py tests/test_long_term_advance.py tests/test_advance_chronicle.py
 npm --prefix frontend run build
 npm --prefix frontend run test:e2e -- advance-recovery.spec.ts advance-wishes.spec.ts chapter-transition.spec.ts long-term.spec.ts
 ```
@@ -120,7 +143,7 @@ startup recovery and checks the period IDs and provider ledger after retry.
 The three-year simulation also runs under all twelve autonomy/event settings.
 Restricted autonomy stops at the player's relationship decision.
 
-In the supplied DeepSeek trace both wishes had four previous attempts and no
+In an earlier supplied DeepSeek trace both wishes had four previous attempts and no
 confirmed receipts. Their cast lists included the intended characters. The
 effective instruction described the desired/open-ended mode and bundled both
 lines with an unrelated opportunity. The scene described a shift closing; the
@@ -128,7 +151,7 @@ extracted character and thread updates supplied no partnership or housing
 changes. That period gives no evidence that the Resolver rejected either
 requested change. Earlier periods' Resolver diagnostics and the original UI
 submission were unavailable. The invalid home location in the regression is
-an independently reproducible rejection.
+an independently reproducible rejection. [Interval audit and diagnostic scenarios](lta-interval-audit.md)
 
 [Graphite processing and recovery](manual_qa/lta-04/recovery-graphite.webp) ·
 [Parchment processing and recovery](manual_qa/lta-04/recovery-parchment.webp)

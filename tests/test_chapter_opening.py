@@ -55,8 +55,8 @@ def test_retry_chapter_as_variant_of_same_turn(tmp_path, monkeypatch, first_repl
     count = len(repo.list_turns(sid))
     with pytest.raises(ValueError):
         repo.begin_job(sid, '', 'regenerate', dict(CONFIG, _retry_chapter_variant='sibling'))
-    retry, turn = commit('regenerate', _retry_chapter_variant=source['active_variant_id'], target_turn_id=source['id'])
-    assert [r['stage'] for r in repo.request_log(job_id=retry)] == ['long_term_arrival']
+    retry, turn = commit('regenerate', _retry_chapter_variant=source['active_variant_id'], _retry_scene_limit=2, target_turn_id=source['id'])
+    assert [r['stage'] for r in reversed(repo.request_log(job_id=retry))] == ['long_term_arrival', 'long_term_arrival_check']
     assert len(prompts) == (1 if first_reply == 'budget' else 2)
     assert prompts[0] == prompts[-1]
     wire = json.loads(next(m['content'].split('\n',1)[1] for m in prompts[-1] if m['content'].startswith('Текущий ввод\n')))
@@ -166,3 +166,51 @@ def test_opening_prompt_includes_accepted_role_and_respects_pov():
                                dict(CONFIG, _extraction_contract=11), history, [], None, 2000)
     assert 'Практика реставратора' in str(messages)
     assert private not in str(messages)
+
+
+@pytest.mark.extraction_current
+def test_contradictory_apartment_is_rejected_and_only_the_chapter_is_corrected(tmp_path, monkeypatch):
+    repo = Repository(tmp_path/'grounding.sqlite')
+    sid = load_fixture(repo,'long-term')['save']
+    before = repo.get_snapshot(sid)
+    world = before['world_state']
+    from backend.runtime_v3.models import Location
+    world['locations']['qa_workshop'] = Location(id='qa_workshop',name='Мастерская').model_dump()
+    world['camera'].update(location_id='qa_workshop',present_character_ids=['qa_kirill'])
+    world['characters']['qa_kirill']['location_id']='qa_workshop'
+    with repo.connect() as db:
+        db.execute('UPDATE saves SET state_json=? WHERE id=?',(json.dumps(before),sid))
+    offered = []
+    def author(**options):
+        stage = identity()['stage']
+        if stage == 'long_term_arrival_check':
+            query = json.loads(options['messages'][-1]['content'])
+            wrong = 'квартире' in query['text']
+            assert query['canon']['location_id']=='qa_workshop'
+            # The simulated reader extracts a conflicting place and cast from prose.
+            yield json.dumps(dict(location_id='flat' if wrong else 'qa_workshop',
+                                  present_ids=['qa_timur'] if wrong else [],time_consistent=True,contradiction=False))
+        elif stage == 'long_term_arrival':
+            offered.append(options['messages'])
+            text = 'В квартире Тимур помешивает ужин.' if len(offered)==1 else 'В мастерской на столе лежит незаконченная карта.'
+            yield json.dumps(dict(scene=text,chapter_title='Поля карты',actions=[dict(text=f'Рассмотреть лист {n}',speech=None) for n in range(6)]))
+        else:
+            yield from quiet_provider(**options)
+    monkeypatch.setattr(engine,'chat_stream',author)
+    jid = repo.begin_job(sid,'','long_term',dict(CONFIG,long_term_advance=dict(amount=1,unit='months')))
+    engine.run_job(repo.path,jid,engine.Worker())
+    assert repo.get_job(jid)['status']=='saved',repo.get_job(jid)['error']
+    first = repo.get_snapshot(sid)
+    report = first['last_long_term_advance']
+    assert report['stop_reason']=='arrival_error' and 'chapter' not in report
+    turn = repo.list_turns(sid)[-1]
+    assert 'ужин' not in turn['assistant_text']
+    # Restart and use the same final snapshot with a fresh explicit two-call allowance.
+    repo = Repository(repo.path)
+    retry = repo.begin_job(sid,'','regenerate',dict(CONFIG,_retry_chapter_variant=turn['active_variant_id'],_retry_scene_limit=2))
+    engine.run_job(repo.path,retry,engine.Worker())
+    assert repo.get_job(retry)['status']=='saved',repo.get_job(retry)['error']
+    assert {r['stage'] for r in repo.request_log(job_id=retry)}=={'long_term_arrival','long_term_arrival_check'}
+    assert 'противоречит' in str(offered[-1])
+    assert repo.get_snapshot(sid)['world_state']==first['world_state']
+    assert 'В мастерской' in repo.list_turns(sid)[-1]['assistant_text']

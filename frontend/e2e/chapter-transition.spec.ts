@@ -50,7 +50,7 @@ for (const period of ['month', '5 years', '20 years', '100 years'] as const) {
     expect(completed.turns).toHaveLength(initial.turns.length+1);
     if(period==='month') {
       expect(turn.variants).toHaveLength(2);
-      expect(completed.state.last_long_term_advance.llm_calls).toBe(1);
+      expect(completed.state.last_long_term_advance.llm_calls).toBe(2);
     }
     if(full) {
       let release!: () => void;

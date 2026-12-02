@@ -13,6 +13,7 @@ import engine
 
 
 class ChapterRetry(Credential):
+    max_llm_calls: int = Field(default=1, ge=1, le=2, strict=True)
     config: ModelConfig
     revision: int = Field(ge=0)
 
@@ -51,7 +52,7 @@ def install(app, repo, credentials, public_job):
     @app.post(base + "/retry-scene")
     def retry_scene(sid: int, tid: int, variant: str, body: ChapterRetry):
         settings = dict(body.config.model_dump(), expected_revision=body.revision,
-                        target_turn_id=tid, _retry_chapter_variant=variant)
+                        target_turn_id=tid, _retry_chapter_variant=variant, _retry_scene_limit=body.max_llm_calls)
         jid = engine.submit(repo, sid, "", "regenerate", settings,
                             api_key=credentials.resolve(body.config.provider, body.key()))
         return public_job(jid)
@@ -82,7 +83,8 @@ def install(app, repo, credentials, public_job):
             visits=(snapshot.get("last_long_term_advance") or {}).get("visits", {}),
         )
         periods, estimate = period_budget(snapshot, p.start, p.actual_target,
-                                          {"context_length": context_length, "_lta_recovery":contract == 4, "long_term_advance":body.model_dump()})
+                                          {"context_length": context_length, "_lta_recovery":contract == 4,
+                                           "_lta_interval":contract == 4 and (not body.resume_id or bool((snapshot.get("last_long_term_advance") or {}).get("interval_contract"))), "long_term_advance":body.model_dump()})
         choices = public_advance_choices(p.interruption, [asdict(c) for c in p.candidates if c.requires_player],
                                          state=snapshot["world_state"])
         return dict(

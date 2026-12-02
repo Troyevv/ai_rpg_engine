@@ -274,6 +274,8 @@ def ui_view(snapshot, history=None):
             visible_report['total_calls'] = report.get('previous_calls', 0) + report['llm_calls']
             visible_report['current_label'] = calendar_label(state, report['actual_target'])
             visible_report['next_stage'] = next(iter(report.get('pending_stages', [])), None)
+            if report.get('interval_contract'):
+                visible_report['scene_calls'] = 1 if report.get('arrival_draft') else 2
             visible_report['stop_reason'] = report.get('stop_reason')
             visible_report['period_count'] = report['period_offset'] + len(report['periods'])
             from backend.runtime_v3.long_term_agency import continuation_id

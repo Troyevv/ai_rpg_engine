@@ -178,7 +178,7 @@ def period_budget(snapshot, start, target, config):
     """Logarithmic horizons. Large casts add shared periods, never calls per actor."""
     if start == target:
         pending = (snapshot.get('last_long_term_advance') or {}).get('pending_stages', [])
-        return 0, len(pending)
+        return 0, len(pending) + int(bool(config.get('_lta_interval') and 'arrival' in pending and not snapshot['last_long_term_advance'].get('arrival_draft')))
     state = snapshot['world_state']
     profile = profile_of(state)
     dates = [current_time(state, minute)['date'] for minute in (start, target)]
@@ -203,7 +203,7 @@ def period_budget(snapshot, start, target, config):
         periods = max(periods, min(24, lines))
         repairs = min(6, lines)
     phone = state["meta"]["communication"]
-    return periods, 2 * periods + repairs + 1 + int(bool(phone.get("social") and phone.get("presentation") == "phone"))
+    return periods, 2 * periods + repairs + 1 + int(bool(config.get("_lta_interval"))) + int(bool(phone.get("social") and phone.get("presentation") == "phone"))
 
 
 def plan(snapshot, request, history=None, *, version=None, until=None, visits=None, hero_periods=False, calendar_weeks=False, wish_threads=()):
@@ -499,8 +499,17 @@ def advance_clock(snapshot, minute, batch, *, age_portraits=False):
 def preserves_outcomes(before, accepted, revised):
     """A repair may add facts; it cannot silently retract an accepted independent result."""
     for section, rows in accepted.history.items():
-        if section != 'turns' and any(row not in revised.history[section] for row in rows):
-            return False
+        if section == 'turns':
+            continue
+        for row in rows:
+            # This derived patch aggregates all upserts for an episode. Adding a
+            # valid home changes the patch even when every previously accepted
+            # row survives. Compare the canonical rows below and keep checking
+            # every independent event, movement and domain receipt verbatim.
+            if section == 'state_changes' and 'upserts' in row:
+                continue
+            if row not in revised.history[section]:
+                return False
     for section, rows in accepted.state.items():
         if section in ('meta','camera') or rows == before[section]:
             continue
@@ -516,7 +525,7 @@ def preserves_outcomes(before, accepted, revised):
 
 def _run_period(snapshot, request, *, generate=None, config=None, history=None, cancelled=None,
                 recorded_groups=None, on_candidate=None, projection=None, period_id=None,
-                selected_group=None, turn_id=None, authority=None, wishes=(), preceding=(), progress=lambda stage: None):
+                selected_group=None, turn_id=None, authority=None, wishes=(), preceding=(), material=None, progress=lambda stage: None):
     """Narrative + Extraction, optionally one repair within the same total budget.
 
     Failed/unselected groups remain unresolved. Deterministic transitions are
@@ -747,100 +756,108 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
         narrative = ""
         max_input = config.get("_budget_caps", {}).get("max_input")
         try:
-            messages = build_context(
-                camera,
-                [],
-                narrative_instruction,
-                "background",
-                config.get("context_length", 32768),
-                config.get("max_tokens", 2000),
-                max_input=max_input, prompts=config.get("_prompts"),
-                world_history=history,
-                pacing_decision=group_policy, extraction_contract=version,
-            )
-            if with_arrival or authored:
-                from backend.runtime_v3.context_contract import PROSE_ONLY_OUTPUT
-                for message in messages:
-                    if message['role'] == 'system':
-                        message['content'] = message['content'].replace(PROSE_ONLY_OUTPUT, '').replace('Не выводи варианты действий.', '')
-            from backend.services.token_budget import preflight_downstream, extraction_output, extraction_reserve
-            from context_builder import estimate
-            preflight_downstream(config, lambda reserve: build_context(camera, [], instruction, 'background',
-                config['context_length'],reserve,max_input=max_input,extraction_text='',period_authority=authority,wish_tracking=bool(wishes),extraction_contract=version,prompts=config.get('_prompts'),
-                world_history=history,pacing_decision=messages.selection['pacing'],initiative_decision=messages.selection['initiative']),
-                'long_term_extraction')
-            report["llm_calls"] += 1
-            from backend.services.letter_sources import generate_result
-            narrative, artifacts = generate_result(generate, "long_term_narrative", messages,
-                config.get("max_tokens", 2000), config.get("temperature", 0.8), camera['world_state'],
-                context_key=([period_id, *group_key] if period_id else group_key))
-            if authored and narrative.lstrip().startswith(('{','```')):
-                from backend.runtime_v3.structured_payload import object_payload
-                wire, _ = object_payload(narrative)
-                narrative = _scene_text(wire.get('scene'))
-                if not isinstance(narrative, str):
-                    raise ValueError('Модель не вернула текст сцены периода.')
-                advance_wishes.bind_targets(wishes, wire.get('wish_targets', []), resolution_state)
-            if with_arrival:
-                try:
-                    wire = json.loads(narrative)
-                except ValueError:
-                    wire = None
-                private = _scene_text(wire.get('scene')) if isinstance(wire, dict) else None
-                if isinstance(private, str):
-                    narrative = private
-                    from backend.services.letter_sources import enabled, parse
-                    artifacts = parse(narrative) if enabled(camera['world_state']) else []
-                    public = _scene_text(wire.get('arrival'))
-                    if isinstance(public, str) and public.strip():
-                        frame = {'actions': wire.get('actions')}
-                        # Replayed stages can carry an older authoring contract.
-                        if any(m['content'].startswith('Текущий ввод\n') and EXPLICIT_FORMAT in m['content']
-                               for m in messages):
-                            frame['_explicit_speech'] = True
-                        arrival = (report['actual_target'], public, frame)
+            if material is None:
+                messages = build_context(
+                    camera,
+                    [],
+                    narrative_instruction,
+                    "background",
+                    config.get("context_length", 32768),
+                    config.get("max_tokens", 2000),
+                    max_input=max_input, prompts=config.get("_prompts"),
+                    world_history=history,
+                    pacing_decision=group_policy, extraction_contract=version,
+                )
+                if with_arrival or authored:
+                    from backend.runtime_v3.context_contract import PROSE_ONLY_OUTPUT
+                    for message in messages:
+                        if message['role'] == 'system':
+                            message['content'] = message['content'].replace(PROSE_ONLY_OUTPUT, '').replace('Не выводи варианты действий.', '')
+                from backend.services.token_budget import preflight_downstream, extraction_output, extraction_reserve
+                from context_builder import estimate
+                preflight_downstream(config, lambda reserve: build_context(camera, [], instruction, 'background',
+                    config['context_length'],reserve,max_input=max_input,extraction_text='',period_authority=authority,wish_tracking=bool(wishes),extraction_contract=version,prompts=config.get('_prompts'),
+                    world_history=history,pacing_decision=messages.selection['pacing'],initiative_decision=messages.selection['initiative']),
+                    'long_term_extraction')
+                report["llm_calls"] += 1
+                from backend.services.letter_sources import generate_result
+                narrative, artifacts = generate_result(generate, "long_term_narrative", messages,
+                    config.get("max_tokens", 2000), config.get("temperature", 0.8), camera['world_state'],
+                    context_key=([period_id, *group_key] if period_id else group_key))
+                if authored and narrative.lstrip().startswith(('{','```')):
+                    from backend.runtime_v3.structured_payload import object_payload
+                    wire, _ = object_payload(narrative)
+                    narrative = _scene_text(wire.get('scene'))
+                    if not isinstance(narrative, str):
+                        raise ValueError('Модель не вернула текст сцены периода.')
+                    advance_wishes.bind_targets(wishes, wire.get('wish_targets', []), resolution_state)
+                if with_arrival:
+                    try:
+                        wire = json.loads(narrative)
+                    except ValueError:
+                        wire = None
+                    private = _scene_text(wire.get('scene')) if isinstance(wire, dict) else None
+                    if isinstance(private, str):
+                        narrative = private
+                        from backend.services.letter_sources import enabled, parse
+                        artifacts = parse(narrative) if enabled(camera['world_state']) else []
+                        public = _scene_text(wire.get('arrival'))
+                        if isinstance(public, str) and public.strip():
+                            frame = {'actions': wire.get('actions')}
+                            # Replayed stages can carry an older authoring contract.
+                            if any(m['content'].startswith('Текущий ввод\n') and EXPLICIT_FORMAT in m['content']
+                                   for m in messages):
+                                frame['_explicit_speech'] = True
+                            arrival = (report['actual_target'], public, frame)
+            else:
+                narrative, supplied_delta, messages = material
+                from backend.services.letter_sources import enabled, parse
+                artifacts = parse(narrative) if enabled(camera['world_state']) else []
             if cancelled is not None and cancelled.is_set():
                 return None
             if not narrative.strip():
                 raise ValueError("Пустой результат длительного перехода.")
-            update = extraction_output(config,estimate([{'content':narrative}]))
+            update = extraction_output(config,estimate([{'content':narrative}])) if material is None else 0
             feedback = None
             from backend.runtime_v3.scene_repair import SceneCandidate
             semantic_candidate = SceneCandidate(resolution_state, narrative, '', turn,
                 namespace=namespace,
                 version=config.get('_extraction_contract', 1), on_record=(lambda audit:on_candidate(messages,audit)) if on_candidate else None) if config.get('_extraction_contract', 1) >= 6 else None
             current_policy = config.get('_extraction_contract',1) >= 10
-            repair_wish = bool(config.get('_lta_recovery') and wishes)
+            repair_wish = material is None and bool(config.get('_lta_recovery') and wishes)
             fallback = None
             for attempt in range(2 if repair_wish or not current_policy else 1):
                 payload = None
                 try:
-                    messages = build_context(
-                        camera,
-                        [],
-                        instruction,
-                        "background",
-                        config.get("context_length", 32768),
-                        extraction_reserve(config, update),
-                        max_input=max_input, extraction_text=narrative, period_authority=authority, wish_tracking=bool(wishes),
-                        extraction_contract=config.get("_extraction_contract", 1),
-                        validation_feedback=feedback,
-                        pacing_decision=messages.selection["pacing"],
-                        initiative_decision=messages.selection["initiative"],
-                        prompts=config.get("_prompts"),
-                        world_history=history,
-                    )
-                    report["llm_calls"] += 1
-                    payload = "".join(
-                        generate(
-                            "long_term_extraction" if attempt == 0 else "long_term_repair",
-                            messages,
-                            update,
-                            0.1,
-                            context_key=([period_id, *group_key] if period_id else group_key),
-                            response_format={"type": "json_object"},
+                    if material is None:
+                        messages = build_context(
+                            camera,
+                            [],
+                            instruction,
+                            "background",
+                            config.get("context_length", 32768),
+                            extraction_reserve(config, update),
+                            max_input=max_input, extraction_text=narrative, period_authority=authority, wish_tracking=bool(wishes),
+                            extraction_contract=config.get("_extraction_contract", 1),
+                            validation_feedback=feedback,
+                            pacing_decision=messages.selection["pacing"],
+                            initiative_decision=messages.selection["initiative"],
+                            prompts=config.get("_prompts"),
+                            world_history=history,
                         )
-                    )
+                        report["llm_calls"] += 1
+                        payload = "".join(
+                            generate(
+                                "long_term_extraction" if attempt == 0 else "long_term_repair",
+                                messages,
+                                update,
+                                0.1,
+                                context_key=([period_id, *group_key] if period_id else group_key),
+                                response_format={"type": "json_object"},
+                            )
+                        )
+                    else:
+                        payload = deepcopy(supplied_delta)
                     original_wire = payload
                     assessment = None
                     outcomes = []
@@ -867,9 +884,11 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                             raise ValueError("Рождение не входит в причины выбранной фоновой группы.")
                         promotions = prepare(raw, result, [c.id for c in group], full_cards=bool(period_id))
                         allowed = set(camera['_background_actor_ids'])
+                        if material is not None:
+                            allowed.update(promotions)
                         # Prevent arbitrary remote facets and unscheduled player choices from
                         # hitchhiking on an accepted NPC group. Knowledge still needs #76 proof.
-                        if len(raw.records["events"]) > 8:
+                        if material is None and len(raw.records["events"]) > 8:
                             raise ValueError("Лимит событий группы превышен.")
                         if not current_policy:
                             validate_event_causes(raw, [c.id for c in group])
@@ -1000,6 +1019,14 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                 if location != result["world_state"]["characters"][protected]["location_id"]:
                     resolved.state["camera"].update(location_id=location, present_character_ids=[protected],
                                                     situation="", remote_interactions=[], observed_character_ids=[])
+            if material is not None:
+                # A background endpoint belongs to its own camera. Apply only proven
+                # departures to the player's cast; sharing an address grants no sight.
+                moved = {m['actor_id'] for m in resolved.history['movements']}
+                arrival_camera = resolved.state['camera']
+                for field in ('present_character_ids', 'observed_character_ids'):
+                    arrival_camera[field] = [cid for cid in arrival_camera[field] if cid not in moved or
+                                             resolved.state['characters'][cid]['location_id'] == arrival_camera['location_id']]
             from backend.runtime_v3.remote import release_call_channel
 
             for event in resolved.history["events"]:
@@ -1181,6 +1208,10 @@ def run(snapshot, request, *, generate=None, config=None, history=None, cancelle
         if EXTRACTION_VERSION >= 10:
             config = dict(config, _extraction_contract=EXTRACTION_VERSION)
             config.setdefault('_lta_contract', new_contract(snapshot, request, EXTRACTION_VERSION))
+            if config['_lta_contract'] == 4:
+                prior = snapshot.get('last_long_term_advance') or {}
+                config.setdefault('_lta_interval', not request.resume_id or bool(prior.get('interval_contract')))
+                config.setdefault('_lta_recovery', not request.resume_id or bool(prior.get('recovery_contract')))
             if track_wishes(snapshot, request, config['_lta_contract']):
                 config['_wish_tracking'] = True
     options = dict(generate=generate, config=config, history=history, cancelled=cancelled,

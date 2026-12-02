@@ -737,7 +737,7 @@ from backend.services.token_budget import INPUT_TARGET
 
 def build_context(snapshot, turns, user_text, kind, context_length, reserve, extraction_text=None,
                   validation_feedback=None, recent_turns=6, prompts=None, world_history=None,
-                  target_context_budget=INPUT_TARGET, pacing_decision=None, initiative_decision=None, continuity_decision=None, extraction_contract=EXTRACTION_VERSION, suggestions=(), public_observation=False, max_input=None, period_authority=None, chapter_opening=None, wish_tracking=False):
+                  target_context_budget=INPUT_TARGET, pacing_decision=None, initiative_decision=None, continuity_decision=None, extraction_contract=EXTRACTION_VERSION, suggestions=(), public_observation=False, max_input=None, period_authority=None, chapter_opening=None, wish_tracking=False, interval_author_rules=None):
     from context_builder import estimate
     state = snapshot['world_state']; camera = state['camera']
     if extraction_text is None:
@@ -1085,6 +1085,9 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     if not builder.extraction:
         from backend.services.token_budget import prose_guidance
         rules += '\n' + prose_guidance(state['meta'].get('narrative_detail', 'balanced'))
+    if interval_author_rules:
+        rules = interval_author_rules
+        messages[:] = [m for m in messages if not m['content'].startswith('Авторские настройки стиля и тона')]
     messages.insert(0, dict(role='system', content='Постоянные правила\n'+rules))
     current_input = dict(kind=kind, player_input=user_text)
     if chapter_opening:

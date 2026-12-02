@@ -135,7 +135,11 @@ def test_custom_calendar_resume_never_recalculates_original_goal():
 def quiet_provider(**kwargs):
     from backend.services.provider_attempt import identity
     stage = identity()['stage']
-    yield {'long_term_narrative': 'Тихий период.', 'social_activity': '{"actions":[]}',
+    if stage == 'long_term_arrival_check':
+        yield json.dumps(dict(location_id=None,present_ids=[],time_consistent=True,contradiction=False))
+        return
+    yield {'long_term_narrative': json.dumps(dict(plan=[], episodes=[], quiet_reason='Мастерская продолжала обычную работу.')),
+           'long_term_extraction': json.dumps(dict(coverage='quiet',episodes=[])), 'social_activity': '{"actions":[]}',
            'long_term_arrival': json.dumps(dict(scene='Тихое утро.', actions=[dict(text=f'Осмотреть предмет {n}', speech=None) for n in range(6)]))}.get(stage, '{}')
 
 
@@ -409,10 +413,17 @@ def test_phone_and_failed_arrival_share_budget_and_resume_only_arrival(tmp_path,
     assert repo.get_job(finish)['status']=='saved',repo.get_job(finish)['error']
     final = repo.get_snapshot(sid)['last_long_term_advance']
     assert final['execution_id']==report['execution_id'] and final['periods']==[]
-    assert final['actual_target']==report['requested_target'] and not final['resumable']
-    assert final['estimated_calls']==1
+    assert final['actual_target']==report['requested_target'] and final['resumable']
+    assert final['estimated_calls']==2 and final['arrival_draft']
     assert final['previous_calls']==len(stages) and final['llm_calls']==1
     assert [r['stage'] for r in repo.request_log(job_id=finish)]==['long_term_arrival']
+    continuation = repo.get_save(sid)['state']['last_long_term_advance']['continuation']
+    verify = repo.begin_job(sid,'','long_term',dict(CONFIG,long_term_advance=dict(continuation,max_llm_calls=1)))
+    engine.run_job(repo.path, verify, engine.Worker())
+    assert [r['stage'] for r in repo.request_log(job_id=verify)]==['long_term_arrival_check']
+    final = repo.get_snapshot(sid)['last_long_term_advance']
+    assert not final['resumable'] and not final['pending_stages']
+
 
 @pytest.mark.extraction_current
 def test_zero_budget_retry_with_paid_provider_requires_no_credentials(tmp_path, monkeypatch):

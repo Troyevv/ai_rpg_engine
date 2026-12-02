@@ -68,11 +68,20 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             else snapshot.get('history_head')))
     if config.get('_lta_recovery'):
         report['recovery_contract'] = True
+    interval = bool(config.get('_lta_interval'))
+    if interval:
+        report['interval_contract'] = True
+        report['story_plan'] = deepcopy(prior.get('story_plan', [])) if continuing else []
+        report['accepted_memory'] = deepcopy(prior.get('accepted_memory', [])) if continuing else []
+        if continuing:
+            for k in ('arrival_draft', 'arrival_feedback', 'interval_feedback'):
+                if k in prior:
+                    report[k] = prior[k]
     if not recovered:
         progress('threads', report)
     if config.get('_wish_tracking') and not recovered:
         from backend.runtime_v3.advance_wishes import threads
-        report['wish_threads'] = deepcopy(prior['wish_threads']) if continuing else threads(snapshot, request.wishes, ordered=config.get('_lta_recovery'))
+        report['wish_threads'] = deepcopy(prior['wish_threads']) if continuing else threads(snapshot, request.wishes, ordered=config.get('_lta_recovery') and not interval)
     if recovered:
         result, report = recovered['snapshot'], recovered['report']
         limit = report['max_llm_calls']
@@ -100,16 +109,24 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
                              hero_focus=actor_id if hero_turn else None,
                              wish_attempts={w['id']:w['attempts'] for w in wishes} if wishes and (
                                  request.wish_mode == 'authored' or hero_turn) else None)
-        if config.get('_lta_recovery') and group and group[0].kind == 'wish' and request.wish_mode == 'authored':
+        if config.get('_lta_recovery') and group and group[0].kind == 'wish' and request.wish_mode == 'authored' and not interval:
             group = [group[0]]
+        if interval and not group and projection.actual_target > start:
+            from backend.runtime_v3.long_term import Candidate
+            focus = actor_id or next((cid for cid, actor in result['world_state']['characters'].items()
+                                      if actor['life_status'] != 'dead'), None)
+            if focus:
+                group = [Candidate(identity('interval', execution, start), 'interval', focus, (focus,), projection.actual_target, 0, ())]
         remaining = limit - report['llm_calls']
         phone = result['world_state']['meta']['communication']
-        reserve = 1 + int(bool(phone.get('social') and phone.get('presentation') == 'phone'))
+        reserve = 1 + int(interval) + int(bool(phone.get('social') and phone.get('presentation') == 'phone'))
         # Hold completion calls when this allocation can reach the target.
         # A smaller explicit extension still buys complete pairs of period calls.
         intervals_left = ceil((target-start)/span)
-        if config.get('_lta_recovery') and limit > 2 and (remaining >= intervals_left*2+reserve or end == target):
+        if config.get('_lta_recovery') and limit > 2 and (remaining >= intervals_left*2+reserve or (not interval and end == target)):
             remaining = max(0, remaining - reserve)
+            if interval:
+                remaining = max(2, remaining - 2 * (intervals_left - 1))
         if group and limit and remaining < 2 and projection.actual_target > start:
             report['stop_reason'] = 'budget'
             report['unresolved'].extend(dict(id=c.id, reason='budget') for c in group)
@@ -120,7 +137,7 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             projection.actual_target = group[0].minute
             projection.interruption = None
         period_id = identity('advance-period', execution, start, projection.actual_target)
-        group_ids = [c.id for c in group] if limit and generate else []
+        group_ids = [c.id for c in group] if limit and generate and (not interval or remaining >= 2) else []
         # The period planner selects opportunities. Unselected alternatives are
         # not failed events or obligations, and must not inflate History.
         selected_ids = {c.id for c in group}
@@ -130,20 +147,31 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         ]
         selected_wishes = [w for w in wishes if any(c.kind == 'wish' and c.source_id == w['id'] for c in group)]
         authority = None
-        if hero_periods and group_ids and group[0].actor_ids == (actor_id,):
+        if hero_periods and group_ids and actor_id and (interval or group[0].actor_ids == (actor_id,)):
             if actor_id != result['world_state']['camera']['controlled_actor_id'] or not origin <= start <= end <= target:
                 raise ValueError('Полномочия периода больше не действуют.')
             authority = PeriodAuthority(actor_id, period_id, turn, start, projection.actual_target,
-                                        request.autonomy, frozenset(request.forbidden), '' if wishes else request.wishes, request.limits)
+                                        request.autonomy, frozenset(request.forbidden), '' if wishes else request.wishes, request.limits, interval=interval)
+        if interval:
+            selected_wishes = [w for w in wishes if not w['complete'] and not w.get('obstacle')]
         if group_ids:
             progress('authored' if selected_wishes and request.wish_mode == 'authored' else 'simulate', report)
-        proofs_before = {w['id']:len(w['proofs']) for w in selected_wishes}
+        proofs_before = {w['id']:len(w['proofs']) + len(w.get('progress_events', [])) for w in selected_wishes}
         staged_wishes = deepcopy(selected_wishes)
         try:
-            output = _run_period(result, request.model_copy(update={'max_llm_calls': max(0, remaining)}),
-                                 generate=generate, config=config, history=history, cancelled=cancelled,
-                                 on_candidate=on_candidate, projection=projection, turn_id=turn,
-                                 period_id=period_id, authority=authority, wishes=staged_wishes, preceding=[w for w in wishes if w not in selected_wishes], progress=lambda stage:progress(stage, report), selected_group=group if group_ids else [])
+            runner = _run_period
+            extra = {}
+            if interval and group_ids:
+                from backend.runtime_v3.long_term_interval import simulate
+                runner = simulate
+                extra['interval_report'] = report
+            output = runner(result, request.model_copy(update={'max_llm_calls': max(0, remaining)}),
+                            generate=generate, config=config, history=history, cancelled=cancelled,
+                            on_candidate=on_candidate, projection=projection, turn_id=turn,
+                            period_id=period_id, authority=authority, wishes=staged_wishes,
+                            preceding=[w for w in wishes if w not in selected_wishes],
+                            progress=lambda stage:progress(stage, report),
+                            selected_group=group if group_ids else [], **extra)
         except BackgroundGenerationError as exc:
             report['stop_reason'] = 'provider_error'
             report['llm_calls'] += exc.calls
@@ -154,15 +182,42 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         if output is None:
             return None
         result, changes, period = output
+        if interval:
+            period['diagnostics'] = [dict(w, period_id=period_id) for w in period['diagnostics']]
+        if interval and 'story_plan' in period:
+            report['story_plan'] = period['story_plan']
+            recent = [dict(minute=e.get('minute'), text=e['text']) for e in changes['events'] if e.get('text')]
+            for section in ('residences', 'roles', 'objective_relations', 'threads'):
+                for c in changes['state_changes']:
+                    for rid, row in c.get('upserts', {}).get(section, {}).items():
+                        recent.append(dict(minute=c.get('minute'), section=section, id=rid,
+                                           state={k:row[k] for k in ('status','state','location_id','kind','title') if k in row}))
+            report['accepted_memory'] = (report['accepted_memory'] + recent)[-32:]
+        if period.get('stop_reason'):
+            report['stop_reason'] = period['stop_reason']
+            if interval:
+                report['interval_feedback'] = period['diagnostics'][-4:]
+        elif interval:
+            report.pop('interval_feedback', None)
+        if period.get('stop_reason') and period['actual_target'] == start and not period['accepted'] and not period['quiet']:
+            report['llm_calls'] += period['llm_calls']
+            report['diagnostics'].extend(period['diagnostics'])
+            report['unresolved'].extend(period['unresolved'])
+            break
         if period['llm_calls']:
             for item in selected_wishes:
                 item['attempts'] += 1
-                if config.get('_lta_recovery') and request.wish_mode == 'authored':
+                if config.get('_lta_recovery') and (request.wish_mode == 'authored' or interval):
                     stalls = report.setdefault('stalled', {})
                     cid = item['id']
                     stalled = not item['complete'] and not item.get('obstacle') and item.get('blocked') != 'lta_explicit_limit'
-                    stalls[cid] = stalls.get(cid, 0)+1 if stalled and len(item['proofs']) == proofs_before[cid] else 0
+                    waiting = interval and any(w['id'] in item.get('follows', []) and not w['complete']
+                                               and not w.get('obstacle') for w in wishes)
+                    evidence = len(item['proofs']) + len(item.get('progress_events', []))
+                    stalls[cid] = stalls.get(cid, 0)+1 if stalled and not waiting and evidence == proofs_before[cid] else 0
         considered = sorted({cid for c in group for cid in c.actor_ids}) if group_ids else []
+        if 'episodes' in period:
+            considered = sorted({cid for episode in period['episodes'] for cid in episode['actors']})
         if hero_periods and not authority and actor_id in considered:
             considered.remove(actor_id)
         for cid in considered:
@@ -172,6 +227,8 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
                        candidate_ids=group_ids,
                        accepted_candidate_ids=[cid for g in period['accepted'] for cid in g['candidate_ids']],
                        event_ids=[e['id'] for e in changes['events']])
+        if 'episodes' in period:
+            receipt.update(episodes=period['episodes'], calls=period['llm_calls'])
         report['periods'].append(receipt)
         changes['state_changes'].append(dict(kind='long_term_period', turn_id=turn, execution_id=execution, **receipt))
         for key in ('accepted', 'quiet', 'unresolved', 'diagnostics'):
@@ -189,6 +246,8 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             for section, rows in changes.items():
                 batch[section].extend(rows)
                 history[section] = [*history.get(section, []), *rows]
+        if period.get('stop_reason'):
+            break
     result['world_state']['meta']['turn_id'] = turn
     report['resumable'] = report['actual_target'] < target and not report['interruption']
     if hero_periods:

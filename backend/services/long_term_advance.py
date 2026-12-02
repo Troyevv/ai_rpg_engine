@@ -84,7 +84,7 @@ def execute(storage, job, handle, chat_stream, config):
 
     def generate(stage, messages, limit, temperature, *, context_key, **extra):
         stage_name = {'long_term_extraction':'extract','long_term_repair':'repair',
-                      'long_term_arrival':'scene','social_activity':'social'}.get(stage)
+                      'long_term_arrival_check':'verify', 'long_term_arrival':'scene','social_activity':'social'}.get(stage)
         if stage_name:
             progress(stage_name)
         # Only the root scene can reuse the original context unconditionally.
@@ -199,8 +199,11 @@ def execute(storage, job, handle, chat_stream, config):
                     receipt = db.execute("""SELECT response_text FROM llm_requests WHERE job_id=?
                         AND stage='long_term_arrival' AND status='complete' ORDER BY rowid DESC LIMIT 1""",
                         (job['id'],)).fetchone()
+                    checked = db.execute('''SELECT response_text, context_json FROM llm_requests WHERE job_id=? AND stage='long_term_arrival_check' AND status='complete' ORDER BY rowid DESC LIMIT 1''', (job['id'],)).fetchone()
                 if receipt:
                     pinned = dict(pinned, completed_reply=receipt['response_text'])
+                if checked:
+                    pinned = dict(pinned, verification=(json.loads(checked['context_json']), checked['response_text']))
             if not pinned and not job['replaces_id'] and config['long_term_advance'].get('resume_id'):
                 pinned = next((f for f in reversed(frames) if f['stage'] == 'long_term_arrival'), None)
             turns = []
@@ -211,8 +214,12 @@ def execute(storage, job, handle, chat_stream, config):
             def capture_arrival(messages):
                 captured.append(dict(stage='long_term_arrival', context_key=[report['execution_id'], 'arrival'],
                                      messages=list(messages), selection=messages.selection))
+            def chapter_timeline():
+                from backend.repositories.advance_chronicle import project
+                with storage.connect() as db:
+                    return project(db, job['save_id'], before, after, final=batch)['timeline']
             finish_stages(after, batch, report, config, generate, before, arrival_history,
-                          handle.cancelled, social_warnings, save_stages, turns, pinned, capture_arrival)
+                          handle.cancelled, social_warnings, save_stages, turns, pinned, capture_arrival, chapter_timeline)
             if handle.cancelled.is_set():
                 return
             save_stages(complete=True)
@@ -273,7 +280,7 @@ def execute(storage, job, handle, chat_stream, config):
         storage.commit_job(job['id'], after, choices, dict(long_term_advance=summary,
                            interpretation_warnings=warnings+social_warnings, **chapter_changes), history_batch=batch)
 
-def arrival_context(after, before, batch, report, config, history, turns, pinned, limit):
+def arrival_context(after, before, batch, report, config, history, turns, pinned, limit, timeline=()):
     from backend.runtime_v3.context import build_context, ContextMessages
     if pinned:
         return ContextMessages(pinned['messages'], pinned['selection'])
@@ -298,18 +305,36 @@ def arrival_context(after, before, batch, report, config, history, turns, pinned
             'Покажи знакомые POV перемены через обстановку, поведение и реплики. '
             'Оставь живую ситуацию для ответа, не пересказывай хронику. '
             'Делегирование закончилось: никаких решений или реплик за игрока.')
+        if report.get('interval_contract'):
+            from backend.runtime_v3.chapter_grounding import anchor
+            direction['anchor'] = anchor(current)
+            direction['timeline'] = list(timeline)
+            turns = []
         if report.get('wish_threads'):
             from backend.runtime_v3.advance_wishes import known_progress
             pov = current['camera'].get('pov_actor_id') or current['camera']['controlled_actor_id']
             direction['confirmed_period_changes'] = known_progress(report['wish_threads'], current, pov, history['events'])
         history = dict(history, events=[*history['events'], *batch['events']])
-    return build_context(camera_view, turns, instruction, 'turn', config.get('context_length', 32768), limit,
-                         world_history=history, extraction_contract=config['_extraction_contract'],
-                         prompts=config.get('_prompts'), max_input=config.get('_budget_caps', {}).get('max_input'),
-                         chapter_opening=direction)
+    def compose():
+        return build_context(camera_view, turns, instruction, 'turn', config.get('context_length', 32768), limit,
+                             world_history=history, extraction_contract=config['_extraction_contract'],
+                             prompts=config.get('_prompts'), max_input=config.get('_budget_caps', {}).get('max_input'),
+                             chapter_opening=direction)
+    # Projection is free. If dense History exceeds the model's context, keep dated
+    # samples across the whole interval; the chronicle itself retains every visible row.
+    while True:
+        try:
+            return compose()
+        except ValueError:
+            rows = (direction or {}).get('timeline', [])
+            if not rows:
+                raise
+            direction.setdefault('timeline_total', len(rows))
+            direction['timeline'] = rows[1::2]
 
 
-def finish_stages(after, batch, report, config, generate, before, history, cancelled, warnings, checkpoint, turns, pinned, capture_arrival):
+
+def finish_stages(after, batch, report, config, generate, before, history, cancelled, warnings, checkpoint, turns, pinned, capture_arrival, chapter_timeline):
     """Use the accepted POV for the existing arrival, separately from private NPC prose."""
     from backend.runtime_v3 import narrative_frame
     from backend.runtime_v3.simulation import optional_generate, BackgroundGenerationError
@@ -318,7 +343,7 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
     for stage in list(stages):
         exhausted = report['llm_calls'] >= report['max_llm_calls']
         prepare_pending = stage == 'arrival' and report.get('chapter_contract') and not pinned
-        recorded_reply = (pinned or {}).get('completed_reply') if stage == 'arrival' else None
+        recorded_reply = (report.get('arrival_draft') or (pinned or {}).get('completed_reply')) if stage == 'arrival' else None
         if cancelled.is_set() or (exhausted and not prepare_pending and recorded_reply is None):
             break
         def call(name, messages, limit, temperature, **kwargs):
@@ -347,7 +372,10 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
                 chapter = report.get('chapter_contract')
                 if chapter:
                     report.setdefault('arrival_status', report['status'])
-                messages = arrival_context(after, before, batch, report, config, history, turns, pinned, limit)
+                timeline = chapter_timeline() if report.get('interval_contract') and not pinned else []
+                messages = arrival_context(after, before, batch, report, config, history, turns, pinned, limit, timeline)
+                if report.get('arrival_feedback') and all(m['content'] != report['arrival_feedback'] for m in messages):
+                    messages.append(dict(role='system', content=report['arrival_feedback']))
                 if exhausted and recorded_reply is None:
                     capture_arrival(messages)
                     break
@@ -364,6 +392,27 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
                     actions, _ = narrative_frame.menu(decoded[1], after['world_state'])
                     if len(actions) != 6:
                         raise ValueError('Для открытия главы нужны шесть доступных герою вариантов действий.')
+                if report.get('interval_contract'):
+                    from backend.runtime_v3.chapter_grounding import verify
+                    report['arrival_draft'] = reply
+                    checkpoint()
+                    check_receipt = (pinned or {}).get('verification')
+                    if not check_receipt and report['llm_calls'] >= report['max_llm_calls']:
+                        break
+                    def check(stage, messages, *args, **kwargs):
+                        if check_receipt and check_receipt[0] == list(messages):
+                            return [check_receipt[1]]
+                        if report['llm_calls'] >= report['max_llm_calls']:
+                            raise BackgroundGenerationError('Исчерпан лимит проверки сцены.')
+                        return optional_generate(call)(stage, messages, *args, **kwargs)
+                    try:
+                        verify(check, after['world_state'], decoded[0])
+                    except ValueError as exc:
+                        report.pop('arrival_draft', None)
+                        report['arrival_feedback'] = str(exc)
+                        raise
+                    report.pop('arrival_draft', None)
+                    report.pop('arrival_feedback', None)
                 if chapter:
                     title = decoded[1].get('chapter_title')
                     if not isinstance(title, str) or not title.isprintable() or not 1 <= len(title.strip()) <= 120:

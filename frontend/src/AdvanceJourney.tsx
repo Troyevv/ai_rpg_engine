@@ -9,7 +9,7 @@ const stages: Record<string,string> = {
   simulate:'Симуляция жизни персонажей', authored:'Развитие заданных событий', extract:'Извлечение последствий',
   validate:'Проверка последствий', repair:'Исправление отклонённых последствий', commit:'Фиксация изменений игрового мира',
   saved_period:'Сохранение результатов периода', chronicle:'Подготовка хроники', chapter:'Подготовка новой главы',
-  scene:'Генерация стартовой сцены', social:'Жизнь города и сообщения', decision:'Ожидание решения игрока',
+  verify:'Проверка места, времени и участников сцены', scene:'Генерация стартовой сцены', social:'Жизнь города и сообщения', decision:'Ожидание решения игрока',
   budget:'Лимита недостаточно для следующего этапа', restore:'Восстановление перехода',
   scene_error:'Ошибка генерации сцены', error:'Ошибка обработки', stopped:'Переход остановлен', complete:'Переход завершён',
 };
@@ -57,14 +57,14 @@ export function AdvanceRecovery({report,busy,resume,chronicle,rollback}:{report:
   resume:(limit:number)=>void;chronicle:()=>void;rollback:()=>void}) {
   const final=report.actual_target>=report.requested_target;
   const sceneError=report.stop_reason==='arrival_error';
-  const [limit,setLimit]=useState(final?(report.next_stage==='social_activity'?'2':'1'):'12');
+  const [limit,setLimit]=useState(final?String((report.scene_calls??1)+Number(report.next_stage==='social_activity')):'12');
   const single=final&&(!report.continuation||sceneError);
   const valid=Number.isInteger(Number(limit)) && Number(limit)>=(final?1:2) && Number(limit)<=64;
   return <section className="advance-journey recovery" aria-label="Незавершённый длительный переход">
     <header><BookOpen aria-hidden/><span>Промежуточный результат</span></header>
     <h2>{final?'Периоды сохранены':'Симуляция приостановлена'}</h2>
     <div className="journey-current"><small>Достигнутая дата</small><strong>{report.current_label}</strong></div>
-    <p>{sceneError?'Не удалось сформировать стартовую сцену.':report.stop_reason==='story_review'?'Два периода не дали подтверждённого продвижения по заданной линии. Подробности доступны в хронике.':
+    <p>{sceneError?'Не удалось сформировать стартовую сцену.':report.stop_reason==='story_review'?'Не удалось подтвердить развитие периода. Уже принятые изменения доступны в хронике.':
       report.stop_reason==='provider_error'?'Соединение с моделью прервалось до сохранения этого периода.':report.max_llm_calls===0?'Выбран переход без обращений к модели.':'Оставшегося лимита недостаточно для следующего этапа.'}</p>
     <dl className="journey-dates"><Metric label="Следующий этап" value={final?(report.next_stage==='social_activity'?'Сообщения и новая глава':'Стартовая сцена'):'Следующий период'}/>
       {report.total_calls!==undefined&&report.total_calls>report.llm_calls&&<Metric label="За весь переход" value={report.total_calls}/>}

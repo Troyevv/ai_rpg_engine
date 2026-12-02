@@ -221,30 +221,34 @@ def test_three_year_recovery_with_off_topic_scene_and_bad_extraction(tmp_path, m
         nonlocal first_period, damaged, repaired
         stage = identity()['stage']
         messages = options['messages']
+        if stage == 'long_term_arrival_check':
+            yield reply(stage,messages)
+            return
         current = json.loads(next(m['content'].split('\n',1)[1] for m in messages if m['content'].startswith('Текущий ввод\n')))
         direction = current['player_input']
         w1 = '"wish_id": "w1"' in direction
         w2 = '"wish_id": "w2"' in direction
         if first_period and stage=='long_term_narrative':
-            assert w1 and not w2
-            yield duty
+            assert w1 and w2
+            yield json.dumps(dict(plan=[dict(line='Семья')],episodes=[dict(day=1, actor_ids=['ilya'],text=duty)]))
             return
         if first_period:
             first_period = False
             # Same semantic response as the July report: staffing and a family
             # thread, external agency, no relationship, home or wish receipt.
-            yield json.dumps(dict(scene=dict(situation=duty,elapsed_minutes=0,ending=dict(location_id='flat',present_ids=[])),
+            delta = dict(scene=dict(situation=duty,elapsed_minutes=0,ending=dict(location_id='flat',present_ids=[])),
                 character_changes=[dict(id='qa_vera',situation=duty,emotion='усталость',evidence=duty)],
                 thread_changes=[dict(id='family',state=duty,relevance=.8,evidence=duty)],
-                hero_agency=dict(domains=[],choice='external',conflicts_with_limits=False,assent_steps=[]),wish_outcomes=[]))
+                hero_agency=dict(domains=[],choice='external',conflicts_with_limits=False,assent_steps=[]),wish_outcomes=[])
+            yield json.dumps(dict(episodes=[dict(episode=1,delta=delta)],coverage='isolated_scene'))
             return
         source=reply(stage,messages)
         if stage=='long_term_narrative' and (w1 or w2):
-            yield json.dumps(dict(scene=source,wish_targets=[dict(wish_id='w1' if w1 else 'w2',evidence=[relation if w1 else home])]))
+            yield json.dumps(dict(json.loads(source),wish_targets=[dict(wish_id='w1',evidence=[relation]),dict(wish_id='w2',evidence=[home])]))
         elif stage in ('long_term_extraction','long_term_repair') and (w1 or w2):
-            wire=json.loads(source)
+            wire=json.loads(source)['episodes'][0]['delta']
             wire['wish_outcomes']=[]  # No model claim; actual records must satisfy the intended target.
-            if not damaged and (w2 if fault=='wrong_home' else w1):
+            if not damaged and ((w2 and not w1) if fault=='wrong_home' else w1):
                 damaged=True
                 if fault=='bad_json':
                     yield '{"scene_steps": ['
@@ -254,12 +258,12 @@ def test_three_year_recovery_with_off_topic_scene_and_bad_extraction(tmp_path, m
                 else:
                     wire['residence_changes'][0]['location_id']='unknown-apartment'
             elif stage=='long_term_repair':
-                feedback = next(m['content'].split('{"repair_mode":',1)[1] for m in messages if '{"repair_mode":' in m['content'])
-                assert reason in feedback, reason
+                feedback = str(messages)
+                assert ('Expecting' if fault=='bad_json' else reason) in feedback
                 if fault=='wrong_home':
                     assert 'Runtime v3: unknown residence location' in feedback
                 repaired=True
-            yield json.dumps(wire)
+            yield json.dumps(dict(episodes=[dict(episode=1,delta=wire)],coverage='interval'))
         else:
             yield source
     monkeypatch.setattr(engine,'chat_stream',provider)
@@ -279,7 +283,7 @@ def test_three_year_recovery_with_off_topic_scene_and_bad_extraction(tmp_path, m
         return jid
     play(dict(amount=3,unit='years',autonomy='full',wish_mode='authored',wishes=WISH,max_llm_calls=2))
     seen = [p['stage'] for p in progress]
-    assert seen[-1] == 'budget' and 'chapter' not in seen and 'scene' not in seen
+    assert seen[-1] == 'error' and 'chapter' not in seen and 'scene' not in seen
     assert progress[-1]['calls'] == 2
     assert all(a['sequence'] < b['sequence'] for a, b in zip(progress, progress[1:]))
     progress.clear()

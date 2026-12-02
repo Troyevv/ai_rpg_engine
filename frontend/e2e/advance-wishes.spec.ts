@@ -22,8 +22,8 @@ test('Пожелания периода: набор, подтверждённа�
   await gameAction(page,'Длительный переход');
   const dialog=page.getByRole('dialog',{name:'Длительный переход'});
   const confirm=dialog.getByRole('button',{name:'Подтвердить длительный переход'});
-  await chooseOption(dialog.getByLabel('Автономия героя'),'full');
-  await chooseOption(dialog.getByLabel('Режим пожеланий'),'authored');
+  await chooseOption(dialog.getByLabel('Автономия героя'),'natural');
+  await chooseOption(dialog.getByLabel('Режим пожеланий'),'desired');
   await expect(confirm).toBeEnabled();
   await dialog.getByLabel('Количество единиц перехода').fill('3');
   await expect(confirm).toBeEnabled();

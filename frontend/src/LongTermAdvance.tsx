@@ -22,7 +22,7 @@ const autonomyModes = {
 } as const;
 const boundaries = {
   player_controlled: "Герой живёт обычной жизнью. Перед значимым добровольным решением переход остановится.",
-  natural: "Герой следует своему характеру и целям. Переезд, семья, смена жизненных ценностей и крупные перемены карьеры требуют твоего решения.",
+  natural: "Герой может начать отношения, выбрать учёбу, работу или жильё. Перед радикальным или необратимым выбором игра спросит тебя.",
   full: "Ведущий может выбирать жизненный путь героя. Согласие других персонажей, правила мира и твои запреты обязательны.",
 };
 const restrictions = {
@@ -252,7 +252,9 @@ export function LongTermAdvance({
                 {Object.entries(autonomyModes).map(([value, label]) =>
                   <option key={value} value={value} disabled={value !== "player_controlled" && !save.state.controlled_actor_id}>{label}</option>)}
               </Choice>
-              <span className="muted">{boundaries[effective.autonomy]}</span>
+              <span className="muted">{continuing && effective.autonomy==='natural' && !save.state.last_long_term_advance?.scene_calls
+                ? 'Для этого сохранённого перехода переезд, семья, смена ценностей и крупные перемены карьеры требуют твоего решения.'
+                : boundaries[effective.autonomy]}</span>
             </label>
             <label className="management-field">
               Режим пожеланий

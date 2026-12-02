@@ -185,7 +185,7 @@ class EngineStorage:
                                 config.pop(key,None)
                         request = db.execute("SELECT diagnostics_json FROM llm_requests WHERE job_id=? AND stage='narrative' AND status='complete' ORDER BY rowid DESC LIMIT 1",(v['job_id'],)).fetchone()
                         if last['kind'] == 'long_term':
-                            for key in ('_lta_contract', '_wish_tracking', '_lta_recovery', '_advance_id', '_lta_auto_cap', 'long_term_advance'):
+                            for key in ('_lta_contract', '_wish_tracking', '_lta_recovery', '_lta_interval', '_advance_id', '_lta_auto_cap', 'long_term_advance'):
                                 if key in pinned:
                                     config[key] = pinned[key]
                         if request:
@@ -206,7 +206,8 @@ class EngineStorage:
                     chapter_checkpoint = json.loads(source[0])
                     checkpoint_report = chapter_checkpoint['report']
                     checkpoint_report['previous_calls'] += checkpoint_report['llm_calls']
-                    checkpoint_report.update(pending_stages=['arrival'], llm_calls=0, max_llm_calls=1, resumable=False)
+                    scene_calls = 2 if checkpoint_report.get('interval_contract') and not checkpoint_report.get('arrival_draft') else 1
+                    checkpoint_report.update(pending_stages=['arrival'], llm_calls=0, max_llm_calls=min(config.get('_retry_scene_limit', 1), scene_calls), resumable=False)
                     checkpoint_report.pop('stop_reason', None)
                     checkpoint_report.pop('chapter', None)
                     chapter_snapshot = chapter_checkpoint['snapshot']
@@ -242,6 +243,7 @@ class EngineStorage:
                 if replaces is None and config['_extraction_contract'] >= 10:
                     config['_lta_contract'] = new_contract(before_snapshot, request, config['_extraction_contract'])
                     config['_lta_recovery'] = config['_lta_contract'] == 4
+                    config['_lta_interval'] = config['_lta_recovery'] and (not request.resume_id or bool(prior.get('interval_contract')))
                     config['_advance_id'] = uuid.uuid4().hex
                     if track_wishes(before_snapshot, request, config['_lta_contract']):
                         config['_wish_tracking'] = True

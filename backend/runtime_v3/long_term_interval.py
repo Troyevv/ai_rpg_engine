@@ -1,0 +1,376 @@
+"""Author an elapsed interval, then resolve dated episodes against its evolving branch."""
+from copy import deepcopy
+from dataclasses import replace
+import json
+
+from backend.runtime_v3 import advance_wishes
+from backend.runtime_v3.calendar import current_time
+from backend.runtime_v3.camera import observe
+from backend.runtime_v3.commitments import temporal_boundaries
+from backend.runtime_v3.context import build_context
+from backend.runtime_v3.long_term import Candidate, _run_period, advance_clock, player_interruption
+from backend.runtime_v3.models import WorldHistoryV3, identity
+from backend.runtime_v3.simulation import BackgroundGenerationError, optional_generate
+from backend.runtime_v3.structured_payload import object_payload
+from backend.services.token_budget import extraction_output, extraction_reserve, preflight_downstream
+from context_builder import estimate
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+
+
+AUTHOR = """Ты ведущий длительного перехода. Весь отрезок времени проживают люди с разными целями и знаниями.
+Покажи, что происходило между началом и концом, как прежние события меняли дальнейшие решения. Можно
+сжимать месяцы в несколько предложений. Выбирай значимые эпизоды и их даты согласно истории. Возможны
+инициативы вне исходной камеры, повседневные перемены, отказ, новая линия и обоснованное спокойствие.
+Контекст Director подсказывает возможности. Ни камера, ни список подсказок не ограничивают место и состав
+эпизодов. Уважай индивидуальные знания, характер, согласие, правила мира и ограничения риска.
+В wish_dependencies перечисли причинные зависимости пожеланий, например {"w2":["w1"]}. Совпадение участников само по себе не задаёт порядок.
+План — частная рабочая память ведущего на ВЕСЬ переход. Пересмотри его по принятому канону в каждом периоде.
+Предположения плана не произошли. Не извлекай последствия из плана. Пожелания требуют развития либо
+обоснованной альтернативы. Не выдавай признание, предложение или визит за взаимность или постоянное жильё.
+Верни JSON с полями plan, wish_targets, episodes, quiet_reason. plan — массив открытых линий со строками
+line, possibility, decision и массивами actor_ids, depends_on (имена линий/пожеланий). Отрази инициативы NPC,
+связи между пожеланиями и потенциальные развилки. episodes — прожитые эпизоды только текущего периода,
+по времени: [{day:число полных суток от начала периода, actor_ids:[ID], text:"что произошло и почему",
+depends_on:[номера предшествующих эпизодов начиная с 1]}]. Для точной даты можно указать offset_minutes
+вместо day. У каждой записи своя законченная проза. Оставь quiet_reason с содержательной причиной,
+если весь отрезок прошёл без значимых событий. wish_targets задаёт критерии проверки, даже когда исход
+ещё открыт: [{wish_id,evidence:[{kind,actor,target,value,co_residents}]}]. kind — relation, household,
+residence или role. Нужны ID персонажей и места; у household перечисли всех сожителей. Не приписывай
+герою решения сверх делегированного режима. Пиши на языке кампании."""
+
+EXTRACT = """Извлеки изменения из каждого пронумерованного эпизода по отдельности, включая независимые
+и причинно связанные изменения. В depends_on перечисли номера более ранних эпизодов, без исхода которых данный эпизод невозможен. Номер episode начинается с 1. Каждая delta использует обычный контракт
+последствий; elapsed_minutes=0, время уже задал ведущий. Укажи hero_agency для этого эпизода.
+При подтверждённом сообщении о постоянном жилье можно связать Fact с каноническим адресом:
+claim={subject_id:ID жильца,predicate:"residence",value:ID места,scope:""}. Отметь только фактических получателей.
+Предположения плана не события. Пожелания и список участников не дают согласия, Knowledge или присутствия.
+Не восстанавливай пропущенные эпизоды из фантазии. Включи delta и при отсутствии перемен.
+Оцени именно прожитый текст в целом: coverage=interval для развития отрезка, quiet для обоснованного
+спокойствия или isolated_scene, если одиночное мгновение подменяет длительный период. Краткость сама по себе
+не ошибка. Если ведущий пропустил критерии проверки пожеланий, можно добавить wish_targets с wish_id
+и evidence (relation, residence, household, role); критерий сам по себе не подтверждает результат. Верни JSON {"coverage":"interval","episodes":[{"episode":1,"delta":{...}}]}."""
+
+
+def story_plan(rows):
+    if not isinstance(rows, list):
+        raise ValueError('plan должен быть массивом сюжетных линий')
+    result = []
+    for row in rows:
+        if isinstance(row, str):
+            row = dict(line=row)
+        if not isinstance(row, dict) or not isinstance(row.get('line'), str) or not row['line'].strip():
+            raise ValueError('В плане отсутствует название линии')
+        item = {key: row[key] for key in ('line', 'possibility', 'decision') if isinstance(row.get(key), str)}
+        for key in ('actor_ids', 'depends_on'):
+            values = row.get(key, [])
+            if isinstance(values, list):
+                item[key] = [v for v in values if isinstance(v, str)]
+        result.append(item)
+    return result
+
+
+def extraction_envelope(messages):
+    msg = next(m for m in messages if m['content'].startswith('JSON Schema\n'))
+    delta = json.loads(msg['content'].split('\n', 1)[1])
+    definitions = delta.pop('$defs', {})
+    # Extraction metadata is optional. Runtime verifies bound targets even without a claim.
+    delta['required'] = [k for k in delta.get('required', []) if k != 'wish_outcomes']
+    entry = dict(type='object', required=['episode', 'delta'], additionalProperties=False,
+                 properties=dict(episode=dict(type='integer', minimum=1),
+                                 depends_on=dict(type='array', items=dict(type='integer',minimum=1)), delta=delta))
+    schema = dict(type='object', required=['episodes','coverage'], additionalProperties=False,
+                  properties=dict(coverage=dict(enum=['interval','quiet','isolated_scene']), episodes=dict(type='array', items=entry)))
+    target_schema = advance_wishes.Target.model_json_schema()
+    definitions.update(target_schema.pop('$defs', {}))
+    schema['properties']['wish_targets'] = dict(type='array', items=target_schema)
+    schema['$defs'] = definitions
+    msg['content'] = 'JSON Schema\n' + encode(schema)
+    return messages
+
+
+def resolve_episode(resolve, delta, messages, wishes, before, report, number, repair):
+    """Compare speculative interpretations from one baseline before publishing either."""
+    from types import SimpleNamespace
+    from backend.runtime_v3.long_term import preserves_outcomes
+
+    trial = deepcopy(wishes)
+    output = resolve(delta, trial, messages)
+    if output is None:
+        return None
+    part = output[2]
+    errors = part['diagnostics']
+    if repair and errors and not part['interruption'] and any(r['reason'] == 'rejected' for r in part['unresolved']):
+        report['diagnostics'].extend(dict(w, episode=number, attempt='original') for w in errors)
+        try:
+            fixed, repair_messages = repair(errors)
+        except (ValueError, BackgroundGenerationError) as exc:
+            report['diagnostics'].append(dict(episode=number, code='repair_failed', reason=str(exc)))
+        else:
+            revised_wishes = deepcopy(wishes)
+            revision = resolve(fixed, revised_wishes, repair_messages)
+            if revision is None:
+                return None
+
+            def outcomes(packet):
+                return SimpleNamespace(state=packet[0]['world_state'], history=packet[1])
+
+            if preserves_outcomes(before, outcomes(output), outcomes(revision)):
+                output, trial = revision, revised_wishes
+            else:
+                report['diagnostics'].append(dict(episode=number, code='repair_removed_accepted_change'))
+    for wish, updated in zip(wishes, trial):
+        wish.update(updated)
+    return output
+
+
+def simulate(snapshot, request, *, generate, config, history, cancelled, on_candidate, projection, turn_id,
+             period_id, authority, wishes, preceding, progress, selected_group, interval_report):
+    state = snapshot['world_state']
+    start, end = projection.start, projection.actual_target
+    result = deepcopy(snapshot)
+    result['world_state']['meta']['turn_id'] = turn_id
+    batch = WorldHistoryV3().to_dict()
+    report = dict(actual_target=start, interruption=None, decisions=[], diagnostics=[], accepted=[],
+                  quiet=[], unresolved=[], episodes=[], llm_calls=0)
+    generate = optional_generate(generate)
+    group_ids = [c.id for c in selected_group]
+    key = [period_id, *group_ids]
+    focus = authority.actor if authority else selected_group[0].actor_ids[0]
+    camera = observe(snapshot, focus, allow_protagonist=True)
+    related = {cid for w in wishes for cid in w['actors']}
+    related.update(cid for row in state['threads'].values() if row.get('status') in ('active','developing')
+                   for cid in row['character_ids'])
+    related.update(cid for c in selected_group for cid in c.actor_ids)
+    camera['_background_actor_ids'] = sorted(related)
+    context = dict(prompts=config.get('_prompts'), world_history=history,
+                   max_input=config.get('_budget_caps', {}).get('max_input'),
+                   extraction_contract=config['_extraction_contract'], pacing_decision=projection.policy)
+    window = dict(origin=current_time(state, interval_report['start']), target=current_time(state, interval_report['requested_target']),
+                  start=current_time(state, start), end=current_time(state, end), minutes=end-start)
+    direction = (encode(window) + '\n' + projection.policy['period_direction'] + '\n' +
+                 (authority.instructions(tracked=True) if authority else 'У героя нет делегированных полномочий.') +
+                 advance_wishes.instructions(wishes, request.wish_mode, state, focus, history.get('events', []), interval=True))
+    obligations = [dict(id=c.id, kind=c.kind, source_id=c.source_id, minute=c.minute)
+                   for c in selected_group if c.kind in ('scheduled','birth')]
+    memory = dict(reason=request.reason, due=obligations, plan=interval_report['story_plan'], confirmed=interval_report.get('accepted_memory', []),
+                  previous_wishes=[dict(id=w['id'], complete=w['complete']) for w in preceding],
+                  previous_review=interval_report.get('interval_feedback'), risk=projection.policy.get('risk', {}))
+    direction += '\nРабочая память ведущего / GM-only\n' + encode(memory)
+    narrative_limit = config.get('max_tokens', 2000)
+    length = config.get('context_length', 32768)
+    def call(stage, messages, limit, temperature):
+        report['llm_calls'] += 1
+        return ''.join(generate(stage, messages, limit, temperature, context_key=key, response_format={'type':'json_object'}))
+
+    def extraction(text, reserve, feedback=None):
+        instructions = (EXTRACT + f'\nПериод {start}–{end}. Пожелания: ' + json.dumps(
+            [dict(wish_id=w['id'], text=w['text']) for w in wishes], ensure_ascii=False))
+        if authority:
+            instructions += '\n' + authority.instructions(tracked=True)
+        if obligations:
+            instructions += '\nДатированные процессы: ' + encode(obligations)
+        if feedback:
+            instructions += '\nИсправь извлечение по диагностике Resolver: ' + feedback
+        return extraction_envelope(build_context(camera, [], instructions, 'background', length, reserve,
+            extraction_text=text, period_authority=authority, wish_tracking=bool(wishes),
+            **context))
+
+    try:
+        messages = build_context(camera, [], direction, 'background', length, narrative_limit,
+                                 interval_author_rules=AUTHOR, **context)
+        preflight_downstream(config, lambda reserve: extraction('', reserve), 'long_term_extraction')
+        draft, _ = object_payload(call('long_term_narrative', messages, narrative_limit, config.get('temperature', .8)))
+        episodes = draft.get('episodes')
+        quiet = draft.get('quiet_reason')
+        if not isinstance(episodes, list) or not episodes and not (isinstance(quiet, str) and quiet.strip()):
+            raise ValueError('Нет прожитых эпизодов или причины спокойного периода')
+        try:
+            report['story_plan'] = story_plan(draft.get('plan'))
+        except ValueError as exc:
+            # Optional author metadata cannot discard independent lived changes.
+            report['diagnostics'].append(dict(code='plan_unavailable', reason=str(exc)))
+            report['story_plan'] = deepcopy(interval_report['story_plan'])
+        if not report['story_plan']:
+            report['story_plan'] = [dict(line=w['text'], actor_ids=w['actors'], depends_on=w.get('follows', []))
+                                    for w in wishes]
+            report['story_plan'].extend(dict(line=t['description'], actor_ids=t['character_ids'])
+                                        for t in state['threads'].values() if t['status'] in ('active', 'developing'))
+        advance_wishes.bind_dependencies(wishes, preceding, draft.get('wish_dependencies'))
+        advance_wishes.bind_targets(wishes, draft.get('wish_targets'), state)
+        if cancelled and cancelled.is_set():
+            return None
+        source = encode(dict(quiet_reason=draft.get('quiet_reason'),
+                             episodes=[dict(episode=i, text=e.get('text'), day=e.get('day'), offset_minutes=e.get('offset_minutes'))
+                                       for i,e in enumerate(episodes, 1) if isinstance(e, dict)]))
+        update = extraction_output(config, estimate([{'content':source}]))
+        feedback = None
+        for attempt in range(min(2, request.max_llm_calls - 1)):
+            messages = extraction(source, extraction_reserve(config, update), feedback)
+            try:
+                wire, _ = object_payload(call('long_term_repair' if attempt else 'long_term_extraction', messages, update, .1))
+                entries = wire.get('episodes')
+                coverage = wire.get('coverage')
+                if not isinstance(entries, list) or coverage not in ('interval', 'quiet', 'isolated_scene'):
+                    raise ValueError('Extraction не подтвердила охват периода или не вернула episodes')
+                if not episodes and (entries or coverage != 'quiet'):
+                    raise ValueError('Extraction расходится с описанием спокойного периода')
+                break
+            except ValueError as exc:
+                if attempt or report['llm_calls'] >= request.max_llm_calls:
+                    raise
+                feedback = str(exc)
+        if coverage == 'isolated_scene':
+            report['stop_reason'] = 'story_review'
+            report['diagnostics'].append(dict(code='interval_not_covered', section='episodes'))
+            return result, batch, report
+        advance_wishes.bind_targets(wishes, wire.get('wish_targets'), state)
+        indexed = {}
+        dependencies = {}
+        for entry in entries:
+            n = entry.get('episode') if isinstance(entry, dict) else None
+            if type(n) is int and 1 <= n <= len(episodes):
+                indexed[n] = None if n in indexed else entry.get('delta')
+                dependencies[n] = entry.get('depends_on', [])
+            else:
+                report['diagnostics'].append(dict(code='unknown_episode', section='episodes'))
+        if not episodes:
+            report['quiet'].append(dict(minute=end, candidate_ids=[], event_ids=[], summaries=[]))
+    except BackgroundGenerationError as exc:
+        exc.calls = report['llm_calls']
+        raise
+    except ValueError as exc:
+        report['diagnostics'].append(dict(code='interval_response_invalid', reason=str(exc)))
+        report['stop_reason'] = 'story_review'
+        return result, batch, report
+
+    from backend.runtime_v3.long_term_promotions import remap_references
+    from backend.runtime_v3.resolver import normalized
+    promoted_ids = {}
+    initial_boundaries = {(b['id'], b['due_minute']) for b in temporal_boundaries(state)}
+    accepted = set()
+    history = dict(history)
+    for n, ep in enumerate(episodes, 1):
+        if cancelled and cancelled.is_set():
+            return None
+        cursor = result['world_state']['meta']['world_time']
+        due = player_interruption(temporal_boundaries(result['world_state']), state['camera']['controlled_actor_id'],
+                                  cursor, config['_extraction_contract'])
+        try:
+            if not isinstance(ep, dict) or not isinstance(ep.get('text'), str) or not ep['text'].strip():
+                raise ValueError('missing_episode_text')
+            offset = ep.get('offset_minutes')
+            if offset is None and type(ep.get('day')) is int:
+                offset = ep['day'] * 1440
+            if type(offset) is int and end < start + offset <= projection.actual_target:
+                break
+            if type(offset) is not int or not cursor <= start + offset <= end:
+                raise ValueError('episode_outside_window')
+            minute = start + offset
+            if due and due['minute'] < minute:
+                report['interruption'] = due
+                end = due['minute']
+                break
+            author_deps, extracted_deps = ep.get('depends_on', []), dependencies.get(n, [])
+            if not isinstance(author_deps,list) or not isinstance(extracted_deps,list):
+                raise ValueError('invalid_episode_dependencies')
+            deps = [*author_deps, *extracted_deps]
+            if any(type(i) is not int or i not in accepted for i in deps):
+                raise ValueError('episode_dependency_unconfirmed')
+            if not isinstance(indexed.get(n), dict):
+                raise ValueError('episode_delta_missing_or_ambiguous')
+            if promoted_ids:
+                indexed[n] = remap_references(indexed[n], promoted_ids)
+            actors = remap_references(ep.get('actor_ids', []), promoted_ids)
+            cast = result['world_state']['characters']
+            promotions = indexed[n].get('promotions', [])
+            proposed = {p['id'] for p in promotions if isinstance(p,dict) and isinstance(p.get('id'),str)} if isinstance(promotions,list) else set()
+            if not isinstance(actors, list) or any(not isinstance(cid, str) or (cid not in cast and cid not in proposed) for cid in actors):
+                raise ValueError('invalid_episode_actors')
+            actors = [cid for cid in actors if cid in cast]
+        except ValueError as exc:
+            report['diagnostics'].append(dict(episode=n, code=str(exc)))
+            report['unresolved'].append(dict(id=f'{period_id}/{n}', reason='rejected'))
+            continue
+        episode_id = identity('interval-episode', period_id, n)
+        episode_authority = authority if authority and authority.actor in actors else None
+        anchor = episode_authority.actor if episode_authority else next(
+            (cid for cid in [*actors, *cast] if cid != state['camera']['controlled_actor_id']
+             and cast[cid]['life_status'] != 'dead'), focus)
+        ids = tuple(dict.fromkeys([anchor, *actors]))
+        group = [Candidate(episode_id, 'episode', episode_id, ids, minute, 0, ())]
+        group.extend(c for c in selected_group if c.minute == minute)
+        projection_ep = replace(projection, start=cursor, actual_target=minute, candidates=group, interruption=None)
+        def resolve(delta, trial_wishes, source_messages):
+            if not episode_authority and isinstance(delta, dict):
+                # NPC-only episodes use the usual protected-player Resolver.
+                delta = {k:v for k,v in delta.items() if k != 'hero_agency'}
+            return _run_period(result, request.model_copy(update={'max_llm_calls':2}), config=config, history=history,
+                               cancelled=cancelled, projection=projection_ep, period_id=episode_id, turn_id=turn_id,
+                               selected_group=group, authority=replace(episode_authority, period_id=episode_id) if episode_authority else None,
+                               wishes=trial_wishes, on_candidate=on_candidate, progress=progress,
+                               material=(ep['text'], delta, source_messages))
+        def repair_episode(errors):
+            repair = extraction(encode([dict(episode=n, text=ep['text'])]), extraction_reserve(config, update),
+                                encode(dict(episode=n, rejected=errors, previous=indexed[n])))
+            fixed, _ = object_payload(call('long_term_repair', repair, update, .1))
+            proposals = fixed.get('episodes')
+            if (not isinstance(proposals, list) or len(proposals) != 1 or not isinstance(proposals[0], dict)
+                    or proposals[0].get('episode') != n or not isinstance(proposals[0].get('delta'), dict)):
+                raise ValueError('Неверная запись исправленного эпизода')
+            return proposals[0]['delta'], repair
+
+        output = resolve_episode(resolve, indexed[n], messages, wishes, result['world_state'], report, n,
+                                 repair_episode if report['llm_calls'] == 2 and report['llm_calls'] < request.max_llm_calls else None)
+        if output is None:
+            return None
+        revised, changes, part = output
+        rejected = [r for r in part['unresolved'] if r['reason'] != 'no_outcome']
+        report['diagnostics'].extend(dict(w, episode=n) for w in part['diagnostics'])
+        if rejected:
+            report['unresolved'].append(dict(id=episode_id, reason=rejected[0]['reason']))
+        report['episodes'].append(dict(number=n, minute=minute, actors=actors, depends_on=deps,
+                                       events=[e['id'] for e in changes['events']], rejected=bool(rejected)))
+        if rejected and not part['accepted'] and not part['interruption']:
+            continue
+        if proposed:
+            for p in promotions:
+                if isinstance(p, dict) and isinstance(p.get('id'),str) and p['id'] in proposed and isinstance(p.get('name'), str):
+                    cid = identity('character', sorted(c.id for c in group), normalized(p['name']).casefold())
+                    if cid in revised['world_state']['characters'] and p['id'] not in cast:
+                        promoted_ids[p['id']] = cid
+        result = revised
+        # A newly accepted commitment or process can shorten this period. Later
+        # episodes will be authored again against the world at that boundary.
+        for boundary in temporal_boundaries(result['world_state']):
+            deadline = boundary['due_minute']
+            if (boundary['id'], deadline) not in initial_boundaries and minute < deadline < end:
+                end = deadline
+        for section, rows in changes.items():
+            batch[section].extend(rows)
+            if rows:
+                history[section] = [*history.get(section, []), *rows]
+        for section in ('accepted', 'quiet', 'decisions'):
+            report[section].extend(part[section])
+        if part['interruption']:
+            report['interruption'] = part['interruption']
+            end = part['actual_target']
+            break
+        if not rejected and part['accepted']:
+            accepted.add(n)
+    if not report['interruption']:
+        due = player_interruption(temporal_boundaries(result['world_state']), state['camera']['controlled_actor_id'],
+                                  result['world_state']['meta']['world_time'], config['_extraction_contract'])
+        if due and due['minute'] <= end:
+            end = due['minute']
+            report['interruption'] = due
+        elif end == projection.actual_target:
+            report['interruption'] = projection.interruption
+    if episodes and not (report['accepted'] or report['quiet'] or report['interruption']):
+        report['stop_reason'] = 'story_review'
+        end = result['world_state']['meta']['world_time']
+    advance_clock(result, end, batch, age_portraits=True)
+    report['actual_target'] = end
+    return result, batch, report

@@ -139,11 +139,28 @@ def scripted_stream(**kwargs):
     if kwargs.get('model') in ('lta295-test','lta297-test','lta297-quiet'):
         from backend.services.provider_attempt import identity
         stage = identity()['stage']
+        if stage == 'long_term_arrival_check':
+            text = json.loads(kwargs['messages'][-1]['content'])['text']
+            assert 'Тимур с папкой' in text
+            yield json.dumps(dict(location_id=None,present_ids=['qa_timur'],time_consistent=True,contradiction=False))
+            return
+        current_interval = any('Рабочая память ведущего' in m['content'] or 'пронумерованного эпизода' in m['content'] for m in kwargs['messages'])
+        if current_interval and stage == 'long_term_narrative':
+            yield json.dumps(dict(plan=[dict(line='Стажировка реставратора')], episodes=[dict(day=0,
+                actor_ids=['qa_kirill'], text='Кириллу предложили длительную стажировку.')]))
+            return
+        if current_interval and stage == 'long_term_extraction':
+            delta = dict(hero_agency=dict(domains=[],choice='routine',conflicts_with_limits=False))
+            if kwargs['model'] != 'lta297-quiet':
+                delta.update(hero_agency=dict(domains=['career'],choice='irreversible',conflicts_with_limits=False),
+                    role_changes=[dict(actor_id='qa_kirill',kind='education',title='Долгая стажировка',significance='major',perceived_by=['qa_kirill'])])
+            yield json.dumps(dict(coverage='interval',episodes=[dict(episode=1,delta=delta)]))
+            return
         if kwargs.get('model') != 'lta295-test' and stage == 'long_term_arrival':
             instruction = json.loads(kwargs['messages'][-1]['content'].split('\n', 1)[1])['chapter_opening']
             title = ('Письма, которые всю долгую зиму ждали возвращения хозяина в дом над рекой'
                      if '-13-' in instruction['arrival'] else 'Свет в окнах мастерской')
-            yield json.dumps(dict(scene='Под лампой в мастерской сохнет последний оттиск. На его полях проступает '
+            yield json.dumps(dict(scene='Под лампой на столе сохнет последний оттиск. На его полях проступает '
                 'план старого двора. В дверях останавливается Тимур с папкой под мышкой. '
                 '«Узнаёшь? Я думал, ты захочешь увидеть оригинал». Он кладёт папку рядом с оттиском.',
                 chapter_title=title,

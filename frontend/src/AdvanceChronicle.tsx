@@ -17,7 +17,7 @@ type Entry = Change & {minute:number|null;date:string|null;actors:string[];basis
 type Report = {
   chapter?:Chapter;
   wish_mode?:'authored'|'desired';
-  wishes?:{text:string; status:'fulfilled'|'partial'|'unfulfilled'|'pending'; reason:string}[];
+  wishes?:{text:string; status:'fulfilled'|'partial'|'unfulfilled'|'unconfirmed'|'pending'; reason:string}[];
   calendar?:{system?:string;month_names?:string[]};unknown?:boolean;start:string;end:string;target:string;stop:'decision'|'budget'|'arrival_error'|'call'|'protagonist'|'boundary'|'provider_error'|'story_review'|null;
   calendar_only:boolean;incomplete:boolean;rejected:boolean;unattempted:boolean;people:Person[];timeline:Entry[];
 };
@@ -80,7 +80,7 @@ function Contents({report,save,path,openCard}:{report:Report;save:Save;path:stri
     {!!report.wishes?.length && <section className="chronicle-wishes" aria-label="Пожелания на период">
       <h3>Пожелания на период</h3><p>{report.wish_mode==='authored'?'Заданный сюжет':'Желаемое развитие'}</p><ul>{report.wishes.map((wish,index)=><li key={index}>
         <strong>{wish.text}</strong>
-        <span>{{fulfilled:'Реализовано полностью',partial:'Реализовано частично',unfulfilled:'Не реализовано',pending:'Ожидает продолжения'}[wish.status]}</span>
+        <span>{{fulfilled:'Реализовано полностью',partial:'Реализовано частично',unfulfilled:'Не реализовано',unconfirmed:'Нет подтверждения',pending:'Ожидает продолжения'}[wish.status]}</span>
         <p>{wish.reason}</p>
       </li>)}</ul>
     </section>}

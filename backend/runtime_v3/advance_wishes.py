@@ -77,12 +77,31 @@ class Outcome(StrictModel):
     evidence: list[Evidence] = Field(min_length=1, max_length=12)
 
 
+def bind_dependencies(items, preceding, rows):
+    """Store the author's ordering only when all references belong to this execution."""
+    from graphlib import CycleError, TopologicalSorter
+    if not isinstance(rows, dict):
+        return
+    by_id = {w['id']:w for w in (*items, *preceding)}
+    graph = {wid:w.get('follows', []) for wid,w in by_id.items()}
+    for wid, deps in rows.items():
+        if wid not in by_id or not isinstance(deps,list) or any(not isinstance(v,str) or v not in by_id for v in deps):
+            return
+        graph[wid] = list(dict.fromkeys(deps))
+    try:
+        tuple(TopologicalSorter(graph).static_order())
+    except CycleError:
+        return
+    for w in items:
+        w['follows'] = graph[w['id']]
+
+
 def known_progress(items, state, actor, history_events=()):
     from backend.runtime_v3.reproduction import known_birth
     from backend.runtime_v3.secrets import visible_fact_ids
     from backend.runtime_v3.kinship import knowledge_status
     # Use the POV's disclosure rules, including domain-specific protected facts.
-    proofs = [p for w in items for p in w['proofs']]
+    proofs = [p for w in items for p in [*w['proofs'], *w.get('progress_events', [])]]
     if not proofs:
         return []
     view = dict(state, camera=dict(state['camera'], controlled_actor_id=actor))
@@ -96,14 +115,15 @@ def known_progress(items, state, actor, history_events=()):
     return list(dict.fromkeys(text for item in items for text in visible_evidence(item, state, known, events)))
 
 
-def instructions(items, mode, state, actor, history_events):
+def instructions(items, mode, state, actor, history_events, *, interval=False):
     direction = ('Автор задал события периода. Раскрой, как они происходят, их причины и последствия. '
                  'Если мешают канон, риск, запрет или граница полномочий, остановись у этой границы.'
                  if mode == 'authored' else
                  'Это предпочтительное направление; развивай его при подходящих обстоятельствах. Исход открыт.')
     return (' Сюжетные линии этого периода: ' + json.dumps([
         dict(wish_id=w['id'], text=w['text'], actors=w['actors'], previous_attempts=w['attempts'],
-             last_result=w.get('blocked'), confirmed=known_progress([w], state, actor, history_events))
+             last_result=w.get('blocked'), confirmed=known_progress([w], state, actor, history_events),
+             **(dict(follows=w.get('follows', []), accepted_steps=w.get('progress_events', [])) if interval else {}))
         for w in items], ensure_ascii=False) + '. ' + direction +
         ' Участники перечислены для планирования, это не их Knowledge, согласие или физическое присутствие. '
         'Сверяйся с каноном: продолжай начатое, не повторяй совершённое. '
@@ -192,6 +212,9 @@ def record(items, outcomes, before, resolved, turn, namespace, partial):
                 item['obstacle'] = dict(kind=claim.obstacle, event=witness['event'])
             continue
         if item.get('targets'):
+            if claim.status == 'partial':
+                milestones = item.setdefault('progress_events', [])
+                milestones.extend(p for p in evidence if p and 'event' in p and p not in milestones)
             continue  # Check the bound outcome below, independently of this claim.
         for proof in evidence:
             if proof and proof not in item['proofs']:
@@ -211,33 +234,50 @@ def record(items, outcomes, before, resolved, turn, namespace, partial):
             else:
                 proofs.append(receipt(ref, before, resolved, turn, namespace, item))
         for proof in filter(None, proofs):
-            if proof not in item['proofs']:
+            existing = next((p for p in item['proofs'] if p.get('section') == proof.get('section')
+                             and p.get('entity') == proof.get('entity')), None)
+            if existing is None:
                 item['proofs'].append(proof)
+            else:
+                existing.update(proof)
         if all(proofs):
             item['complete'] = True
             item.pop('obstacle', None)
 
 
-def visible_evidence(item, state, facts, events):
+def visible_evidence(item, state, facts, events, *, with_progress=True):
     texts = []
     changed = False
     for proof in item['proofs']:
-        if proof.get('fact') in facts:
-            texts.append(state['facts'][proof['fact']]['text'])
+        fid = proof.get('fact')
+        if fid is None and proof.get('section') == 'residences':
+            # Imported phases can predate fact_id. Only a disclosed, typed
+            # statement about this resident at this address can stand in for it.
+            home = state['residences'].get(proof['entity'])
+            if home:
+                claim = dict(subject_id=home['actor_id'], predicate='residence', value=home['location_id'], scope='')
+                fid = next((f for f in sorted(facts) if state['facts'][f].get('claim') == claim
+                            and home['actor_id'] in state['facts'][f]['character_ids']), None)
+        if fid in facts:
+            texts.append(state['facts'][fid]['text'])
         elif proof.get('event') in events:
             texts.append(events[proof['event']]['text'])
         else:
             continue
         changed |= not proof.get('preexisting', False)
     # Knowing the old residents cannot reveal that someone secretly moved in.
-    return texts if changed else []
+    visible = texts if changed else []
+    if with_progress:
+        visible.extend(events[p['event']]['text'] for p in item.get('progress_events', []) if p['event'] in events)
+    return visible
 
 
 def public_results(report, state, facts, events):
     results = []
     for item in report.get('wish_threads', []):
         visible = visible_evidence(item, state, facts, events)
-        complete = item['complete'] and bool(visible) and len(visible) == len(item['proofs'])
+        evidence = visible_evidence(item, state, facts, events, with_progress=False)
+        complete = item['complete'] and bool(evidence) and len(evidence) == len(item['proofs'])
         obstacle = item.get('obstacle') or {}
         barrier = events.get(obstacle.get('event'))
         status = 'fulfilled' if complete else 'partial' if visible else 'unfulfilled'
@@ -273,6 +313,8 @@ def public_results(report, state, facts, events):
         if (report.get('recovery_contract') and more_periods and (report.get('resumable') or report.get('awaiting_decision'))
                 and status == 'unfulfilled' and not barrier and item.get('blocked') != 'lta_explicit_limit'):
             status = 'pending'
+        if report.get('interval_contract') and status == 'unfulfilled' and not barrier:
+            status = 'unconfirmed'
         if status == 'partial':
             reason += ' ' + (barrier['text'] if barrier else 'Остальная часть пожелания пока не подтверждена.')
         results.append(dict(text=item['text'], status=status, reason=reason))

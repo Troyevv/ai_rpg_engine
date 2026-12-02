@@ -26,6 +26,24 @@ def household(snapshot):
 
 
 def reply(stage, messages):
+    if stage == 'long_term_arrival_check':
+        text = json.loads(messages[-1]['content'])['text']
+        assert text == SCENE
+        return json.dumps(dict(location_id='flat',present_ids=['sonya','murph'],time_consistent=True,contradiction=False))
+    source = legacy_reply(stage, messages)
+    direction = next(m['content'] for m in messages if m['content'].startswith('Текущий ввод'))
+    if stage == 'long_term_narrative' and 'Рабочая память ведущего' in direction:
+        return json.dumps(dict(plan=[dict(line='Общее будущее', possibility='Обсудить совместное жильё')],
+                               episodes=[dict(day=0, actor_ids=['sonya','ilya'], text=source)]),ensure_ascii=False)
+    if stage in ('long_term_extraction','long_term_repair') and 'пронумерованного эпизода' in direction:
+        delta = json.loads(source)
+        if delta.get('social_relation_changes'):
+            delta['hero_agency']['choice'] = 'significant'
+        return json.dumps(dict(coverage='interval',episodes=[dict(episode=1,delta=delta)]),ensure_ascii=False)
+    return source
+
+
+def legacy_reply(stage, messages):
     current = json.loads(next(m['content'].split('\n',1)[1] for m in messages if m['content'].startswith('Текущий ввод\n')))
     if stage == 'long_term_arrival':
         changes = current['chapter_opening']['confirmed_period_changes']

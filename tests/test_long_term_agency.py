@@ -244,10 +244,11 @@ def test_branch_token_limits_actor_and_retry_are_bound_to_original_request(tmp_p
         stage = identity()['stage']
         assert settings['wishes'] in str(kw['messages'])
         if stage == 'long_term_extraction':
-            yield json.dumps(dict(hero_agency=ASSESSMENT, role_changes=[dict(actor_id='qa_kirill',
-                    kind='education', title='Практика реставратора', perceived_by=['qa_kirill'])]))
+            delta = dict(hero_agency=ASSESSMENT, role_changes=[dict(actor_id='qa_kirill',
+                    kind='education', title='Практика реставратора', perceived_by=['qa_kirill'])])
+            yield json.dumps(dict(coverage='interval',episodes=[dict(episode=1,delta=delta)]))
         else:
-            yield NOTE
+            yield json.dumps(dict(plan=[dict(line='Ремесло')],episodes=[dict(day=1,actor_ids=['qa_kirill'],text=NOTE)]))
     monkeypatch.setattr(engine, 'chat_stream', provider)
     jid = repo.begin_job(sid, '', 'long_term', dict(GAME, long_term_advance=settings))
     persist = RuntimeStorage.save_lta_checkpoint

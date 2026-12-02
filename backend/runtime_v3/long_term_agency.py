@@ -68,9 +68,16 @@ class PeriodAuthority:
     blocked: frozenset[Domain]
     wishes: str
     limits: str
+    interval: bool = False
 
     def instructions(self, *, tracked=False):
         settings = dict(mode=self.mode, wishes=self.wishes, limits=self.limits, forbidden=sorted(self.blocked))
+        if self.interval:
+            return (f'Герой периода {self.actor}. ' + json.dumps(settings, ensure_ascii=False)
+                    + ' В natural герой может выбирать отношения, учебу, работу и обычное жильё. '
+                    'Остановись перед радикальным или необратимым выбором. В player_controlled оставь '
+                    'игроку значимые решения. В full делегированы также большие перемены. '
+                    'Во всех режимах сохраняй явные запреты, самостоятельное согласие, риск, знания и правила мира.')
         return (
             f'Герой периода {self.actor}. Настройки игрока на этот интервал: '
             + json.dumps(settings, ensure_ascii=False)
@@ -101,7 +108,7 @@ class PeriodAuthority:
         domains = set(assessment.domains)
         decisive = next(iter(assessment.domains), 'commitments')
         option = None
-        for domain, rank, detail in hero_changes(raw, state, self.actor):
+        for domain, rank, detail in hero_changes(raw, state, self.actor, interval=self.interval):
             domains.add(domain)
             if rank >= severity:
                 decisive, option = domain, detail
@@ -122,6 +129,10 @@ class PeriodAuthority:
                 continue
             if row['kind'] in ('spouse', 'partner', 'engaged') and any(
                     not capabilities(result.state, cid)['adult_eligible'] for cid in pair):
+                if self.interval:
+                    from backend.services.world_delta_errors import StructuralDeltaError
+                    raise StructuralDeltaError('Участники не достигли возраста партнёрства.',
+                                               'lta_partnership_ineligible',section='social_relation_changes')
                 raise AgencyBoundary('lta_partnership_ineligible')
             other = next(iter(pair - {self.actor}))
             # An offer, co-presence or the hero's own assent cannot stand in
@@ -133,6 +144,10 @@ class PeriodAuthority:
                          and step.get('outcome') == 'completed'}
             if not any(e.get('local_id') in completed and e.get('actor_id') == other
                        and self.actor in e.get('target_ids', []) for e in result.history['events']):
+                if self.interval:
+                    from backend.services.world_delta_errors import StructuralDeltaError
+                    raise StructuralDeltaError('Не подтверждён самостоятельный ответ второго участника.',
+                                               'lta_npc_assent_missing',section='social_relation_changes')
                 raise AgencyBoundary('lta_npc_assent_missing')
 
 
@@ -147,10 +162,10 @@ EXTRACTION_INSTRUCTION = (
 )
 
 
-def hero_changes(raw, state, actor):
+def hero_changes(raw, state, actor, *, interval=False):
     """Typed minimum significance, even when Extraction understates its assessment."""
     sections = {
-        'residence_changes': ('relocation', 3, 'residences'),
+        'residence_changes': ('relocation', 2 if interval else 3, 'residences'),
         'role_changes': ('career', 2, 'roles'),
         'social_relation_changes': ('relationships', 2, 'objective_relations'),
         'relationship_changes': ('relationships', 1, None),
@@ -197,9 +212,10 @@ def hero_changes(raw, state, actor):
                 # Death, incapacity and maturation remain under their domain/risk policies.
                 continue
             if section == 'social_relation_changes' and row.get('kind') in FAMILY:
-                yield 'family', 3, row.get('kind') if row.get('status') != 'closed' else None
-            if section == 'role_changes' and (row.get('significance') == 'major' or row.get('replaces')
-                                              or row.get('status') == 'closed'):
+                rank_family = 2 if interval and row.get('kind') == 'partner' else 3
+                yield 'family', rank_family, row.get('kind') if row.get('status') != 'closed' else None
+            if section == 'role_changes' and (row.get('significance') == 'major' or
+                                              (not interval and (row.get('replaces') or row.get('status') == 'closed'))):
                 yield domain, 3, 'leave_role' if row.get('status') == 'closed' else row.get('kind')
             elif section == 'appearance_deltas' and (row.get('kind') in ('tattoo', 'piercing') or row.get('category') == 'intrinsic'):
                 yield domain, 3, row.get('kind')
