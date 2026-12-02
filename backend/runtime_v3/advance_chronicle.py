@@ -31,13 +31,6 @@ def observer(state):
     return state['camera'].get('pov_actor_id') or state['camera'].get('controlled_actor_id')
 
 
-def perspective(snapshot, actor):
-    state = snapshot['world_state']
-    # Domain selectors read controlled_actor_id. Bind a disposable view to the
-    # historical POV without transferring control or granting any Knowledge.
-    return dict(state, camera=dict(state['camera'], controlled_actor_id=actor))
-
-
 def character_side(state, card, actor):
     cid = card['id']
     person = state['characters'][cid]
@@ -154,8 +147,8 @@ def transition_changes(change, state, actor, known, events):
             if label:
                 def motivation(row):
                     return ' · '.join(filter(None, (row.get('text'), STATUS.get(row.get('status'))))) or None
-                yield emit('Цели', label, [cid], motivation(old) if authored_record_visible(state, old, actor) else None,
-                           motivation(new))
+                prior_visible = (cid == actor or old.get('source_event_id') in events) and authored_record_visible(state, old, actor)
+                yield emit('Цели', label, [cid], motivation(old) if prior_visible else None, motivation(new))
     elif kind == 'thread_observation' and change.get('actor_id') == actor and set(change.get('source_fact_ids', [])) <= known:
         thread = change['value']
         yield emit('Мир', thread['description'], thread.get('character_ids', []), None, thread.get('state') or STATUS.get(thread.get('status')))
@@ -211,13 +204,13 @@ def phone_entries(start_state, state, actor, known, cards, add):
 
 
 def compare_characters(start_state, state, old_cards, cards, timeline, actor, hero):
-    if not actor:
-        return []
     involved = {cid for row in timeline for cid in row['actors']}
     old_social = social_fields(start_state, old_cards, actor)
     new_social = social_fields(state, cards, actor)
     people = []
     for cid, card in cards.items():
+        if not actor and cid not in involved and cid != observer(state):
+            continue
         had_card = cid in old_cards
         right, fields = character_side(state, card, actor)
         left, prior = character_side(start_state, old_cards[cid], actor) if had_card else (None, {})
@@ -252,8 +245,11 @@ def compare_characters(start_state, state, old_cards, cards, timeline, actor, he
 
 def build(before, after, batches, partial=False, current_facts=None):
     report = after['last_long_term_advance']
-    actor = observer(after['world_state'])
-    start_state, state = perspective(before, actor), perspective(after, actor)
+    start_state, state = before['world_state'], after['world_state']
+    # POV supplies witnesses. Private dossiers, Knowledge and assets remain
+    # governed by the controlled actor, including a camera with no actor.
+    pov = observer(state)
+    actor = state['camera']['controlled_actor_id']
     start = start_state['meta']['world_time']
     end = state['meta']['world_time']
     known = {k['fact_id'] for k in state['knowledge'].values() if k['actor_id'] == actor and k['status'] == 'known'}
@@ -287,7 +283,7 @@ def build(before, after, batches, partial=False, current_facts=None):
                         for k in ('participants', 'witnesses', 'fact_ids') if k in event)):
                 partial = True
                 continue
-            if not actor or actor not in event.get('witnesses', []):
+            if not pov or pov not in event.get('witnesses', []):
                 continue
             if (not event.get('text') or event.get('remote_interaction_id') or
                 not set(event.get('fact_ids', [])) <= public_facts or
@@ -361,7 +357,7 @@ def build(before, after, batches, partial=False, current_facts=None):
             if new.get('context') and new['context'] != old.get('context'):
                 add(minute, 'Отношения', 'Отношение', ids, old.get('context') or None, new['context'])
 
-    if actor and actor == after['world_state']['camera']['controlled_actor_id'] and state['meta']['communication']['presentation'] == 'phone':
+    if actor and actor == pov and state['meta']['communication']['presentation'] == 'phone':
         phone_entries(start_state, state, actor, known, cards, add)
 
     # Knowledge can authorize a specific fact without authorizing its source scene.

@@ -80,7 +80,7 @@ def project(db, sid, before, after, final=None, current=None):
     current_facts = None
     if current is not None:
         from backend.runtime_v3.secrets import visible_fact_ids
-        current_facts = visible_fact_ids(chronicle.perspective({'world_state':current}, chronicle.observer(current)))
+        current_facts = visible_fact_ids(current)
     return chronicle.build(prepare(db, before, current), prepare(db, after, current), packets, partial or damaged, current_facts)
 
 
@@ -95,7 +95,9 @@ def read(repo, sid, tid, variant, *, image=None):
             raise LookupError
         after, current = (json.loads(row[k]) for k in ('after_json', 'state_json'))
         state = current['world_state']
-        if chronicle.observer(state) != chronicle.observer(after['world_state']) or not after.get('last_long_term_advance'):
+        if (chronicle.observer(state) != chronicle.observer(after['world_state']) or
+                state['camera']['controlled_actor_id'] != after['world_state']['camera']['controlled_actor_id'] or
+                not after.get('last_long_term_advance')):
             raise LookupError
         report = None
         if state == after['world_state'] and current.get('history_head') == after.get('history_head'):

@@ -206,9 +206,10 @@ def create_app(db_path=None, recover=True):
         projected=[]
         for t in value['turns']:
             report_actor=t.pop('chronicle_observer', None)
+            report_owner=t.pop('chronicle_owner', None)
             if t['kind']=='long_term':
                 t['assistant_text'] = visible_turn_text(t['kind'], t['assistant_text'])
-                t['chronicle_available']=report_actor==(value['state']['camera'].get('pov_actor_id') or owner)
+                t['chronicle_available']=report_owner==owner and report_actor==(value['state']['camera'].get('pov_actor_id') or owner)
             route=t['presentation']
             if route['surface']=='physical' or route.get('actor_id')==owner:
                 projected.append(t)

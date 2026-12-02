@@ -48,6 +48,26 @@ def test_chronicle_keeps_witnessed_intermediate_transitions_and_omits_private_so
     assert expected_knowledge == world['knowledge']
 
 
+@pytest.mark.parametrize('controlled', ['a', None])
+def test_observing_an_npc_never_grants_their_private_knowledge_or_dossier(controlled):
+    before = fixture()
+    after, batch, _ = run(before, dict(amount=1, unit='years', max_llm_calls=0), config=CONFIG)
+    hidden = 'Личное знание наблюдаемого NPC'
+    for snapshot in (before, after):
+        snapshot['world_state']['camera'].update(controlled_actor_id=controlled, pov_actor_id='b')
+    world = after['world_state']
+    world['facts']['secret'] = Fact(id='secret', text=hidden, story_secret=True, visibility='secret').model_dump()
+    world['knowledge']['b:secret'] = dict(actor_id='b', fact_id='secret', status='known')
+    world['characters']['b']['physical_state'] = hidden
+    batch['events'] += [
+        dict(id='visible', text='Открытая встреча', minute=10, witnesses=['b'], participants=['b']),
+        dict(id='private', text=hidden, minute=11, witnesses=['b'], participants=['b'], fact_ids=['secret'])]
+    result = build(before, after, [batch])
+    assert hidden not in str(result)
+    assert any(e['label'] == 'Открытая встреча' for e in result['timeline'])
+    assert any(p['id'] == 'b' for p in result['people'])
+
+
 @pytest.mark.parametrize('mode,years', [('auto', 8), ('manual', 8), ('none', 1), ('auto', 1)])
 def test_compare_snapshot_art_including_age_changes_within_one_band(mode, years):
     before = fixture()
@@ -141,6 +161,17 @@ def test_sqlite_variant_assets_regeneration_legacy_reload_and_rollback(tmp_path,
     assert client.get(url).json() == result.json()
     assert client.get(f'/api/saves/{sid}').json()['turns'][-1]['assistant_text'] == 'Длительный переход: весна.'
     assert client.get(f"/api/saves/{sid}/playback/{turn['id']}").json()['narrative'] == 'Длительный переход: весна.'
+    # Observing the same POV after relinquishing control cannot retain private
+    # character or image access from the formerly controlled perspective.
+    with repo.connect() as db:
+        saved = db.execute('SELECT state_json FROM saves WHERE id=?', (sid,)).fetchone()[0]
+        observed = json.loads(saved)
+        observed['world_state']['camera'].update(controlled_actor_id=None, pov_actor_id=cid, mode='observer')
+        db.execute('UPDATE saves SET state_json=? WHERE id=?', (json.dumps(observed), sid))
+    assert not client.get(f'/api/saves/{sid}').json()['turns'][-1]['chronicle_available']
+    assert client.get(url).status_code == client.get(asset).status_code == 404
+    with repo.connect() as db:
+        db.execute('UPDATE saves SET state_json=? WHERE id=?', (saved, sid))
     repo.rollback_last(sid)
     assert client.get(url).status_code == client.get(asset).status_code == 404
 
