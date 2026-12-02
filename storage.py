@@ -1,5 +1,6 @@
 """SQLite worlds are immutable revisions; saves own independent snapshots."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ DEFAULT_DB = Path(__file__).resolve().parent / 'data' / 'rpg.sqlite3'
 
 class Storage(EngineStorage, RuntimeStorage, DocumentStorage):
     def __init__(self, path=None):
+        self._read_connection = ContextVar('storage_read_connection', default=None)
         self.path = Path(path or os.environ.get('RPG_DB_PATH', DEFAULT_DB))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         from backend.repositories.retired_schema import remove_retired_tables
@@ -55,6 +57,10 @@ class Storage(EngineStorage, RuntimeStorage, DocumentStorage):
 
     @contextmanager
     def connect(self):
+        reader = self._read_connection.get()
+        if reader is not None:
+            yield reader
+            return
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys = ON')
@@ -63,6 +69,21 @@ class Storage(EngineStorage, RuntimeStorage, DocumentStorage):
                 yield db
         finally:
             db.close()
+
+    @contextmanager
+    def read_snapshot(self):
+        """Keep all projections of one save response on the same committed revision."""
+        if self._read_connection.get() is not None:
+            yield
+            return
+        with self.connect() as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            token = self._read_connection.set(db)
+            try:
+                yield
+            finally:
+                self._read_connection.reset(token)
 
     def save_world(self, name, markdown):
         name = name.strip()

@@ -40,6 +40,33 @@ def new_save(client):
     return world, save
 
 
+def test_save_reads_job_and_world_at_same_revision_during_interpretation(api, monkeypatch):
+    client, app = api
+    _, save = new_save(client)
+    repo = app.state.repository
+    sid = save['id']
+    job = repo.begin_job(sid, '', 'start', CONFIG)
+    # WAL lets the writer commit precisely between the two SELECTs.
+    with sqlite3.connect(repo.path) as writer:
+        writer.execute('PRAGMA journal_mode=WAL')
+        writer.execute("UPDATE game_jobs SET status='extracting' WHERE id=?", (job,))
+    get_save = repo.get_save
+
+    def finish_after_world_read(save_id):
+        projection = get_save(save_id)
+        with sqlite3.connect(repo.path) as writer:
+            writer.execute('UPDATE saves SET revision=revision+1 WHERE id=?', (sid,))
+            writer.execute("UPDATE game_jobs SET status='saved' WHERE id=?", (job,))
+        return projection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, 'get_save', finish_after_world_read)
+        during = client.get(f'/api/saves/{sid}').json()
+    after = client.get(f'/api/saves/{sid}').json()
+    assert (during['revision'], during['job']['status']) == (save['revision'], 'extracting')
+    assert (after['revision'], after['job']['status']) == (save['revision'] + 1, 'saved')
+
+
 def test_preparation_to_game_parity(api):
     client, app = api
     workspace = client.post('/api/workspaces', json={'name':'Новая история'}).json()
