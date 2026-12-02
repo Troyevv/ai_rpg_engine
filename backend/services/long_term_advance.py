@@ -14,7 +14,7 @@ from context_builder import describe_context
 def execute(storage, job, handle, chat_stream, config):
     before = json.loads(job["memory_before_json"] or job["before_json"])
     config = dict(config, _extraction_contract=config.get('_extraction_contract', 1))
-    sequential = config.get('_lta_contract') in (2, 3)
+    sequential = config.get('_lta_contract') in (2, 3, 4)
     recovered = json.loads(job.get('lta_checkpoint_json') or 'null')
     def read_at(snapshot):
         head = snapshot.get('history_head')
@@ -69,6 +69,9 @@ def execute(storage, job, handle, chat_stream, config):
                 selection=getattr(messages, "selection", {}),
             )
         )
+
+        if stage == 'long_term_arrival' and config.get('_lta_contract') == 4:
+            save_stages()  # Freeze the exact POV prompt before entering the provider.
 
         def on_stream(stream):
             handle.stream = stream
@@ -137,8 +140,30 @@ def execute(storage, job, handle, chat_stream, config):
         if not ((recovered or {}).get('final') or {}).get('complete'):
             report['llm_calls'] = max(report['llm_calls'], spent)
             save_stages()
-            finish_stages(after, batch, report, config, generate, before, read_at(after),
-                          handle.cancelled, social_warnings, save_stages)
+            arrival_history = read_at(after)
+            pinned = next((f for f in reversed(captured) if report.get('chapter_contract') and f['stage'] == 'long_term_arrival'), None)
+            if pinned and recovered and 'arrival' in report.get('pending_stages', []):
+                # The worker may have died after the durable provider receipt and
+                # before the checkpoint acknowledging this stage. A new sibling
+                # has a different job ID, so it cannot consume the old reply.
+                with storage.connect() as db:
+                    receipt = db.execute("""SELECT response_text FROM llm_requests WHERE job_id=?
+                        AND stage='long_term_arrival' AND status='complete' ORDER BY rowid DESC LIMIT 1""",
+                        (job['id'],)).fetchone()
+                if receipt:
+                    pinned = dict(pinned, completed_reply=receipt['response_text'])
+            if not pinned and not job['replaces_id'] and config['long_term_advance'].get('resume_id'):
+                pinned = next((f for f in reversed(frames) if f['stage'] == 'long_term_arrival'), None)
+            turns = []
+            if report.get('chapter_contract') and 'arrival' in report.get('pending_stages', []) and not pinned:
+                camera = after['world_state']['camera']
+                turns, _ = storage.context_history(job['save_id'], job['replaces_id'], config.get('recent_turns', 6),
+                    camera.get('pov_actor_id') or camera.get('controlled_actor_id'), before.get('campaign', {}).get('protagonist_id'))
+            def capture_arrival(messages):
+                captured.append(dict(stage='long_term_arrival', context_key=[report['execution_id'], 'arrival'],
+                                     messages=list(messages), selection=messages.selection))
+            finish_stages(after, batch, report, config, generate, before, arrival_history,
+                          handle.cancelled, social_warnings, save_stages, turns, pinned, capture_arrival)
             if handle.cancelled.is_set():
                 return
             save_stages(complete=True)
@@ -175,10 +200,16 @@ def execute(storage, job, handle, chat_stream, config):
         text += "\nИзменился календарь. Жизнь NPC в этом переходе не моделировалась."
     choices, warnings = [], []
     arrival = after.pop('_public_arrival', None)
+    chapter_changes = {}
     if arrival:
         from backend.runtime_v3.narrative_frame import menu
         text, frame = arrival
         choices, warnings = menu(frame, after['world_state'])
+        if report.get('chapter_contract'):
+            chapter_changes.update(chapter_number=report['chapter']['number'], menu_available=len(choices))
+    if (report.get('chapter_contract') and not report['interruption'] and report['actual_target'] == report['requested_target']
+            and not (set(report.get('pending_stages', [])) - {'arrival'}) and (not arrival or warnings)):
+        chapter_changes['retry_chapter'] = True
     storage.job_progress(job["id"], "validating", narrative=text, complete=True)
     if not handle.cancelled.is_set():
         summary = {k:report[k] for k in ('start','requested_target','actual_target','status','llm_calls')} if sequential else report
@@ -186,17 +217,51 @@ def execute(storage, job, handle, chat_stream, config):
         with storage.connect() as db:
             batch['advance_chronicle'] = project(db, job['save_id'], before, after, final=batch)
         storage.commit_job(job['id'], after, choices, dict(long_term_advance=summary,
-                           interpretation_warnings=warnings+social_warnings), history_batch=batch)
+                           interpretation_warnings=warnings+social_warnings, **chapter_changes), history_batch=batch)
 
-def finish_stages(after, batch, report, config, generate, before, history, cancelled, warnings, checkpoint):
+def arrival_context(after, before, batch, report, config, history, turns, pinned, limit):
+    from backend.runtime_v3.context import build_context, ContextMessages
+    if pinned:
+        return ContextMessages(pinned['messages'], pinned['selection'])
+
+    camera_view = deepcopy(after)
+    current = camera_view['world_state']
+    old = before['world_state']
+    if current['camera']['situation'] == old['camera']['situation']:
+        current['camera']['situation'] = ''
+    for cid, actor in current['characters'].items():
+        if actor['situation'] == old['characters'].get(cid, {}).get('situation'):
+            actor['situation'] = ''
+    direction = None
+    instruction = ('Короткая открытая сцена по окончании перехода. Учитывай только доступное текущей точке зрения. '
+                   'Не совершай действий за героя.')
+    if report.get('chapter_contract'):
+        instruction = ''
+        direction = dict(start=calendar_label(current, report['start']),
+            arrival=calendar_label(current, report['actual_target']),
+            direction='Открой новую главу полноценной игровой сценой в настоящем времени. '
+            'Начни в установленном месте с конкретной детали и инициативы присутствующих. '
+            'Покажи знакомые POV перемены через обстановку, поведение и реплики. '
+            'Оставь живую ситуацию для ответа, не пересказывай хронику. '
+            'Делегирование закончилось: никаких решений или реплик за игрока.')
+        history = dict(history, events=[*history['events'], *batch['events']])
+    return build_context(camera_view, turns, instruction, 'turn', config.get('context_length', 32768), limit,
+                         world_history=history, extraction_contract=config['_extraction_contract'],
+                         prompts=config.get('_prompts'), max_input=config.get('_budget_caps', {}).get('max_input'),
+                         chapter_opening=direction)
+
+
+def finish_stages(after, batch, report, config, generate, before, history, cancelled, warnings, checkpoint, turns, pinned, capture_arrival):
     """Use the accepted POV for the existing arrival, separately from private NPC prose."""
     from backend.runtime_v3 import narrative_frame
-    from backend.runtime_v3.context import build_context
     from backend.runtime_v3.simulation import optional_generate, BackgroundGenerationError
     from backend.services.smartphone import consider
     stages = report.get('pending_stages', [])
     for stage in list(stages):
-        if cancelled.is_set() or report['llm_calls'] >= report['max_llm_calls']:
+        exhausted = report['llm_calls'] >= report['max_llm_calls']
+        prepare_pending = stage == 'arrival' and report.get('chapter_contract') and not pinned
+        recorded_reply = (pinned or {}).get('completed_reply') if stage == 'arrival' else None
+        if cancelled.is_set() or (exhausted and not prepare_pending and recorded_reply is None):
             break
         def call(name, messages, limit, temperature, **kwargs):
             report['llm_calls'] += 1
@@ -221,24 +286,31 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
         else:
             try:
                 limit = config.get('max_tokens', 2000)
-                camera_view = deepcopy(after)
-                current = camera_view['world_state']
-                old = before['world_state']
-                if current['camera']['situation'] == old['camera']['situation']:
-                    current['camera']['situation'] = ''
-                for cid, actor in current['characters'].items():
-                    if actor['situation'] == old['characters'].get(cid, {}).get('situation'):
-                        actor['situation'] = ''
-                messages = build_context(camera_view, [], 'Короткая открытая сцена по окончании перехода. '
-                    'Учитывай только доступное текущей точке зрения. Не совершай действий за героя.',
-                    'turn', config.get('context_length', 32768), limit, world_history=history,
-                    extraction_contract=config['_extraction_contract'], prompts=config.get('_prompts'),
-                    max_input=config.get('_budget_caps', {}).get('max_input'))
-                reply = ''.join(optional_generate(call)('long_term_arrival', messages, limit,
-                                config.get('temperature', .8), response_format={'type':'json_object'}))
-                decoded = narrative_frame.recorded_reply(reply, messages)
-                if not decoded or not decoded[0].strip():
+                chapter = report.get('chapter_contract')
+                if chapter:
+                    report.setdefault('arrival_status', report['status'])
+                messages = arrival_context(after, before, batch, report, config, history, turns, pinned, limit)
+                if exhausted and recorded_reply is None:
+                    capture_arrival(messages)
+                    break
+                reply = recorded_reply
+                if reply is None:
+                    reply = ''.join(optional_generate(call)('long_term_arrival', messages, limit,
+                                    config.get('temperature', .8), response_format={'type':'json_object'}))
+                decoded = narrative_frame.recorded_reply(reply, messages, chapter=chapter)
+                if chapter and decoded is None and reply.strip() and not reply.lstrip().startswith(('{', '[', '```')):
+                    decoded = (reply.strip(), {})
+                if not decoded or not decoded[0].strip() or (chapter and decoded[0] == reply and reply.lstrip().startswith('{')):
                     raise ValueError('Модель не вернула сцену прибытия.')
+                if chapter:
+                    title = decoded[1].get('chapter_title')
+                    if not isinstance(title, str) or not title.isprintable() or not 1 <= len(title.strip()) <= 120:
+                        title = 'Новая глава'
+                    number = before.get('chapter_number', 1) + 1
+                    report['chapter'] = dict(number=number, title=title.strip())
+                    after['chapter_number'] = number
+                    if report.get('arrival_status'):
+                        report['status'] = report['arrival_status']
                 after['_public_arrival'] = decoded
             except (ValueError, BackgroundGenerationError) as exc:
                 report['stop_reason'] = 'arrival_error'

@@ -25,7 +25,7 @@ export function presentationEntries(save:Save|null,job:Job|null){
     sequence:target?.sequence??(save.turns.at(-1)?.sequence||0)+1,
     presentation:job.presentation,
     kind:target?.kind||job.kind,user_text:target?.user_text||job.user_text||'',
-    assistant_text:job.narrative,choices:[],pov_actor_id:target?.pov_actor_id||save.state.camera?.pov_actor_id,
+    assistant_text:job.kind==='long_term'?'':job.narrative,choices:[],pov_actor_id:target?.pov_actor_id||save.state.camera?.pov_actor_id,
   }});
   return entries;
 }

@@ -31,11 +31,11 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             checkpoint, recovered, spent):
     state = snapshot['world_state']
     now = state['meta']['world_time']
-    target = destination(snapshot, request)
+    target = destination(snapshot, request, calendar_weeks=config.get('_lta_contract') == 4)
     count, estimate = period_budget(snapshot, now, target, config)
     limit = config.get('_lta_auto_cap', estimate) if request.max_llm_calls is None else request.max_llm_calls
     prior = snapshot.get('last_long_term_advance') or {}
-    hero_periods = config.get('_lta_contract') == 3
+    hero_periods = config.get('_lta_contract', 1) >= 3
     recorded_request = request.model_dump(exclude={'resume_id'} if hero_periods else
                                           {'resume_id', 'autonomy', 'wishes', 'limits', 'forbidden'})
     execution = prior['execution_id'] if request.resume_id else config.get('_advance_id') or identity(
@@ -54,6 +54,8 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
                   periods=[], visits=dict(prior.get('visits', {})), considered=list(prior['considered']) if continuing else [],
                   max_llm_calls=limit, estimated_calls=estimate, llm_calls=0, interruption=None,
                   decisions=[], accepted=[], quiet=[], unresolved=[], diagnostics=[])
+    if config.get("_lta_contract") == 4:
+        report["chapter_contract"] = True
     if hero_periods:
         report['delegation'].update(mode=request.autonomy, branch_root=(
             prior['delegation'].get('branch_root', snapshot.get('history_head')) if continuing

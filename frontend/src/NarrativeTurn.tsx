@@ -25,6 +25,7 @@ export const NarrativeTurn=memo(function NarrativeTurn({latest,hidden,t,i,save,w
  const turnMotion=useMotionPreset('fadeUp'),povMotion=useMotionPreset('povTransition');
  return (
                 <motion.article
+                  tabIndex={-1}
                   hidden={hidden}
                   data-reading-id={identity}
                   data-stream-id={streamed?identity:undefined}

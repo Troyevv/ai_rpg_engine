@@ -145,7 +145,7 @@ export interface Turn {
   chronicle_available?: boolean;
   read_only_projection?: boolean;
   presentation?: PresentationRoute;
-  changes?: {menu_available?:number;interpretation?:'pending'|'partial'|'deferred'|'applied';communication?: {rejected?: string[]}};
+  changes?: {chapter_number?:number;retry_chapter?:boolean;menu_available?:number;interpretation?:'pending'|'partial'|'deferred'|'applied';communication?: {rejected?: string[]}};
   pov_actor_id?: string|null;
   audience_json?: string;
   node_id: string;

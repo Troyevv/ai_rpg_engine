@@ -19,7 +19,7 @@ NOTE = 'Герой рассматривает предложение музея.
 ASSESSMENT = dict(domains=[], choice='routine', conflicts_with_limits=False)
 
 
-def simulate(mode, proposal, *, before=None, assessment=ASSESSMENT, **options):
+def simulate(mode, proposal, *, before=None, assessment=ASSESSMENT, contract=3, **options):
     before = before or fixture()
     req = dict(amount=1, unit='years', autonomy=mode, max_llm_calls=2,
                wishes='Попробовать реставрацию', **options)
@@ -37,7 +37,7 @@ def simulate(mode, proposal, *, before=None, assessment=ASSESSMENT, **options):
             wire['hero_agency'] = assessment
         return [json.dumps(wire, ensure_ascii=False)]
 
-    return run(before, req, config=CONFIG, generate=generate)
+    return run(before, req, config=dict(CONFIG,_lta_contract=contract), generate=generate)
 
 
 def occurrence(cid='a'):
@@ -46,11 +46,12 @@ def occurrence(cid='a'):
 
 @pytest.mark.parametrize('mode', MODES)
 @pytest.mark.parametrize('event_mode', ('predictable', 'balanced', 'unpredictable', 'fateful'))
-def test_same_world_all_settings(mode, event_mode):
+@pytest.mark.parametrize('contract', [3, 4])
+def test_same_world_all_settings(mode, event_mode, contract):
     before = fixture()
     proposal = dict(scene_steps=[occurrence()], role_changes=[
         dict(actor_id='a', kind='employment', title='Реставратор', perceived_by=['a'])])
-    after, history, report = simulate(mode, proposal, before=before, event_mode=event_mode)
+    after, history, report = simulate(mode, proposal, before=before, event_mode=event_mode, contract=contract)
     assert report['request']['event_mode'] == event_mode and report['delegation']['mode'] == mode
     assert report['delegation']['actor_id'] == after['world_state']['camera']['controlled_actor_id'] == 'a'
     assert (report['interruption'] is not None) == (mode == 'player_controlled')

@@ -120,4 +120,17 @@ def read(repo, sid, tid, variant, *, image=None):
             if portrait.get('asset_id') != aid:
                 raise LookupError
             return world_asset(db, row['world_id'], aid)
+        advance = after['last_long_term_advance']
+        if chapter := advance.get('chapter'):
+            from backend.runtime_v3.long_term_calendar import chapter_timeline
+            report['chapter'] = dict(chapter, amount=advance['request']['amount'], unit=advance['request']['unit'],
+                                     **chapter_timeline(after['world_state'], advance['start'], advance['actual_target']))
+            span = max(1, advance['actual_target'] - advance['start'])
+            marks = {}
+            for entry in report['timeline']:
+                minute = entry.get('minute')
+                if minute is not None and advance['start'] < minute < advance['actual_target']:
+                    bucket = (minute - advance['start']) * 3 // span
+                    marks.setdefault(bucket, dict(at=(minute - advance['start']) / span, label=entry['label']))
+            report['chapter']['marks'] = list(marks.values())
         return report

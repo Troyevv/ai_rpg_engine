@@ -1,5 +1,62 @@
 # Long-term Advance
 
+## Playable chapter opening (LTA 04, #297)
+
+New Narrative advances record LTA/4. The last budgeted Narrative request
+writes the opening scene, six proposed actions and `chapter_title`. It receives
+the accepted world, actual clock, current location and cast, POV-filtered
+history and Knowledge. The player input is empty. Delegation ends with the
+simulated interval. Choosing a card fills the ordinary composer, and submitting
+it starts an ordinary turn. A partial menu retains usable cards and the free
+composer. The selected variant records the menu diagnosis. Plain prose can
+also be played. A missing or invalid title displays «Новая глава».
+
+The first playable scene after a completed interval opens chapter II. The
+number belongs to the branch snapshot. A decision shows its actual stop date
+and keeps the current chapter. At the destination, «Создать сцену главы» or
+«Повторить только сцену» authorizes one arrival attempt. A failed arrival,
+missing menu or calendar-only advance retains its final job checkpoint. A
+scene-only retry writes a sibling variant of the same turn from that checkpoint
+and uses the recorded arrival prompt when present. Its request count includes
+the previous attempts. «Ещё вариант» regenerates the advance from its recorded
+starting context. «Откатить весь переход» archives the selected execution’s
+segments and any intervening decision turns together. Normal single-turn
+rollback remains available. The SQLite schema is unchanged. Recorded LTA/1–3
+jobs regenerate under their original contract.
+
+After «Начать главу», the ruler travels to the actual date, pauses, dissolves
+and gives way to the chapter title and then the scene. The timeline samples
+Runtime Calendar with a bounded number of divisions. Up to three markers
+come from the player-visible chronicle. The projection works with configured
+months, weekdays and undated relative clocks. In LTA/4 a week has the length
+of the configured weekday cycle. New chapters can be replayed from the
+chronicle in History. Animation, replay, title fallback and report viewing
+make zero provider calls. Escape or «Пропустить» opens the scene immediately.
+The «Плавные анимации» setting and system reduced-motion preference also apply.
+
+### Reproduce the acceptance run
+
+With the project’s Python environment active and frontend dependencies and
+Playwright Chromium installed, run from the repository root:
+
+```sh
+python -m pytest -q tests/test_chapter_opening.py tests/test_sequential_long_term.py tests/test_long_term_agency.py tests/test_long_term_advance.py tests/test_advance_chronicle.py
+npm --prefix frontend run build
+npm --prefix frontend run test:e2e -- chapter-transition.spec.ts long-term.spec.ts
+```
+
+The browser suites use SQLite and the local scripted author in
+`tests/e2e_server.py`. For a visible five-year transition, add
+`--headed --project=desktop -g "5 years"` to the chapter suite. Setting
+`LTA_RECORD=1` saves the full desktop sequence in the Playwright output
+directory (requires Playwright FFmpeg). Both projects capture the real UI.
+The mobile tests emulate Chromium viewports. The five-year mobile run also
+samples animation frame intervals with fourfold CPU throttling.
+
+[Recorded five-year transition (MP4)](manual_qa/lta-04/chapter.mp4) ·
+[Graphite screenshots](manual_qa/lta-04/graphite.webp) ·
+[Parchment screenshots](manual_qa/lta-04/parchment.webp)
+
 ## Period chronicle (LTA 03, #296)
 
 After a published advance, the game opens «Что изменилось за это время».
@@ -18,7 +75,7 @@ schema and recorded simulation contracts are unchanged.
 
 ## Hero autonomy (LTA 02, #295)
 
-New Narrative advances record LTA contract 3. The request stores the autonomous
+LTA 02 introduced contract 3. The request stores the autonomous
 actor, event direction, wishes, free-text limits and excluded decision domains
 alongside the original interval and History branch. The default is
 `player_controlled`. An explicit `natural` grant permits ordinary development
@@ -156,7 +213,7 @@ to validate their resolver contracts.
 Browser execution and complete final CI are required before merge. Deterministic
 fakes validate Runtime semantics, not the literary quality of arbitrary providers.
 
-## Deliberate bounds
+## Historical bounds of the #43 contract
 
 At most four uncertain groups can be resolved per request. Pending outcomes may
 remain unresolved even after the target date. Player commitments stop progression

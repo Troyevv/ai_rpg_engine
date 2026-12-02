@@ -144,10 +144,10 @@ def player_interruption(boundaries, controlled, start, version):
                 minute=max(start, event["due_minute"]), source_id=event["id"])
 
 
-def destination(snapshot, request):
+def destination(snapshot, request, *, calendar_weeks=False):
     state = snapshot["world_state"]
     if not request.resume_id:
-        return target_minute(state, request.amount, request.unit)
+        return target_minute(state, request.amount, request.unit, calendar_weeks=calendar_weeks)
     prior = snapshot.get("last_long_term_advance") or {}
     original = AdvanceRequest.model_validate(prior["request"]) if prior.get("request") else None
     if (not original or continuation_id(snapshot, prior) != request.resume_id
@@ -163,7 +163,9 @@ def new_contract(snapshot, request, extraction_version):
     previous = snapshot.get("last_long_term_advance") or {}
     if request.resume_id and "branch_root" not in previous.get("delegation", {}):
         return 2
-    return 3
+    if request.resume_id and not previous.get("chapter_contract"):
+        return 3
+    return 4
 
 
 def period_budget(snapshot, start, target, config):
@@ -191,7 +193,7 @@ def period_budget(snapshot, start, target, config):
     return periods, 2 * periods + 1 + int(bool(phone.get("social") and phone.get("presentation") == "phone"))
 
 
-def plan(snapshot, request, history=None, *, version=None, until=None, visits=None, hero_periods=False):
+def plan(snapshot, request, history=None, *, version=None, until=None, visits=None, hero_periods=False, calendar_weeks=False):
     if version is None:
         from backend.runtime_v3.player_actions import EXTRACTION_VERSION
         version = EXTRACTION_VERSION
@@ -200,7 +202,7 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
     request = AdvanceRequest.model_validate(request)
     s = snapshot["world_state"]
     start = s["meta"]["world_time"]
-    target = destination(snapshot, request) if until is None else until
+    target = destination(snapshot, request, calendar_weeks=calendar_weeks) if until is None else until
     # Disallow embedding retrieval here: candidate ordering is a pure projection.
     scope = RelevanceResolver().resolve(
         snapshot, request.reason, world_history=history, completed_narrative=""
@@ -823,7 +825,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                             mode="background",
                             protected_actor_id=protected,
                             period_authority=authority, hero_assessment=assessment,
-                            advance_external=config.get("_lta_contract") == 3,
+                            advance_external=config.get("_lta_contract", 1) >= 3,
                             protected_knowledge_actor_ids=[protected] if protected else [],
                             pacing_decision=messages.selection["pacing"],
                             initiative_decision=messages.selection["initiative"],
@@ -939,7 +941,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
             partial = any(w.get("action") in ("skip_group", "skip_section", "skip_claim", "preserve_scene")
                           for w in resolved.warnings)
             for section, rows in resolved.history.items():
-                if section == 'turns' and config.get('_lta_contract') == 3 and partial:
+                if section == 'turns' and config.get('_lta_contract', 1) >= 3 and partial:
                     continue  # Rejected actions in the draft cannot become literary canon.
                 if section in ('movements', 'relationship_changes', 'state_changes'):
                     # Several accepted groups may share a turn ID. Keep the
@@ -991,7 +993,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
             report["unresolved"].extend(dict(id=c.id, reason="player_decision" if exc.domain else "rejected")
                                         for c in group)
         except (ValueError, StructuralDeltaError, BackgroundGenerationError) as exc:
-            if config.get('_lta_contract') != 3 and config.get('_extraction_contract',1) >= 10 and narrative.strip():
+            if config.get('_lta_contract', 1) < 3 and config.get('_extraction_contract',1) >= 10 and narrative.strip():
                 batch['turns'].append(dict(id=identity('advance-prose',turn,[c.id for c in group],narrative),
                     turn_id=turn, sequence=turn-1, narrative=narrative, player_input='',
                     player_observed=False, camera_before=deepcopy(resolution_state['camera']),

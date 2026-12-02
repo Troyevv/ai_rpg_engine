@@ -737,7 +737,7 @@ from backend.services.token_budget import INPUT_TARGET
 
 def build_context(snapshot, turns, user_text, kind, context_length, reserve, extraction_text=None,
                   validation_feedback=None, recent_turns=6, prompts=None, world_history=None,
-                  target_context_budget=INPUT_TARGET, pacing_decision=None, initiative_decision=None, continuity_decision=None, extraction_contract=EXTRACTION_VERSION, suggestions=(), public_observation=False, max_input=None, period_authority=None):
+                  target_context_budget=INPUT_TARGET, pacing_decision=None, initiative_decision=None, continuity_decision=None, extraction_contract=EXTRACTION_VERSION, suggestions=(), public_observation=False, max_input=None, period_authority=None, chapter_opening=None):
     from context_builder import estimate
     state = snapshot['world_state']; camera = state['camera']
     if extraction_text is None:
@@ -1079,6 +1079,10 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         rules += '\n' + prose_guidance(state['meta'].get('narrative_detail', 'balanced'))
     messages.insert(0, dict(role='system', content='Постоянные правила\n'+rules))
     current_input = dict(kind=kind, player_input=user_text)
+    if chapter_opening:
+        current_input['chapter_opening'] = chapter_opening
+        reply_format += (' После actions добавь chapter_title — короткое художественное название главы'
+                         ' на языке истории, без номера главы и без спойлеров.')
     if reply_format:
         current_input['response_format'] = reply_format
     messages.append(block('Текущий ввод', current_input))

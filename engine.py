@@ -52,7 +52,7 @@ def check_config(config):
 
 
 def calendar_only_lta(kind, config):
-    return kind == 'long_term' and config.get('long_term_advance', {}).get('max_llm_calls') == 0
+    return kind == 'long_term' and not config.get('_retry_chapter_variant') and config.get('long_term_advance', {}).get('max_llm_calls') == 0
 
 
 def submit(storage, save_id, user_text='', kind='turn', config=None, api_key=None):

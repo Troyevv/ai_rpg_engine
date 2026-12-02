@@ -1,5 +1,5 @@
 import { Choice } from "@/components/ui/choice";
-import { formatDateLabel } from "./gameDate";
+import { profileDate } from "./gameDate";
 import { useEffect, useRef, useState } from "react";
 import { Hourglass, ArrowRight } from "lucide-react";
 import { api } from "./api";
@@ -359,7 +359,7 @@ export function LongTermAdvance({
                   : error
                     ? "Дата недоступна"
                     : preview
-                      ? formatDateLabel(preview.label)
+                      ? preview.label.replace(/\b\d{4}-\d{2}-\d{2}\b/g, date=>profileDate(date,save.state.world_clock?.calendar?.profile))
                       : "Рассчитываем дату…"}
               </strong>
             </div>

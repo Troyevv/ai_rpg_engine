@@ -159,6 +159,7 @@ class EngineStorage:
                     raise ValueError('Выбери участника последней закулисной сцены.')
                 transition(json.loads(before),target)  # Validate before starting any paid request.
                 config=dict(config,source_node_id=last['node_id'] if source is not None else None)
+            chapter_checkpoint = None
             context_json, memory_before = None, None
             if kind == 'regenerate':
                 target = config.get('target_turn_id')
@@ -195,6 +196,25 @@ class EngineStorage:
                         config=dict(config,_prompts=json.loads(original[0])['_prompts'])
                         for key in ('_context_selection','long_term_advance','communication','interaction_channel','time_skip','actor_id','source_turn_id','source_node_id','camera_actor_id','camera_scene_id','camera_direct'):
                             if key in json.loads(original[0]):config[key]=json.loads(original[0])[key]
+                if variant := config.get('_retry_chapter_variant'):
+                    if (last['active_variant_id'] != variant or last['after_json'] != save['state_json']
+                            or last['kind'] != 'long_term' or not json.loads(last['changes_json']).get('retry_chapter')):
+                        raise ValueError('Сцена или состояние мира изменились. Обнови игру.')
+                    source = db.execute('SELECT lta_checkpoint_json FROM game_jobs WHERE id=?', (v['job_id'],)).fetchone()
+                    if not source or not source[0]:
+                        raise ValueError('Нет сохранённого итога симуляции.')
+                    chapter_checkpoint = json.loads(source[0])
+                    checkpoint_report = chapter_checkpoint['report']
+                    checkpoint_report['previous_calls'] += checkpoint_report['llm_calls']
+                    checkpoint_report.update(pending_stages=['arrival'], llm_calls=0, max_llm_calls=1, resumable=False)
+                    checkpoint_report.pop('stop_reason', None)
+                    checkpoint_report.pop('chapter', None)
+                    chapter_snapshot = chapter_checkpoint['snapshot']
+                    chapter_snapshot.pop('_public_arrival', None)
+                    chapter_snapshot['chapter_number'] = json.loads(last['before_json']).get('chapter_number', 1)
+                    chapter_checkpoint['final']['complete'] = False
+                    chapter_checkpoint['final']['warnings'] = [w for w in chapter_checkpoint['final']['warnings']
+                                                                if w.get('section') != 'arrival']
                 if context_json is None:
                     raise ValueError('У старого хода нет снимка исходного контекста. Точная перегенерация недоступна.')
                 before, replaces, user_text, kind = last['before_json'], last['id'], last['user_text'], last['kind']
@@ -218,8 +238,14 @@ class EngineStorage:
                     config['_lta_contract'] = new_contract(before_snapshot, request, config['_extraction_contract'])
                     config['_advance_id'] = uuid.uuid4().hex
                 preview = plan(before_snapshot, request, version=config['_extraction_contract'],
-                               hero_periods=config.get('_lta_contract') == 3)
-                if replaces is None and config.get('_lta_contract') in (2, 3) and request.max_llm_calls is None:
+                               hero_periods=config.get('_lta_contract', 1) >= 3, calendar_weeks=config.get('_lta_contract') == 4)
+                if (not replaces and request.resume_id and config.get('_lta_contract') == 4
+                        and (before_snapshot.get('last_long_term_advance') or {}).get('pending_stages') == ['arrival']):
+                    source = db.execute('SELECT context_json FROM response_variants WHERE id=?',
+                                        (last['active_variant_id'],)).fetchone()
+                    if source and source[0]:
+                        context_json = json.dumps([f for f in json.loads(source[0]) if f.get('stage') == 'long_term_arrival'])
+                if replaces is None and config.get('_lta_contract') in (2, 3, 4) and request.max_llm_calls is None:
                     _, config['_lta_auto_cap'] = period_budget(before_snapshot, preview.start, preview.actual_target, config)
             if kind == 'communication':
                 from backend.runtime_v3.communication import validate
@@ -255,12 +281,15 @@ class EngineStorage:
             db.execute('''INSERT INTO game_jobs(id,save_id,revision,before_json,user_text,kind,replaces_id,status,config_json)
                           VALUES(?,?,?,?,?,?,?,'generating',?)''',
                        (job_id, save_id, save['revision'], before, user_text, kind, replaces, json.dumps(config)))
+            if chapter_checkpoint:
+                db.execute('UPDATE game_jobs SET lta_checkpoint_json=? WHERE id=?',
+                           (json.dumps(chapter_checkpoint, ensure_ascii=False), job_id))
             session_id = self.ensure_session(db, save_id)
             db.execute('UPDATE game_jobs SET context_json=?,memory_before_json=?,session_id=? WHERE id=?', (context_json,memory_before,session_id,job_id))
             db.execute('UPDATE game_jobs SET pov_actor_id=? WHERE id=?',(None if kind=='background' else config.get('actor_id') if kind=='pov' else controlled(json.loads(before)),job_id))
             if recovery is not None:
                 db.execute("UPDATE game_jobs SET narrative=?,narrative_complete=1,status='extracting' WHERE id=?", (recovery['narrative'],job_id))
-            if kind == 'communication' or kind == 'long_term' and config.get('_lta_contract') in (2, 3):
+            if kind == 'communication' or kind == 'long_term' and config.get('_lta_contract') in (2, 3, 4):
                 db.execute('UPDATE game_jobs SET narrative_complete=1 WHERE id=?',(job_id,))
         return job_id
 
@@ -617,7 +646,7 @@ class EngineStorage:
                               choices=shape(choices))
                 db.execute("UPDATE game_jobs SET config_json=json_set(config_json,'$._published_scene',json(?)) WHERE id=?",
                            (json.dumps(marker), job_id))
-            if job['kind'] == 'long_term':
+            if job['kind'] == 'long_term' and not changes.get('retry_chapter'):
                 db.execute('UPDATE game_jobs SET lta_checkpoint_json=NULL WHERE id=?',(job_id,))
             self._archive_memory(db, job['save_id'], state)
             db.execute("UPDATE saves SET state_json=?,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?", (after, job['save_id']))
@@ -641,7 +670,7 @@ class EngineStorage:
                 db.execute('UPDATE response_variants SET payload=? WHERE id=?',(json.dumps(payload,ensure_ascii=False),variant['id']))
                 db.execute('UPDATE turns SET timing_json=? WHERE active_variant_id=?',(encoded,variant['id']))
 
-    def rollback_last(self, save_id, expected_revision=None):
+    def rollback_last(self, save_id, expected_revision=None, *, advance_variant=None):
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             self._assert_idle(db, save_id)
@@ -651,6 +680,15 @@ class EngineStorage:
             last = db.execute('SELECT * FROM turns WHERE save_id=? ORDER BY sequence DESC LIMIT 1', (save_id,)).fetchone()
             if last is None:
                 raise ValueError('Нет ходов для отката.')
+            if advance_variant is not None:
+                if last['active_variant_id'] != advance_variant or last['kind'] != 'long_term':
+                    raise ValueError('Выбранный переход изменился.')
+                report = json.loads(last['after_json'])['last_long_term_advance']
+                if execution := report.get('execution_id'):
+                    last = db.execute("""SELECT * FROM turns WHERE save_id=? AND kind='long_term'
+                        AND json_extract(after_json,'$.last_long_term_advance.execution_id')=?
+                        ORDER BY sequence LIMIT 1""", (save_id, execution)).fetchone()
+                    self._rollback_after(db, save_id, last['sequence'], True)
             db.execute('INSERT INTO archived_turns(save_id,reason,payload) VALUES(?,?,?)', (save_id, 'rollback', json.dumps(dict(last), ensure_ascii=False)))
             db.execute('DELETE FROM turns WHERE id=?', (last['id'],))
             db.execute("UPDATE saves SET state_json=?,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?", (last['before_json'], save_id))

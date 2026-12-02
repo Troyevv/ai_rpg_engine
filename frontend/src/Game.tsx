@@ -86,7 +86,8 @@ export function Game({
   const [policyOpen,setPolicyOpen]=useState(false);
   const [timeSkipOpen,setTimeSkipOpen]=useState(false);
   const [longTermOpen,setLongTermOpen]=useState(false);
-  const [chronicle,setChronicle]=useState<{variant:string;scope:string}|null>(null);
+  const [undoAdvance,setUndoAdvance]=useState<string|null>(null);
+  const [chronicle,setChronicle]=useState<{variant:string;scope:string;opening?:boolean}|null>(null);
   const [protagonistOpen,setProtagonistOpen]=useState(false);
   const [cameraOpen,setCameraOpen]=useState(false);
   const draftKey=`draft-${save?.id}-${actorId}-${save?.state.camera?.pov_actor_id}`;
@@ -118,15 +119,19 @@ export function Game({
     ? save?.turns.find(t=>t.active_variant_id===chronicle.variant) : undefined;
   const latestAdvance=save?.turns.filter(t=>t.chronicle_available).at(-1);
   const openedJob=useRef<string|null>(null);
-  useEffect(()=>{
-    if (!submitted || openedJob.current===submitted.id || !latestAdvance?.variants.some(
-      v=>v.id===latestAdvance.active_variant_id && v.job_id===submitted.id)) return;
-    openedJob.current=submitted.id;
-    showChronicle(latestAdvance.active_variant_id);
-  },[submitted,latestAdvance,showChronicle]);
+  const handoffKey='chapter-handoff:'+viewScope;
+  useLayoutEffect(()=>{
+    const id=submitted?.id || sessionStorage.getItem(handoffKey);
+    if (!id || openedJob.current===id || !latestAdvance?.variants.some(
+      v=>v.id===latestAdvance.active_variant_id && v.job_id===id)) return;
+    openedJob.current=id;
+    const opening=!!latestAdvance.changes?.chapter_number;
+    if(!opening)sessionStorage.removeItem(handoffKey);
+    setChronicle({variant:latestAdvance.active_variant_id,scope:viewScope,opening});
+  },[submitted,latestAdvance,handoffKey,viewScope]);
   const currentScope=useRef(viewScope);
   currentScope.current=viewScope;
-  const setSubmitted=useCallback((next:Job|null)=>{if(currentScope.current===viewScope)updateSubmitted(next)},[viewScope]);
+  const setSubmitted=useCallback((next:Job|null)=>{if(currentScope.current===viewScope){if(next?.kind==="long_term")sessionStorage.setItem(handoffKey,next.id);updateSubmitted(next)}},[viewScope]);
   const {scroll,away,jumpToLatest,onScroll,revealMenu,liveText}=useStoryScroll(viewScope,true);
   const [selectedCall,setSelectedCall]=useState<string|null>(null);
   const activeCall=save?.state.phone?.events.find(e=>e.channel==='VOICE_CALL'&&e.status==='answered');
@@ -174,7 +179,7 @@ export function Game({
   const streamedJob=useRef<string|null>(null);
   if(active(job))streamedJob.current=job?.id||null;
   const onPresented=useStableEvent((id:string)=>{if(id===job?.id)setPresented(id)});
-  const revealingCommit=(job?.presentation?.surface!=='call'||activeCall?.id===job.presentation.call_id)&&(submitted?.id===job?.id||streamedJob.current===job?.id)&&job?.kind!=='communication'&&job?.status==='saved'&&save?.turns.some(t=>t.variants?.find(v=>v.id===t.active_variant_id)?.job_id===job.id)&&presented!==job.id;
+  const revealingCommit=job?.kind!=='long_term'&&(job?.presentation?.surface!=='call'||activeCall?.id===job.presentation.call_id)&&(submitted?.id===job?.id||streamedJob.current===job?.id)&&job?.kind!=='communication'&&job?.status==='saved'&&save?.turns.some(t=>t.variants?.find(v=>v.id===t.active_variant_id)?.job_id===job.id)&&presented!==job.id;
   const generating = running || !!revealingCommit;
   const physicalStream = generating && (job?.presentation?.surface ?? (job?.kind === "communication" ? "phone" : "physical")) === "physical";
   const choicesElement = useRef<HTMLDivElement>(null);
@@ -276,7 +281,7 @@ export function Game({
   },[historyKey]);
   const callEntries=surfaceEntries(allEntries,'call',actorId,selectedCall);
   const latestCall=callEntries.at(-1);
-  const renderEntry=(entry:typeof allEntries[number],toolsOnly=false,hidden=false)=>world&&save?<NarrativeTurn latest={entry.identity===entries.at(-1)?.identity} hidden={hidden} liveTextRef={!toolsOnly && physicalStream && entry.identity===job?.id ? liveText : undefined} toolsOnly={toolsOnly} showTools={toolsOnly||entry.turn.presentation?.surface!=='call'} key={entry.identity} identity={entry.identity} t={entry.turn} i={save.turns.findIndex(t=>t.id===entry.turn.id)} save={save} world={world} prefs={prefs} mobile={mobile} busy={busy} running={turnLocked} mainActor={mainActor} turn={stableTurn} run={stableRun} setSubmitted={setSubmitted} refresh={refresh} setDiagnosticJob={setDiagnosticJob} setDiagnostics={setDiagnostics} openCharacter={openCharacter} showChronicle={showChronicle} job={entry.job} reconnecting={entry.job?reconnecting:false} stop={stopJob} committed={entry.committed} onPresented={onPresented}/>:null;
+  const renderEntry=(entry:typeof allEntries[number],toolsOnly=false,hidden=false)=>world&&save?<NarrativeTurn latest={entry.identity===entries.at(-1)?.identity} hidden={hidden || !!(chronicle?.opening && chronicleTurn?.id===entry.turn.id)} liveTextRef={!toolsOnly && physicalStream && entry.identity===job?.id ? liveText : undefined} toolsOnly={toolsOnly} showTools={toolsOnly||entry.turn.presentation?.surface!=='call'} key={entry.identity} identity={entry.identity} t={entry.turn} i={save.turns.findIndex(t=>t.id===entry.turn.id)} save={save} world={world} prefs={prefs} mobile={mobile} busy={busy} running={turnLocked} mainActor={mainActor} turn={stableTurn} run={stableRun} setSubmitted={setSubmitted} refresh={refresh} setDiagnosticJob={setDiagnosticJob} setDiagnostics={setDiagnostics} openCharacter={openCharacter} showChronicle={showChronicle} job={entry.job} reconnecting={entry.job?reconnecting:false} stop={stopJob} committed={entry.committed} onPresented={onPresented}/>:null;
   const recovery = (physical: boolean) => rejected && job && save && (
     <div id={physical ? "turn-recovery" : undefined} className="flex flex-wrap gap-2" aria-busy={busy}>
       {!!job.narrative_complete && ['start','turn','background','pov'].includes(job.kind) && <Button disabled={busy || running} onClick={()=>void run(async()=>{
@@ -368,8 +373,9 @@ export function Game({
           <Button onClick={()=>{setMore(false);setDiagnosticJob(undefined);setDiagnostics(true)}}>Диагностика</Button>
         </DialogContent></Dialog>
       </div>}
-      {save&&chronicleTurn&&<AdvanceChronicle key={`${save.revision}:${chronicleTurn.active_variant_id}`} save={save} turn={chronicleTurn}
-        close={()=>setChronicle(null)} openCharacter={openCharacter}/>}
+      {save&&chronicleTurn&&presentationActive&&<AdvanceChronicle key={`${save.revision}:${chronicleTurn.active_variant_id}`} save={save} turn={chronicleTurn}
+        opening={!!chronicle?.opening} consume={()=>{sessionStorage.removeItem(handoffKey);setChronicle(c=>c?{...c,opening:false}:null)}}
+        close={()=>{sessionStorage.removeItem(handoffKey);setChronicle(null)}} openCharacter={openCharacter}/>}
       {save&&<> <LongTermAdvance key={`${save.id}:${save.revision}`} contextLength={prefs.game.context_length} open={longTermOpen} onOpenChange={setLongTermOpen} save={save} disabled={busy||turnLocked||!save.turns.length||!!save.state.protagonist_required} submit={async request=>{
                       if(requestLock.current)throw new Error('Дождись завершения текущего действия.');
                       requestLock.current=true;setBusy(true);
@@ -416,6 +422,27 @@ export function Game({
               ? <div><p>Решение сыграно. Можно продолжить к исходной дате.</p><Button variant="outline"
                   disabled={busy || turnLocked} onClick={()=>setLongTermOpen(true)}>Продолжить оставшийся период</Button></div>
               : <p>Открой длительный переход и выбери продолжение к исходной дате.</p>)}
+            {latestAdvance?.changes?.retry_chapter && latestAdvance===save?.turns.at(-1) && <div>
+              <p>{latestAdvance.changes.chapter_number?'Можно повторить сцену с тем же итогом симуляции.':
+                'Период сохранён. Для открытия новой главы нужен один запрос к модели.'}</p>
+              <Button variant="outline" disabled={busy||turnLocked} onClick={()=>void run(async()=>{
+                const j=await api<Job>(`/saves/${save!.id}/turns/${latestAdvance.id}/chronicle/${latestAdvance.active_variant_id}/retry-scene`,
+                  {config:prefs.game,revision:save!.revision,api_key:apiKey});
+                setSubmitted(j);jumpToLatest();
+              })}>{latestAdvance.changes.chapter_number?'Повторить только сцену':'Создать сцену главы'} · 1 запрос</Button>
+            </div>}
+            {latestAdvance && latestAdvance===save?.turns.at(-1) && <details><summary>Откат перехода</summary>
+              <Button variant="ghost" disabled={busy||turnLocked} onClick={()=>setUndoAdvance(latestAdvance.active_variant_id)}>Откатить весь переход</Button>
+            </details>}
+            <Dialog open={!!undoAdvance && undoAdvance===latestAdvance?.active_variant_id} onOpenChange={v=>{if(!v)setUndoAdvance(null)}}>
+              <DialogContent><DialogTitle>Вернуться к началу перехода?</DialogTitle>
+                <DialogDescription>Все его периоды, решения и сцена главы будут перенесены в архив. Мир вернётся к исходной дате.</DialogDescription>
+                <Button variant="outline" onClick={()=>setUndoAdvance(null)}>Отмена</Button>
+                <Button variant="danger" disabled={busy||turnLocked} onClick={()=>void run(async()=>{
+                  await api(`/saves/${save!.id}/long-term/${undoAdvance}/rollback`,{revision:save!.revision});
+                  setUndoAdvance(null);setSubmitted(null);refresh();
+                })}>Подтвердить откат перехода</Button></DialogContent>
+            </Dialog>
             {advanceReport.rejected&&<p>Часть предложенных последствий отклонена при проверке.</p>}
             <details className="advance-result-details"><summary>Подробности симуляции</summary><p>Обращений к модели: {advanceReport.llm_calls} / {advanceReport.max_llm_calls}.</p></details>
             {advanceReport.decisions.length > 0 && !advanceReport.decision_played && <>
