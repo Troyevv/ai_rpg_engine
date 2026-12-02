@@ -327,7 +327,7 @@ def scheduled_range(state, start_date, end_date, relevant_ids=None, limit=500):
     return dict(items=items[:limit], truncated=len(items)>limit, limit=limit)
 
 
-def update_developmental_stages(s, changes):
+def update_developmental_stages(s, changes, *, portrait_periods=False):
     minute = s["meta"]["world_time"]
     today = current_time(s)["date"]
     # Age is a date projection; this never creates traits, schooling or employment.
@@ -337,15 +337,12 @@ def update_developmental_stages(s, changes):
         age = age_on(actor.get("birth_date"), today, profile_of(s))
         if age is None:
             continue
-        stage = (
-            "infant"
-            if age < 1
-            else "child"
-            if age < 12
-            else "adolescent"
-            if age < 18
-            else "adult"
-        )
+        if portrait_periods:
+            from backend.runtime_v3.portraits import life_period
+            stage = life_period(s, cid)[1]
+        else:
+            # Recorded turns and the ordinary Calendar retain their existing contract.
+            stage = "infant" if age < 1 else "child" if age < 12 else "adolescent" if age < 18 else "adult"
         old = actor["developmental_stage"]
         if stage != old:
             actor["developmental_stage"] = stage

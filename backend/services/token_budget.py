@@ -188,7 +188,7 @@ def plan_request(config, stage, messages, requested, *, response_format=None, st
     minimum = min(requested, 256)
     if stage in ('extraction', 'extraction_repair', 'world_simulation_delta', 'world_simulation_repair', 'long_term_extraction', 'long_term_repair'):
         minimum = extraction_reserve(config, requested) if config.get('budget_mode') == 'auto' else min(requested, 1024)
-    elif stage in ('narrative', 'world_simulation', 'long_term_narrative') and config.get('budget_mode') in ('auto', 'manual'):
+    elif stage in ('narrative', 'world_simulation', 'long_term_narrative','long_term_arrival') and config.get('budget_mode') in ('auto', 'manual'):
         minimum = config['_visible_target'] + config['_reasoning_reserve']
         if output < minimum:
             raise BudgetError(f'Выбранная подробность требует места для {minimum} токенов ответа с учётом Thinking. '
@@ -196,7 +196,7 @@ def plan_request(config, stage, messages, requested, *, response_format=None, st
     if output < minimum:
         raise BudgetError(f'Контекст {window} не вмещает запрос {stage}: вход ≈{consumed}, ответ {requested}, резерв {MARGIN}, окно {window}. '
                          'Выберите подходящую модель, увеличьте ручное окно или уменьшите подробность.')
-    detail = config.get('_detail','balanced') if stage in ('narrative','world_simulation','long_term_narrative') else None
+    detail = config.get('_detail','balanced') if stage in ('narrative','world_simulation','long_term_narrative','long_term_arrival') else None
     reasons = []
     if ceiling < requested: reasons.append('manual_output_limit')
     if output == window-consumed-MARGIN: reasons.append('context_window')

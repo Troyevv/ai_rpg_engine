@@ -17,6 +17,25 @@ def visual_age(state, cid):
     return 'elderly' if age is not None and age >= 60 else 'mature_adult' if age is not None and age >= 35 else 'young_adult'
 
 
+def advance_portrait_ages(state, previous, changes):
+    """An explicit LTA write. Uploaded originals and artistic age belong to the editor."""
+    for cid, old_age in previous.items():
+        actor = state['characters'][cid]
+        art = actor['procedural_portrait']
+        if art.get('visual_age_mode') == 'manual' or art['form'] != 'human':
+            continue
+        new_age = visual_age(state, cid)
+        if not new_age or old_age == new_age:
+            continue
+        _, stage = life_period(state, cid)
+        # Keep every graphic layer including inherited features and manual styling.
+        updated = dict(art, stage=stage, visual_age=new_age)
+        actor['procedural_portrait'] = updated
+        changes.append(dict(kind='portrait_visual_age', entity=cid, before=old_age, after=new_age,
+                            minute=state['meta']['world_time'], turn_id=state['meta']['turn_id'],
+                            basis=dict(birth_date=actor['birth_date'], date=current_time(state)['date'])))
+
+
 def authorized(state, cid):
     from backend.runtime_v3.reproduction import known_birth
     from backend.runtime_v3.appearance import VISUAL_FIELDS, visual_fields_disclosed

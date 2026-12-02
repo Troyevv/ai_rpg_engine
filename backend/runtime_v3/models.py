@@ -310,6 +310,7 @@ class PersonalityItem(StrictModel):
 
 
 class DevelopmentEvidence(StrictModel):
+    source_period: str | None = None
     theme: str | None = Field(default=None, max_length=100)
     id: str
     source_event_id: str
@@ -321,6 +322,13 @@ class DevelopmentEvidence(StrictModel):
     evidence: str = Field(min_length=1, max_length=1000)
     witnesses: list[str] = Field(default_factory=list)
     fact_ids: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode='wrap')
+    def sparse_period(self, handler):
+        result = handler(self)
+        if self.source_period is None:
+            result.pop('source_period', None)
+        return result
 
 
 class PersonalityProfile(StrictModel):

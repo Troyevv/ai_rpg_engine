@@ -1097,9 +1097,24 @@ if __name__ == '__main__':
         return {'world':result['world'],'save':result['save']}
 
     @app.post('/test/long-term-seed')
-    def long_term_seed(pregnancy: bool = False):
+    def long_term_seed(pregnancy: bool = False, sequential: bool = False):
         from devtools.narrative_test_world import load_fixture
+        extraction_versions.EXTRACTION_VERSION = 5
         result=load_fixture(app.state.repository,'pregnancy' if pregnancy else 'long-term')
+        if sequential:
+            from backend.runtime_v3.calendar import current_time
+            from backend.services.draft_portraits import default_descriptor
+            repo = app.state.repository
+            snapshot = repo.get_snapshot(result['save'])
+            world = snapshot['world_state']
+            cid = 'qa_timur'
+            year = int(current_time(world)['date'][:4])
+            actor = world['characters'][cid]
+            actor.update(birth_date=f'{year-12:04d}-01-01', developmental_stage='child',
+                         procedural_portrait=default_descriptor(cid, 'child', actor, age_style='child', version=3))
+            with repo.connect() as db:
+                db.execute('UPDATE saves SET state_json=? WHERE id=?',(json.dumps(snapshot), result['save']))
+            extraction_versions.EXTRACTION_VERSION = CURRENT_SCENE_VERSION
         return {'world':result['world'],'save':result['save']}
 
     @app.post('/test/newborn-seed')

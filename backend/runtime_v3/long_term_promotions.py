@@ -8,7 +8,7 @@ from backend.runtime_v3.models import identity
 from backend.runtime_v3.resolver import normalized
 
 
-def prepare(raw, snapshot, candidate_ids):
+def prepare(raw, snapshot, candidate_ids, *, full_cards=False):
     promotions = raw.records["promotions"]
     if len(promotions) > 2:
         raise ValueError("Не более двух новых личностей на группу исходов.")
@@ -65,7 +65,7 @@ def prepare(raw, snapshot, candidate_ids):
                 for e in raw.records["events"]
                 if isinstance(e, dict)
                 and cid in e.get("participants", [])
-                and e.get("evidence")
+                and (e.get("evidence") or full_cards and e.get("text"))
             ),
             None,
         )
@@ -77,9 +77,13 @@ def prepare(raw, snapshot, candidate_ids):
             continue
         remap[cid] = stable
         allowed.add(stable)
-        # Identity/role is sufficient. Appearance and personality have their own
-        # evidence-bound canonical deltas, not a generated biography card.
-        row["fields"] = {}
+        # LTA 01 keeps the initial structured card. Later changes use the
+        # usual evidence-bound deltas. Archived variants retain minimal cards.
+        if full_cards:
+            from backend.services.npc_review import card_fields
+            row["fields"] = card_fields(row.get("fields", {}))
+        else:
+            row["fields"] = {}
         retained.append(row)
         names[name] = {stable}
     raw.records["promotions"] = retained

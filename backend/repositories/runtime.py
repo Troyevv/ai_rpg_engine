@@ -38,7 +38,7 @@ class RuntimeStorage:
             for table, columns in {
                 'llm_requests': {'response_text':'TEXT','duration':'REAL','finish_reason':'TEXT'},
                 'turns': {'pov_actor_id':'TEXT', 'audience_json':"TEXT NOT NULL DEFAULT '[]'", 'node_id': 'TEXT', 'active_variant_id': 'TEXT', 'memory_archived': 'INTEGER NOT NULL DEFAULT 0', 'timing_json':'TEXT'},
-                'game_jobs': {'private_artifacts_json':"TEXT NOT NULL DEFAULT '[]'", 'repair_diagnostics_json':"TEXT NOT NULL DEFAULT '[]'", 'pov_actor_id':'TEXT', 'audience_json':"TEXT NOT NULL DEFAULT '[]'", 'context_json': 'TEXT', 'memory_before_json': 'TEXT', 'warnings_json': "TEXT NOT NULL DEFAULT '[]'", 'session_id': 'TEXT', 'timing_json':'TEXT'},
+                'game_jobs': {'lta_checkpoint_json':'TEXT','private_artifacts_json':"TEXT NOT NULL DEFAULT '[]'", 'repair_diagnostics_json':"TEXT NOT NULL DEFAULT '[]'", 'pov_actor_id':'TEXT', 'audience_json':"TEXT NOT NULL DEFAULT '[]'", 'context_json': 'TEXT', 'memory_before_json': 'TEXT', 'warnings_json': "TEXT NOT NULL DEFAULT '[]'", 'session_id': 'TEXT', 'timing_json':'TEXT'},
             }.items():
                 existing = {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}
                 for name, declaration in columns.items():
@@ -89,6 +89,28 @@ class RuntimeStorage:
                 config = json.loads(db.execute('SELECT config_json FROM game_jobs WHERE id=?', (job_id,)).fetchone()[0])
                 config['_context_selection'] = selection
                 db.execute('UPDATE game_jobs SET config_json=? WHERE id=?', (dump(config), job_id))
+
+    def save_lta_checkpoint(self, job, snapshot, report, frames, *, period_changes=None, final=None):
+        """Keep staged History off the save lineage until commit_job publishes the variant."""
+        from backend.runtime_v3.repository import append_history
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if period_changes is not None:
+                head = append_history(db, snapshot.get('history_head'), period_changes)
+                snapshot['history_head'] = head
+            saved = dict(snapshot=snapshot, report=report, frames=frames, final=final)
+            updated = db.execute("""UPDATE game_jobs SET lta_checkpoint_json=?, narrative_complete=1
+                WHERE id=? AND attempt_epoch=? AND status IN ('generating','extracting')
+                AND revision=(SELECT revision FROM saves WHERE id=game_jobs.save_id)""",
+                (dump(saved), job['id'], job['attempt_epoch']))
+            if not updated.rowcount:
+                raise ValueError('Попытка перехода остановлена или сейв изменился.')
+
+    def save_lta_context(self, job, frames, before):
+        with self.connect() as db:
+            db.execute("""UPDATE game_jobs SET context_json=?, memory_before_json=COALESCE(memory_before_json,?)
+                          WHERE id=? AND attempt_epoch=? AND status IN ('generating','extracting')""",
+                       (dump(frames), dump(before), job['id'], job['attempt_epoch']))
 
     def save_communication_context(self, job_id, frames, before, warnings=None):
         """Checkpoint bounded provider decisions, guarded against stopped/stale workers.

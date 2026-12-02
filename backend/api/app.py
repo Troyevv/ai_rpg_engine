@@ -310,8 +310,11 @@ def create_app(db_path=None, recover=True):
     @app.post('/api/jobs/{jid}/retry')
     def retry(jid: str, body: Retry):
         correction = body.correct_prose or body.correct_chronology
-        provider = json.loads(repo.get_job(jid)['config_json']).get('provider', 'local') if correction else body.config.provider
-        new_id = engine.retry(repo, jid, body.config.model_dump(), api_key=credentials.resolve(provider, body.key()),
+        original = repo.get_job(jid)
+        settings = json.loads(original['config_json'])
+        provider = settings.get('provider', 'local') if correction else body.config.provider
+        key = None if engine.calendar_only_lta(original['kind'], settings) else credentials.resolve(provider, body.key())
+        new_id = engine.retry(repo, jid, body.config.model_dump(), api_key=key,
             correct_chronology=correction, revision=body.revision, attempt_epoch=body.attempt_epoch)
         return job(new_id)
 

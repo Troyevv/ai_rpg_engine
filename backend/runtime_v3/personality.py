@@ -160,7 +160,7 @@ def apply_personality(resolver, raw, events):
             continue
         profile['seen_sources'].append(eid)
         entry = DevelopmentEvidence(theme=claim.get('theme'), id=eid, source_event_id=event['id'], source_turn=resolver.turn_id,
-            minute=resolver.state['meta']['world_time'], meaning=claim['meaning'], kind=claim['kind'],
+            source_period=resolver.advance_period_id, minute=resolver.state['meta']['world_time'], meaning=claim['meaning'], kind=claim['kind'],
             player_owned=owned, evidence=claim['evidence'] or claim['meaning'],
             witnesses=event['witnesses'] if observers is None else [a for a in dict.fromkeys(observers)
                 if a in resolver.state['characters'] and not (resolver.mode == 'background' and a in resolver.protected_knowledge_actor_ids)],
@@ -190,7 +190,7 @@ def apply_personality(resolver, raw, events):
             sources.append(entry)
         else:
             sources = list({e['source_event_id']:e for e in sources}.values())
-            eligible = len({e['source_turn'] for e in sources}) >= 3 or any(e['kind'] == 'turning_point' for e in sources)
+            eligible = len({e.get('source_period') or e['source_turn'] for e in sources}) >= 3 or any(e['kind'] == 'turning_point' for e in sources)
             if cid == resolver.protected_actor_id:
                 owned = [e for e in sources if e['player_owned']]
                 eligible = eligible and resolver.mode != 'background' and (

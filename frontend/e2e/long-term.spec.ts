@@ -1,5 +1,5 @@
 import {chooseOption} from './choice-navigation';
-import {gameAction} from './navigation';
+import {gameAction, nav, pickCharacter} from './navigation';
 import {test,expect} from '@playwright/test';
 
 test('long-term advance preview, zero-budget commit, reload and responsive results',async({page,request})=>{
@@ -98,5 +98,52 @@ test('#250 rejected LTA groups show incomplete coverage after reload', async ({p
   await expect(result).toContainText('Отклонено причин:');
   expect((await view()).state.last_long_term_advance).toEqual(before.state.last_long_term_advance);
   await expect(page.getByLabel('Своё действие или реплика')).toBeEnabled();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
+});
+
+test('LTA 01 preserves the goal, event mode and portrait identity across reload', async ({page, request}, info) => {
+  const seed = await request.post('/test/long-term-seed?sequential=true');
+  expect(seed.ok()).toBe(true);
+  const selected = await seed.json();
+  const skin = info.project.name === 'mobile' ? 'parchment' : 'graphite';
+  await request.put(`/api/worlds/${selected.world}/presentation`, {data: {theme_id:skin}});
+  await page.addInitScript(s => localStorage.setItem('selection', JSON.stringify(s)), selected);
+  const saved = async () => (await request.get(`/api/saves/${selected.save}`)).json();
+  const art = async () => (await saved()).state.characters.find((c:{id:string}) => c.id==='qa_timur').procedural_portrait;
+  async function portrait(label:string) {
+    await nav(page, 'Мир');
+    await nav(page, 'Персонажи');
+    await pickCharacter(page, 'qa_timur');
+    await page.locator('.character-profile .portrait-control .character-avatar').click();
+    const img = page.locator('.portrait-original img');
+    await expect(img).toBeVisible();
+    await img.screenshot({path: info.outputPath(label+'.png')});
+    await page.getByRole('button', {name:'Закрыть',exact:true}).click();
+    await nav(page, 'Игра');
+  }
+  await page.goto('/');
+  const before = await art();
+  await portrait('before');
+  await gameAction(page,'Длительный переход');
+  const dialog = page.getByRole('dialog').last();
+  await dialog.getByLabel('Количество единиц перехода').fill('8');
+  await chooseOption(dialog.getByLabel('Характер развития событий'),'fateful');
+  await dialog.getByText(/Подробности симуляции/).click();
+  await dialog.getByLabel('Лимит обращений к модели').fill('1');
+  const confirm = dialog.getByRole('button',{name:'Подтвердить длительный переход'});
+  await confirm.click();
+  await expect(page.locator('.advance-result')).toContainText('исходной дате');
+  const partial = (await saved()).state.last_long_term_advance;
+  await page.reload();
+  await gameAction(page,'Длительный переход');
+  await chooseOption(dialog.getByLabel('Продолжение перехода'),'resume');
+  await expect(dialog.getByLabel('Характер развития событий')).toContainText('Судьбоносный');
+  await expect(dialog.getByLabel('Количество единиц перехода')).toHaveValue('8');
+  await dialog.getByText(/Подробности симуляции/).click();
+  await dialog.getByLabel('Лимит обращений к модели').fill('0');
+  await confirm.click();
+  await expect.poll(async () => (await saved()).state.last_long_term_advance.actual_target).toBe(partial.requested_target);
+  expect(await art()).toEqual({...before,stage:'adult',visual_age:'young_adult'});
+  await portrait('after');
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
 });

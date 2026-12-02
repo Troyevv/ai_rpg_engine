@@ -32,7 +32,7 @@ class ResolvedTurn:
 
 
 class StateResolver:
-    def __init__(self, before, narrative, player_input, *, turn_id=None, observed=True, actor_names=None, protected_actor_id=None, mode: Literal["turn", "background"] = "turn", protected_knowledge_actor_ids=None, milestone_query=None, development_query=None, death_policy=None, pacing_decision=None, initiative_decision=None, continuity_decision=None, minimal_promotion_ids=None, event_namespace=None, runtime_time_skip=False, require_elapsed=False, relationship_query=None, relationship_receipts=None, remote_semantic_sources=None, call_sources=None, letter_sources=None, require_player_agency=False, require_due_birth_assessment=False, agency_audit_required=False, consequence_first=False, preserve_scene_locations=False, choice_grounding_required=False, semantic_slice=False, chronology_events=None, scene_sequence=False, scene_version=6):
+    def __init__(self, before, narrative, player_input, *, turn_id=None, observed=True, actor_names=None, protected_actor_id=None, mode: Literal["turn", "background"] = "turn", protected_knowledge_actor_ids=None, milestone_query=None, development_query=None, death_policy=None, pacing_decision=None, initiative_decision=None, continuity_decision=None, minimal_promotion_ids=None, event_namespace=None, runtime_time_skip=False, require_elapsed=False, relationship_query=None, relationship_receipts=None, remote_semantic_sources=None, call_sources=None, letter_sources=None, require_player_agency=False, require_due_birth_assessment=False, agency_audit_required=False, consequence_first=False, preserve_scene_locations=False, choice_grounding_required=False, semantic_slice=False, chronology_events=None, scene_sequence=False, scene_version=6, advance_period_id=None):
         if mode not in ("turn", "background"):
             raise ValueError("Неизвестный режим StateResolver.")
         from backend.services.letter_sources import parse, enabled
@@ -53,6 +53,7 @@ class StateResolver:
         self.minimal_promotion_ids = set(minimal_promotion_ids or ())
         self.relationship_query = relationship_query
         self.relationship_receipts = relationship_receipts or []
+        self.advance_period_id = advance_period_id
         self.event_namespace = event_namespace
         self.protected_actor_id = protected_actor_id or before['camera']['controlled_actor_id']
         from backend.runtime_v3.pacing import NarrativeDeathPolicy
@@ -271,7 +272,7 @@ class StateResolver:
         player_actions = {} if self.scene_version >= 10 else review(self, raw, errors=preflight_errors if self.scene_sequence else None)
         s = self.state
         from backend.runtime_v3.pacing import validate_risk
-        if self.scene_version < 10:
+        if self.scene_version < 10 or self.advance_period_id:
             validate_risk(self, raw)
         from backend.runtime_v3.residence import apply_locations
         apply_locations(self, raw)
@@ -289,7 +290,9 @@ class StateResolver:
                 validate_dates(s, cid)
             except ValueError as exc:
                 fatal(str(exc), 'promotion_character_invalid', repairable=True, section='promotions')
-            assign_new_portrait(s, cid)
+            form = item.get('portrait_form')
+            if not self.advance_period_id or form == 'human':
+                assign_new_portrait(s, cid)
             self.history.state_changes.append(dict(kind='npc_identity_created', entity=cid, turn_id=self.turn_id,
                 source='extraction', evidence=item['evidence'], initial_character=deepcopy(s['characters'][cid])))
             if cid in self.minimal_promotion_ids:
@@ -860,7 +863,7 @@ class StateResolver:
         self.history.state_changes.append(dict(turn_id=self.turn_id,upserts=deepcopy(upserts),
             before_scheduled_events={eid:deepcopy(self.before['scheduled_events'].get(eid)) for eid in upserts['scheduled_events']},
             before_characters={cid:deepcopy(self.before['characters'].get(cid)) for cid in upserts['characters']},player_observed=self.observed))
-        record_id=identity('record',self.turn_id,self.narrative,self.observed)
+        record_id=identity('record',self.turn_id,self.narrative,self.observed, *([self.advance_period_id] if self.advance_period_id else []))
         for event in self.history.events:
             event.update(source_record_id=record_id,source_sequence=self.turn_id-1)
         for change in self.history.state_changes:
