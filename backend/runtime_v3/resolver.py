@@ -32,7 +32,7 @@ class ResolvedTurn:
 
 
 class StateResolver:
-    def __init__(self, before, narrative, player_input, *, turn_id=None, observed=True, actor_names=None, protected_actor_id=None, mode: Literal["turn", "background"] = "turn", protected_knowledge_actor_ids=None, milestone_query=None, development_query=None, death_policy=None, pacing_decision=None, initiative_decision=None, continuity_decision=None, minimal_promotion_ids=None, event_namespace=None, runtime_time_skip=False, require_elapsed=False, relationship_query=None, relationship_receipts=None, remote_semantic_sources=None, call_sources=None, letter_sources=None, require_player_agency=False, require_due_birth_assessment=False, agency_audit_required=False, consequence_first=False, preserve_scene_locations=False, choice_grounding_required=False, semantic_slice=False, chronology_events=None, scene_sequence=False, scene_version=6, advance_period_id=None):
+    def __init__(self, before, narrative, player_input, *, turn_id=None, observed=True, actor_names=None, protected_actor_id=None, mode: Literal["turn", "background"] = "turn", protected_knowledge_actor_ids=None, milestone_query=None, development_query=None, death_policy=None, pacing_decision=None, initiative_decision=None, continuity_decision=None, minimal_promotion_ids=None, event_namespace=None, runtime_time_skip=False, require_elapsed=False, relationship_query=None, relationship_receipts=None, remote_semantic_sources=None, call_sources=None, letter_sources=None, require_player_agency=False, require_due_birth_assessment=False, agency_audit_required=False, consequence_first=False, preserve_scene_locations=False, choice_grounding_required=False, semantic_slice=False, chronology_events=None, scene_sequence=False, scene_version=6, advance_period_id=None, period_authority=None, hero_assessment=None, advance_external=False):
         if mode not in ("turn", "background"):
             raise ValueError("Неизвестный режим StateResolver.")
         from backend.services.letter_sources import parse, enabled
@@ -53,6 +53,9 @@ class StateResolver:
         self.minimal_promotion_ids = set(minimal_promotion_ids or ())
         self.relationship_query = relationship_query
         self.relationship_receipts = relationship_receipts or []
+        self.period_authority = period_authority
+        self.hero_assessment = hero_assessment
+        self.advance_external = advance_external and advance_period_id is not None
         self.advance_period_id = advance_period_id
         self.event_namespace = event_namespace
         self.protected_actor_id = protected_actor_id or before['camera']['controlled_actor_id']
@@ -222,6 +225,8 @@ class StateResolver:
         from backend.services.world_delta_errors import StructuralDeltaError
         try:
             result = self._resolve(payload)
+            if self.period_authority:
+                self.period_authority.check_assent(self, result, self.hero_assessment)
             raw = getattr(self, 'source_raw', None)
             if raw is not None and raw.semantic_candidate:
                 from backend.runtime_v3.scene_steps import source_diagnostic
@@ -258,6 +263,12 @@ class StateResolver:
                 validate_chronology(self, raw)
         elif raw.records['information_events'] or raw.records['chronology_claims']:
             fatal('Семантический срез недоступен в записанной версии запроса.', 'contract_version_mismatch', repairable=True)
+        if self.period_authority:
+            self.period_authority.check(self, raw, self.hero_assessment)
+            # This disposable observer resolution has no EXTERNAL participant after
+            # the server has checked the exact proposal against the scoped grant.
+            self.protected_actor_id = None
+            self.protected_knowledge_actor_ids.discard(self.period_authority.actor)
         self.source_raw = raw
         self.warnings.extend(raw.warnings)
         from backend.runtime_v3.continuity import validate_due_birth_assessments

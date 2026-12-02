@@ -588,3 +588,25 @@
 .management-weather button {
   min-height: 44px;
 }
+
+.advance-restrictions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: 4px 12px;
+}
+.advance-restrictions label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  cursor: pointer;
+}
+.advance-restrictions input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+.advance-review {
+  display: block;
+  overflow-wrap: anywhere;
+}

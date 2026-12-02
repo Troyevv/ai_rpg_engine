@@ -122,6 +122,20 @@ def scripted_stream(**kwargs):
         else:
             yield berezovsk_followup['data']['narrative']
         return
+    if kwargs.get('model') == 'lta295-test':
+        from backend.services.provider_attempt import identity
+        stage = identity()['stage']
+        if stage == 'long_term_extraction':
+            yield json.dumps(dict(hero_agency=dict(domains=['career'], choice='irreversible',
+                conflicts_with_limits=False), role_changes=[dict(actor_id='qa_kirill', kind='education',
+                title='Долгая стажировка', significance='major')]), ensure_ascii=False)
+        elif stage == 'long_term_narrative':
+            yield 'Кириллу предложили длительную стажировку.'
+        elif stage in ('narrative', 'long_term_arrival'):
+            yield '{"scene":"Кирилл остался в мастерской.","actions":[]}'
+        else:
+            yield '{}'
+        return
     if kwargs.get('model') == 'lta250-test':
         yield '{}' if kwargs.get('response_format') else 'NPC занимается своим делом.'
         return
@@ -893,7 +907,7 @@ fixture_windows = {
     'local-model': 32768, 'test': 32768, 'test-model': 32768,
     'handoff-test': 131072, 'provenance-test': 40960, 'integrated-test': 49152,
     'agency249-test': 49152, 'berezovsk-followup-test': 131072, 'scene255-test': 65536,
-    'lta250-test': 49152, 'policy252-test': 65536, 'scene263-test': 65536,
+    'lta295-test': 65536, 'lta250-test': 49152, 'policy252-test': 65536, 'scene263-test': 65536,
     'frame263-test': 65536, 'blank263-test': 65536,
     'chat-fixture': 65536, 'chat-summary-fixture': 65536, 'chat-small-fixture': 8192,
     'chat-markdown-fixture': 65536, 'chat-mobile-fixture': 65536,

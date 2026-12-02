@@ -15,7 +15,32 @@ import { SceneClock } from "./SceneClock";
 import type { Save } from "./types";
 import "./styles/game-management.css";
 
+const autonomyModes = {
+  player_controlled: "Под контролем игрока",
+  natural: "Естественное развитие",
+  full: "Полная автономия",
+} as const;
+const boundaries = {
+  player_controlled: "Герой живёт обычной жизнью. Перед значимым добровольным решением переход остановится.",
+  natural: "Герой следует своему характеру и целям. Переезд, семья, смена жизненных ценностей и крупные перемены карьеры требуют твоего решения.",
+  full: "Ведущий может выбирать жизненный путь героя. Согласие других персонажей, правила мира и твои запреты обязательны.",
+};
+const restrictions = {
+  relocation: "Переезд",
+  career: "Работа и учёба",
+  relationships: "Отношения",
+  family: "Семья",
+  appearance: "Внешность",
+  personality: "Характер и цели",
+  commitments: "Новые обязательства",
+};
+type Restriction = keyof typeof restrictions;
+
 export type AdvanceRequest = {
+  autonomy: keyof typeof autonomyModes;
+  wishes: string;
+  limits: string;
+  forbidden: Restriction[];
   amount: number;
   unit: "weeks" | "months" | "years";
   max_llm_calls: number | null;
@@ -65,11 +90,17 @@ export function LongTermAdvance({
     max_llm_calls: null,
     event_mode: "balanced",
     reason: "",
+    autonomy: "player_controlled", wishes: "", limits: "", forbidden: [],
   });
   const continuation = save.state.last_long_term_advance?.continuation;
-  const [resume, setResume] = useState(false);
+  const [resume, setResume] = useState(!!save.state.last_long_term_advance?.decision_played && !!continuation);
   const continuing = resume && !!continuation;
-  const effective = continuing ? {...continuation, max_llm_calls: request.max_llm_calls} : request;
+  const [resumeBudget, setResumeBudget] = useState<number | null>();
+  const effective = continuing ? {
+    ...request, ...continuation, autonomy: continuation.autonomy ?? "player_controlled",
+    wishes: continuation.wishes ?? "", limits: continuation.limits ?? "", forbidden: continuation.forbidden ?? [],
+    max_llm_calls: resumeBudget === undefined ? continuation.max_llm_calls : resumeBudget,
+  } : request;
   const [result, setResult] = useState<{ key: string; value: Preview } | null>(
     null,
   );
@@ -142,8 +173,7 @@ export function LongTermAdvance({
           </span>
           <DialogTitle>Длительный переход</DialogTitle>
           <DialogDescription>
-            Недели, месяцы или годы. Обязательства могут прервать переход;
-            решения героя остаются за тобой.
+            Выбери, сколько времени пройдёт и какие решения герой сможет принимать в этот период.
           </DialogDescription>
         </DialogHeader>
         <form
@@ -216,6 +246,44 @@ export function LongTermAdvance({
               </label>
             </div>
             <label className="management-field">
+              Автономия героя
+              <Choice aria-label="Автономия героя" value={effective.autonomy} disabled={continuing}
+                onValueChange={value => setRequest({...request, autonomy: value as AdvanceRequest["autonomy"]})}>
+                {Object.entries(autonomyModes).map(([value, label]) =>
+                  <option key={value} value={value} disabled={value !== "player_controlled" && !save.state.controlled_actor_id}>{label}</option>)}
+              </Choice>
+              <span className="muted">{boundaries[effective.autonomy]}</span>
+            </label>
+            <label className="management-field">
+              Пожелания на период
+              <textarea rows={2} disabled={continuing} maxLength={1000} value={effective.wishes}
+                placeholder="Например, уделять больше времени учёбе и близким"
+                onChange={e => setRequest({...request, wishes: e.target.value})} />
+              <span className="muted">Пожелания задают направление. Исход и взаимность зависят от обстоятельств.</span>
+            </label>
+            <details className="advance-details">
+              <summary>Ограничения героя{effective.forbidden.length ? ` · ${effective.forbidden.length}` : ""}</summary>
+              <fieldset disabled={continuing}>
+                <legend>Запретить герою решения в этих областях</legend>
+                <div className="advance-restrictions">
+                  {(Object.keys(restrictions) as Restriction[]).map(value => (
+                    <label key={value}>
+                      <input type="checkbox" checked={effective.forbidden.includes(value)}
+                        onChange={e => setRequest({...request, forbidden: e.target.checked
+                          ? [...request.forbidden, value] : request.forbidden.filter(item => item !== value)})} />
+                      {restrictions[value]}
+                    </label>
+                  ))}
+                </div>
+                <label className="management-field">
+                  Другие запреты
+                  <textarea rows={2} value={effective.limits} maxLength={1000}
+                    placeholder="Например, не бросать занятия музыкой"
+                    onChange={e => setRequest({...request, limits: e.target.value})} />
+                </label>
+              </fieldset>
+            </details>
+            <label className="management-field">
               Характер развития событий
               <Choice aria-label="Характер развития событий" value={effective.event_mode} disabled={continuing}
                 onValueChange={value => setRequest({...request, event_mode: value as AdvanceRequest["event_mode"]})}>
@@ -238,7 +306,7 @@ export function LongTermAdvance({
             </label>
             <details className="advance-details">
               <summary>
-                Подробности симуляции · лимит {request.max_llm_calls ?? preview?.estimated_calls ?? "авто"}
+                Подробности симуляции · лимит {effective.max_llm_calls ?? preview?.estimated_calls ?? "авто"}
               </summary>
               <label className="management-field">
                 Лимит обращений к модели
@@ -249,13 +317,12 @@ export function LongTermAdvance({
                   max={64}
                   step={1}
                   placeholder="Автоматически"
-                  value={request.max_llm_calls ?? ""}
-                  onChange={(e) =>
-                    setRequest({
-                      ...request,
-                      max_llm_calls: e.target.value === "" ? null : Number(e.target.value),
-                    })
-                  }
+                  value={effective.max_llm_calls ?? ""}
+                  onChange={e => {
+                    const budget = e.target.value === "" ? null : Number(e.target.value);
+                    if (continuing) setResumeBudget(budget);
+                    else setRequest({...request, max_llm_calls: budget});
+                  }}
                 />
               </label>
               <p className="muted">
@@ -319,8 +386,10 @@ export function LongTermAdvance({
           )}
           <footer className="advance-confirmation">
             <p>
-              Возможности не становятся событиями без подтверждённого исхода.
-              Действия героя выбираешь ты.
+              {autonomyModes[effective.autonomy]} · {directions[effective.event_mode]}.
+              {" "}После перехода ты снова управляешь героем.
+              {effective.forbidden.length > 0 && <span className="advance-review">Запрещены решения: {effective.forbidden.map(key => restrictions[key]).join(", ")}.</span>}
+              {effective.limits && <span className="advance-review">Другие запреты: {effective.limits}</span>}
             </p>
             {submitError && <p role="alert">{submitError}</p>}
             {submitting && <p role="status">Запускаем переход…</p>}

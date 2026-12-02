@@ -151,3 +151,84 @@ test('LTA 01 preserves the goal, event mode and portrait identity across reload'
   await portrait('after');
   expect(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)).toBe(false);
 });
+
+test('LTA 02 stops for a choice and continues only the remainder on this branch', async ({page, request}, info) => {
+  const {defaults} = await import('../src/types');
+  const seed = await request.post('/test/long-term-seed?sequential=true');
+  expect(seed.ok()).toBe(true);
+  const selected = await seed.json();
+  const profile = 'lta295-' + selected.save;
+  const skin = info.project.name === 'mobile' ? 'parchment' : 'graphite';
+  await request.put(`/api/worlds/${selected.world}/presentation`, {data: {theme_id:skin}});
+  await request.put(`/api/settings/${profile}`, {data: {...defaults, game: {
+    ...defaults.game, model:'lta295-test', context_length:65536,
+  }}});
+  await page.addInitScript(({selected, profile}) => {
+    localStorage.setItem('selection', JSON.stringify(selected));
+    localStorage.setItem('profile', profile);
+  }, {selected, profile});
+  const saved = async () => (await request.get(`/api/saves/${selected.save}`)).json();
+  await page.goto('/');
+  await gameAction(page, 'Длительный переход');
+  const dialog = page.getByRole('dialog').last();
+  await chooseOption(dialog.getByLabel('Автономия героя'), 'natural');
+  await chooseOption(dialog.getByLabel('Характер развития событий'), 'fateful');
+  await dialog.getByLabel('Пожелания на период').fill('Учиться в музее');
+  await dialog.getByText('Ограничения героя', {exact:true}).click();
+  await dialog.getByLabel('Переезд', {exact:true}).check();
+  await dialog.getByLabel('Другие запреты').fill('Сохранить мастерскую');
+  await expect(dialog.locator('.advance-confirmation')).toContainText('Естественное развитие · Судьбоносный');
+  await expect(dialog.locator('.advance-confirmation')).toContainText('Сохранить мастерскую');
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  const confirm = dialog.getByRole('button', {name:'Подтвердить длительный переход'});
+  await confirm.click();
+  const result = page.locator('.advance-result');
+  await expect(result).toContainText('Поступить на обучение или отказаться');
+  const stopped = (await saved()).state.last_long_term_advance;
+  expect(stopped.actual_target).toBeLessThan(stopped.requested_target);
+  expect(stopped.continuation).toBeUndefined();
+  await page.reload();
+  await result.getByRole('button', {name:'Принять решение'}).click();
+  const input = page.getByLabel('Своё действие или реплика');
+  await expect(input).toBeFocused();
+  await input.fill('Отказываюсь от стажировки. Остаюсь в мастерской.');
+  await page.getByRole('button', {name:'Отправить действие', exact:true}).click();
+  await expect.poll(async () => (await saved()).state.last_long_term_advance?.continuation?.autonomy).toBe('natural');
+  await page.reload();
+  await result.getByRole('button', {name:'Продолжить оставшийся период'}).click();
+  await expect(dialog.getByLabel('Автономия героя')).toBeDisabled();
+  await expect(dialog.getByLabel('Пожелания на период')).toHaveValue('Учиться в музее');
+  await expect(dialog.getByLabel('Характер развития событий')).toContainText('Судьбоносный');
+  await dialog.getByText(/Ограничения героя/).click();
+  await expect(dialog.getByLabel('Переезд', {exact:true})).toBeChecked();
+  await dialog.getByText(/Подробности симуляции/).click();
+  await dialog.getByLabel('Лимит обращений к модели').fill('0');
+  await confirm.click();
+  await expect.poll(async () => (await saved()).state.last_long_term_advance.actual_target).toBe(stopped.requested_target);
+  expect((await saved()).state.last_long_term_advance.continuation).toBeUndefined();
+  await expect(input).toBeEnabled();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test('LTA 02 previews every pairing of autonomy and event direction', async ({page, request}) => {
+  const seed = await request.post('/test/long-term-seed?sequential=true');
+  const selected = await seed.json();
+  await page.addInitScript(s => localStorage.setItem('selection', JSON.stringify(s)), selected);
+  let preview: {autonomy: string; event_mode: string} | undefined;
+  page.on('response', async response => {
+    if (new URL(response.url()).pathname.endsWith('/long-term/preview') && response.ok()) {
+      try { preview = await response.json(); } catch { /* Superseded preview. */ }
+    }
+  });
+  await page.goto('/');
+  await gameAction(page, 'Длительный переход');
+  const dialog = page.getByRole('dialog').last();
+  for (const autonomy of ['player_controlled', 'natural', 'full']) {
+    await chooseOption(dialog.getByLabel('Автономия героя'), autonomy);
+    for (const direction of ['predictable', 'balanced', 'unpredictable', 'fateful']) {
+      await chooseOption(dialog.getByLabel('Характер развития событий'), direction);
+      await expect.poll(() => [preview?.autonomy, preview?.event_mode]).toEqual([autonomy, direction]);
+      await expect(dialog.getByRole('button', {name:'Подтвердить длительный переход'})).toBeEnabled();
+    }
+  }
+});

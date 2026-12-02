@@ -80,6 +80,7 @@ export function Game({
 
   const input=useRef<HTMLTextAreaElement>(null);
   const mainActor=save?.state.protagonist_id||save?.state.characters.find(c=>c.is_player)?.id;
+  const advanceReport = save?.state.last_long_term_advance;
   const actorId=save?.state.controlled_actor_id===undefined?mainActor:save.state.controlled_actor_id;
   const [policyOpen,setPolicyOpen]=useState(false);
   const [timeSkipOpen,setTimeSkipOpen]=useState(false);
@@ -354,7 +355,7 @@ export function Game({
           <Button onClick={()=>{setMore(false);setDiagnosticJob(undefined);setDiagnostics(true)}}>Диагностика</Button>
         </DialogContent></Dialog>
       </div>}
-      {save&&<> <LongTermAdvance contextLength={prefs.game.context_length} open={longTermOpen} onOpenChange={setLongTermOpen} save={save} disabled={busy||turnLocked||!save.turns.length||!!save.state.protagonist_required} submit={async request=>{
+      {save&&<> <LongTermAdvance key={`${save.id}:${save.revision}`} contextLength={prefs.game.context_length} open={longTermOpen} onOpenChange={setLongTermOpen} save={save} disabled={busy||turnLocked||!save.turns.length||!!save.state.protagonist_required} submit={async request=>{
                       if(requestLock.current)throw new Error('Дождись завершения текущего действия.');
                       requestLock.current=true;setBusy(true);
                       try {
@@ -389,17 +390,31 @@ export function Game({
               {save&&<StoryNotifications key={`${save.id}:${actorId}`} save={save} active={presentationActive} enabled={notices} onOpen={openStory}/>}</div>
           </section>
 
-          {save?.state.last_long_term_advance&&<details className="skip-diagnostics advance-result" open><summary>Длительный переход{save.state.last_long_term_advance.interruption?' · прерван':''}</summary>
-            {save.state.last_long_term_advance.status==='incomplete'&&!save.state.last_long_term_advance.next_stage&&<p role="status">Симуляция неполная. Принятые события сохранены; часть причин осталась без результата.</p>}
-            {save.state.last_long_term_advance.status==='calendar_only'&&<p>Изменился календарь. Жизнь NPC в этом переходе не моделировалась.</p>}
-            {save.state.last_long_term_advance.status==='quiet'&&<p>Рассмотренные ситуации пока не привели к новым событиям.</p>}
-            {save.state.last_long_term_advance.period_count!=null&&<p>Завершено периодов: {save.state.last_long_term_advance.period_count}. Обращений за весь переход: {save.state.last_long_term_advance.total_calls}.</p>}
-            {save.state.last_long_term_advance.next_stage&&<p>{save.state.last_long_term_advance.next_stage==='arrival'?'Осталась сцена прибытия.':'Осталась активность смартфона и сцена прибытия.'}</p>}
-            {save.state.last_long_term_advance.continuation&&<p>Открой длительный переход и выбери продолжение к исходной дате.</p>}
-            {save.state.last_long_term_advance.coverage&&<p>Принято групп: {save.state.last_long_term_advance.coverage.accepted_groups}. Без новых событий: {save.state.last_long_term_advance.coverage.quiet_groups}. Отклонено причин: {save.state.last_long_term_advance.coverage.rejected_causes}. Не рассмотрено из-за лимита: {save.state.last_long_term_advance.coverage.budget_unattempted}.</p>}
-            <details className="advance-result-details"><summary>Подробности симуляции</summary><p>Обращений к модели: {save.state.last_long_term_advance.llm_calls} / {save.state.last_long_term_advance.max_llm_calls}. Нерешённых причин: {save.state.last_long_term_advance.unresolved.length}.</p></details>
-            {save.state.last_long_term_advance.accepted.length>0&&<><strong>События вне сцены — сведения для игрока</strong><p>Герой не узнаёт эти сведения автоматически.</p><ul>{save.state.last_long_term_advance.accepted.flatMap(g=>g.summaries).map((text,i)=><li key={i}>{text}</li>)}</ul></>}
-            {save.state.last_long_term_advance.decisions.length>0&&<><strong>Требуется твоё решение</strong><ul>{save.state.last_long_term_advance.decisions.map(c=><li key={c.id}>{c.context||'Есть нерешённая возможность или обязательство героя.'}{c.domains?.length?` — ${c.domains.map(advanceDomainLabel).join(', ')}`:''}</li>)}</ul><p>Продолжи обычный ход, чтобы принять решение.</p></>}
+          {advanceReport&&<details className="skip-diagnostics advance-result" open><summary>Длительный переход{advanceReport.interruption?' · прерван':''}</summary>
+            {advanceReport.status==='incomplete'&&!advanceReport.next_stage&&<p role="status">Симуляция неполная. Принятые события сохранены; часть причин осталась без результата.</p>}
+            {advanceReport.status==='calendar_only'&&!advanceReport.interruption&&<p>Изменился календарь. Жизнь NPC в этом переходе не моделировалась.</p>}
+            {advanceReport.status==='quiet'&&<p>Рассмотренные ситуации пока не привели к новым событиям.</p>}
+            {advanceReport.period_count!=null&&<p>Завершено периодов: {advanceReport.period_count}. Обращений за весь переход: {advanceReport.total_calls}.</p>}
+            {advanceReport.next_stage&&<p>{advanceReport.next_stage==='arrival'?'Осталась сцена прибытия.':'Осталась активность смартфона и сцена прибытия.'}</p>}
+            {advanceReport.continuation && (advanceReport.decision_played
+              ? <div><p>Решение сыграно. Можно продолжить к исходной дате.</p><Button variant="outline"
+                  disabled={busy || turnLocked} onClick={()=>setLongTermOpen(true)}>Продолжить оставшийся период</Button></div>
+              : <p>Открой длительный переход и выбери продолжение к исходной дате.</p>)}
+            {advanceReport.coverage&&<p>Принято групп: {advanceReport.coverage.accepted_groups}. Без новых событий: {advanceReport.coverage.quiet_groups}. Отклонено причин: {advanceReport.coverage.rejected_causes}. Не рассмотрено из-за лимита: {advanceReport.coverage.budget_unattempted}.</p>}
+            <details className="advance-result-details"><summary>Подробности симуляции</summary><p>Обращений к модели: {advanceReport.llm_calls} / {advanceReport.max_llm_calls}. Нерешённых причин: {advanceReport.unresolved.length}.</p></details>
+            {advanceReport.accepted.length>0&&<><strong>События вне сцены — сведения для игрока</strong><p>Герой не узнаёт эти сведения автоматически.</p><ul>{advanceReport.accepted.flatMap(g=>g.summaries).map((text,i)=><li key={i}>{text}</li>)}</ul></>}
+            {advanceReport.decisions.length > 0 && !advanceReport.decision_played && <>
+              <strong>Требуется твоё решение</strong>
+              <ul>{advanceReport.decisions.map(c => <li key={c.id}>
+                {c.context || 'Есть нерешённая возможность или обязательство героя.'}
+                {c.kind !== 'hero_decision' && !!c.domains?.length && ` — ${c.domains.map(advanceDomainLabel).join(', ')}`}
+              </li>)}</ul>
+              <p>Продолжи обычный ход, чтобы принять решение.
+                {advanceReport.awaiting_decision && " После него можно продолжить оставшийся период."}
+              </p>
+              {advanceReport.awaiting_decision && <Button variant="outline" disabled={busy || turnLocked}
+                onClick={() => input.current?.focus()}>Принять решение</Button>}
+            </>}
           </details>}
           {save?.state.last_time_skip&&<details className="skip-diagnostics"><summary>Пропуск времени: {save.state.last_time_skip.elapsed_minutes} мин{save.state.last_time_skip.interrupted?' · прерван':''}</summary><p>Запрошено: {save.state.last_time_skip.requested_duration} мин · Кандидатов: {save.state.last_time_skip.background_candidates} · Симуляций: {save.state.last_time_skip.simulated_candidates||0} · Объединено: {save.state.last_time_skip.merged_candidates||0} · Пропущено: {save.state.last_time_skip.skipped_candidates||0} · LLM мира: {save.state.last_time_skip.living_world_llm_calls||0}</p></details>}
           {!save ? (

@@ -212,13 +212,14 @@ class EngineStorage:
             if not json.loads(before)['world_state']['characters']:
                 raise ValueError('В старом сохранении нет персонажей. Сначала подготовь мир для игры.')
             if kind == 'long_term':
+                from backend.runtime_v3.long_term import AdvanceRequest, new_contract, plan, period_budget
+                request = AdvanceRequest.model_validate(config.get('long_term_advance', {}))
                 if replaces is None and config['_extraction_contract'] >= 10:
-                    config['_lta_contract'] = 2
+                    config['_lta_contract'] = new_contract(before_snapshot, request, config['_extraction_contract'])
                     config['_advance_id'] = uuid.uuid4().hex
-                from backend.runtime_v3.long_term import plan, period_budget
-                request = config.get('long_term_advance', {})
-                preview = plan(before_snapshot, request, version=config['_extraction_contract'])
-                if replaces is None and config.get('_lta_contract') == 2 and request.get('max_llm_calls') is None:
+                preview = plan(before_snapshot, request, version=config['_extraction_contract'],
+                               hero_periods=config.get('_lta_contract') == 3)
+                if replaces is None and config.get('_lta_contract') in (2, 3) and request.max_llm_calls is None:
                     _, config['_lta_auto_cap'] = period_budget(before_snapshot, preview.start, preview.actual_target, config)
             if kind == 'communication':
                 from backend.runtime_v3.communication import validate
@@ -259,7 +260,7 @@ class EngineStorage:
             db.execute('UPDATE game_jobs SET pov_actor_id=? WHERE id=?',(None if kind=='background' else config.get('actor_id') if kind=='pov' else controlled(json.loads(before)),job_id))
             if recovery is not None:
                 db.execute("UPDATE game_jobs SET narrative=?,narrative_complete=1,status='extracting' WHERE id=?", (recovery['narrative'],job_id))
-            if kind == 'communication' or kind == 'long_term' and config.get('_lta_contract') == 2:
+            if kind == 'communication' or kind == 'long_term' and config.get('_lta_contract') in (2, 3):
                 db.execute('UPDATE game_jobs SET narrative_complete=1 WHERE id=?',(job_id,))
         return job_id
 
@@ -551,6 +552,9 @@ class EngineStorage:
             assert_world_state_v3_invariants(state['world_state'],json.loads(job['before_json'])['world_state'])
             if history_batch is not None:
                 state=dict(state,history_head=append_history(db,state.get('history_head'),history_batch, before=json.loads(job['before_json'])['world_state'], after=state['world_state']))
+            if state.get('last_long_term_advance'):
+                from backend.runtime_v3.long_term_agency import bind_committed_branch
+                bind_committed_branch(state, json.loads(job['before_json']), job['kind'], job['user_text'])
             from backend.runtime_v3.surfaces import committed_route
             changes = dict(changes, presentation=committed_route(dict(job), history_batch))
             version = json.loads(job['config_json']).get('_extraction_contract', 1)

@@ -4,10 +4,11 @@ from math import ceil
 
 from backend.runtime_v3.commitments import temporal_boundaries
 from backend.runtime_v3.long_term import _run_period, destination, period_budget, plan
+from backend.runtime_v3.long_term_agency import PeriodAuthority
 from backend.runtime_v3.models import WorldHistoryV3, identity
 
 
-def select_group(projection, visits, considered):
+def select_group(projection, visits, considered, *, hero_focus=None):
     eligible = [c for c in projection.candidates if not c.requires_player
                 and any(projection.relevance[cid] != 'archived' for cid in c.actor_ids)]
     if not eligible:
@@ -15,6 +16,7 @@ def select_group(projection, visits, considered):
     def priority(c):
         due = c.kind in ('scheduled', 'birth') and c.id not in considered
         return (not due, c.minute if due else 0,
+                bool(hero_focus and c.actor_ids != (hero_focus,)),
                 min(visits.get(cid, 0) for cid in c.actor_ids), c.id in considered,
                 -c.score, c.id)
     first = min(eligible, key=priority)
@@ -33,7 +35,10 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
     count, estimate = period_budget(snapshot, now, target, config)
     limit = config.get('_lta_auto_cap', estimate) if request.max_llm_calls is None else request.max_llm_calls
     prior = snapshot.get('last_long_term_advance') or {}
-    execution = request.resume_id or config.get('_advance_id') or identity(
+    hero_periods = config.get('_lta_contract') == 3
+    recorded_request = request.model_dump(exclude={'resume_id'} if hero_periods else
+                                          {'resume_id', 'autonomy', 'wishes', 'limits', 'forbidden'})
+    execution = prior['execution_id'] if request.resume_id else config.get('_advance_id') or identity(
         'advance-execution', snapshot.get('history_head'), now, state['meta']['turn_id'], request.model_dump())
     continuing = bool(request.resume_id)
     previous_coverage = prior.get('coverage', {}) if continuing else {}
@@ -42,13 +47,17 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
     turn = state['meta']['turn_id'] + 1
     result = deepcopy(snapshot)
     report = dict(execution_id=execution, start=origin, requested_target=target, actual_target=now,
-                  request=prior['request'] if continuing else request.model_dump(exclude={'resume_id'}),
+                  request=prior['request'] if continuing else recorded_request,
                   delegation=dict(mode='player_controlled', actor_id=state['camera']['controlled_actor_id'],
                                   start=origin, end=target), turn_id=turn,
                   period_span=span, period_offset=prior['period_offset']+len(prior['periods']) if continuing else 0,
                   periods=[], visits=dict(prior.get('visits', {})), considered=list(prior['considered']) if continuing else [],
                   max_llm_calls=limit, estimated_calls=estimate, llm_calls=0, interruption=None,
                   decisions=[], accepted=[], quiet=[], unresolved=[], diagnostics=[])
+    if hero_periods:
+        report['delegation'].update(mode=request.autonomy, branch_root=(
+            prior['delegation'].get('branch_root', snapshot.get('history_head')) if continuing
+            else snapshot.get('history_head')))
     if recovered:
         result, report = recovered['snapshot'], recovered['report']
         limit = report['max_llm_calls']
@@ -64,8 +73,11 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             end = min([end, *(b['due_minute'] for b in temporal_boundaries(result['world_state'])
                                if start < b['due_minute'] < end)])
         projection = plan(result, request, history, version=config.get('_extraction_contract', 11),
-                          until=end, visits=report['visits'])
-        group = select_group(projection, report['visits'], report['considered'])
+                          until=end, visits=report['visits'], hero_periods=hero_periods)
+        actor_id = report['delegation']['actor_id']
+        hero_turn = hero_periods and (report['period_offset'] + len(report['periods'])) % 2 == 0
+        group = select_group(projection, report['visits'], report['considered'],
+                             hero_focus=actor_id if hero_turn else None)
         remaining = limit - report['llm_calls']
         if group and limit and remaining < 2 and projection.actual_target > start:
             report['stop_reason'] = 'budget'
@@ -85,14 +97,22 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             c for c in projection.candidates
             if c.id in selected_ids or (c.requires_player and c.minute <= projection.actual_target)
         ]
+        authority = None
+        if hero_periods and group_ids and group[0].actor_ids == (actor_id,):
+            if actor_id != result['world_state']['camera']['controlled_actor_id'] or not origin <= start <= end <= target:
+                raise ValueError('Полномочия периода больше не действуют.')
+            authority = PeriodAuthority(actor_id, period_id, turn, start, projection.actual_target,
+                                        request.autonomy, frozenset(request.forbidden), request.wishes, request.limits)
         output = _run_period(result, request.model_copy(update={'max_llm_calls': max(0, remaining)}),
                              generate=generate, config=config, history=history, cancelled=cancelled,
                              on_candidate=on_candidate, projection=projection, turn_id=turn,
-                             period_id=period_id, selected_group=group if group_ids else [])
+                             period_id=period_id, authority=authority, selected_group=group if group_ids else [])
         if output is None:
             return None
         result, changes, period = output
         considered = sorted({cid for c in group for cid in c.actor_ids}) if group_ids else []
+        if hero_periods and not authority and actor_id in considered:
+            considered.remove(actor_id)
         for cid in considered:
             report['visits'][cid] = report['visits'].get(cid, 0) + 1
         report['considered'] = list(dict.fromkeys([*report['considered'], *group_ids]))
@@ -118,6 +138,9 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
                 history[section] = [*history.get(section, []), *rows]
     result['world_state']['meta']['turn_id'] = turn
     report['resumable'] = report['actual_target'] < target and not report['interruption']
+    if hero_periods:
+        report['awaiting_decision'] = bool(report['interruption'] and report['actual_target'] < target
+                                           and report['delegation']['actor_id'])
     report['coverage'] = dict(accepted_groups=len(report['accepted']), quiet_groups=len(report['quiet']),
                               rejected_causes=sum(r['reason']=='rejected' for r in report['unresolved']),
                               budget_unattempted=sum(r['reason']=='budget' for r in report['unresolved']))

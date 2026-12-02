@@ -22,6 +22,7 @@ from backend.runtime_v3.calendar import (
     profile_of,
 )
 from backend.runtime_v3.long_term_calendar import target_minute, annual_occurrences
+from backend.runtime_v3.long_term_agency import AgencyBoundary, Autonomy, Domain, continuation_id, decision_context
 from backend.runtime_v3.scope import RelevanceResolver
 
 
@@ -57,6 +58,10 @@ def validate_event_causes(raw, selected_ids):
 
 
 class AdvanceRequest(StrictModel):
+    autonomy: Autonomy = "player_controlled"
+    wishes: str = Field(default="", max_length=1000)
+    limits: str = Field(default="", max_length=1000)
+    forbidden: list[Domain] = Field(default_factory=list, max_length=7)
     amount: int = Field(ge=1, le=200, strict=True)
     unit: Literal["weeks", "months", "years"]
     max_llm_calls: int | None = Field(default=None, ge=0, le=64, strict=True)
@@ -144,14 +149,21 @@ def destination(snapshot, request):
     if not request.resume_id:
         return target_minute(state, request.amount, request.unit)
     prior = snapshot.get("last_long_term_advance") or {}
-    if (not prior.get("resumable") or prior.get("execution_id") != request.resume_id
-            or prior["turn_id"] != state["meta"]["turn_id"]
-            or prior["actual_target"] != state["meta"]["world_time"]
-            or prior["delegation"]["actor_id"] != state["camera"]["controlled_actor_id"]
-            or any(prior["request"].get(key) != getattr(request, key)
-                   for key in ("amount", "unit", "event_mode", "reason"))):
+    original = AdvanceRequest.model_validate(prior["request"]) if prior.get("request") else None
+    if (not original or continuation_id(snapshot, prior) != request.resume_id
+            or any(getattr(original, k) != getattr(request, k) for k in
+                   ("amount", "unit", "event_mode", "reason", "autonomy", "wishes", "limits", "forbidden"))):
         raise ValueError("Этот переход уже завершён или исходный мир изменился.")
     return prior["requested_target"]
+
+
+def new_contract(snapshot, request, extraction_version):
+    if extraction_version < 10:
+        return 1
+    previous = snapshot.get("last_long_term_advance") or {}
+    if request.resume_id and "branch_root" not in previous.get("delegation", {}):
+        return 2
+    return 3
 
 
 def period_budget(snapshot, start, target, config):
@@ -179,7 +191,7 @@ def period_budget(snapshot, start, target, config):
     return periods, 2 * periods + 1 + int(bool(phone.get("social") and phone.get("presentation") == "phone"))
 
 
-def plan(snapshot, request, history=None, *, version=None, until=None, visits=None):
+def plan(snapshot, request, history=None, *, version=None, until=None, visits=None, hero_periods=False):
     if version is None:
         from backend.runtime_v3.player_actions import EXTRACTION_VERSION
         version = EXTRACTION_VERSION
@@ -195,6 +207,8 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
     )
     levels = relevance(snapshot, scope)
     controlled = s["camera"]["controlled_actor_id"]
+    if request.autonomy != "player_controlled" and not controlled:
+        raise ValueError("Для делегирования выбери персонажа для управления.")
     due = [e for e in temporal_boundaries(s) if e["due_minute"] <= target]
     interruption = None
     if s["meta"].get("protagonist_required"):
@@ -210,7 +224,7 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
     actual = interruption["minute"] if interruption else target
     candidates = {}
 
-    def add(kind, source, actors, minute, base, context="", domains=(), *, period_source=False):
+    def add(kind, source, actors, minute, base, context="", domains=(), *, period_source=False, hero_boundary=False):
         actors = tuple(sorted(set(actors) & s["characters"].keys()))
         if not actors or minute > actual:
             return
@@ -231,6 +245,9 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
             score -= 30
             signals.append("dormant")
         cid = identity("advance", kind, source, *([start, actual] if period_source else []))
+        hero_group = hero_periods and actors == (controlled,) and (hero_boundary or kind not in ('scheduled', 'birth'))
+        needs_player = controlled in actors and not hero_group and (
+            kind not in ('thread', 'communication') or actors == (controlled,))
         candidates[cid] = Candidate(
             cid,
             kind,
@@ -240,16 +257,27 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
             score,
             tuple(signals),
             context[:600],
-            controlled in actors and (kind not in ('thread', 'communication') or not any(c != controlled for c in actors)),
+            needs_player,
             tuple(domains),
         )
 
     for event in due:
+        actors = event["character_ids"]
+        delegated = hero_periods and controlled in actors and request.autonomy != "player_controlled"
         if event["boundary_kind"] == "pregnancy_due":
-            add("birth", event["id"], event["character_ids"], event["due_minute"], 90)
+            from backend.runtime_v3.kinship import knowledge_status
+            process = s['pregnancies'][event['id']]
+            own_birth = (delegated and process['gestational_actor_id'] == controlled
+                         and knowledge_status(s, controlled, process['fact_id']) == 'known')
+            # The process supplies its participants to Extraction. Its privately
+            # recorded parentage is never itself a list of witnesses for Narrative.
+            add("birth", event["id"], [controlled] if own_birth else actors, event["due_minute"], 90,
+                hero_boundary=own_birth)
         else:
-            add("scheduled", event["id"], event["character_ids"], event["due_minute"],
-                80, event["description"])
+            from backend.runtime_v3.remote import commitment_visible
+            own_plan = delegated and commitment_visible(s, event, controlled)
+            add("scheduled", event["id"], [controlled] if own_plan else actors, event["due_minute"],
+                80, event["description"], hero_boundary=own_plan)
     for t in s["threads"].values():
         if t["status"] in ("active", "developing"):
             add(
@@ -296,8 +324,8 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
     focus = []
     if visits is not None:
         living = (cid for cid, actor in s["characters"].items()
-                  if cid != controlled and actor["life_status"] != "dead")
-        focus = sorted(living, key=lambda cid: (visits.get(cid, 0), levels[cid] == "dormant",
+                  if (hero_periods or cid != controlled) and actor["life_status"] != "dead")
+        focus = sorted(living, key=lambda cid: (visits.get(cid, 0), hero_periods and cid != controlled, levels[cid] == "dormant",
                                                 -scope.actor_scores.get(cid, 0), cid))[:4]
         eligible = list(dict.fromkeys([*focus, *eligible]))[:16]
     scope.active_actor_ids.update(set(eligible) - scope.present_actor_ids)
@@ -391,6 +419,10 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
     for cid in opportunity_ids:
         if cid in handled:
             candidates.pop(cid, None)
+    if hero_periods and controlled and not any(
+            c.actor_ids == (controlled,) and not c.requires_player and c.minute == actual
+            for c in candidates.values()):
+        add("hero_period", controlled, [controlled], actual, 20, period_source=True)
     ordered = sorted(candidates.values(), key=lambda c: (-c.score, c.minute, c.id))
     return AdvancePlan(
         start, target, actual, ordered, levels, dates[:24], interruption, policy
@@ -438,7 +470,7 @@ def advance_clock(snapshot, minute, batch, *, age_portraits=False):
 
 def _run_period(snapshot, request, *, generate=None, config=None, history=None, cancelled=None,
                 recorded_groups=None, on_candidate=None, projection=None, period_id=None,
-                selected_group=None, turn_id=None):
+                selected_group=None, turn_id=None, authority=None):
     """Narrative + Extraction, optionally one repair within the same total budget.
 
     Failed/unselected groups remain unresolved. Deterministic transitions are
@@ -543,7 +575,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
             (
                 cid
                 for cid in group[0].actor_ids
-                if cid != protected and result["world_state"]["characters"][cid]["life_status"] != "dead"
+                if (authority or cid != protected) and result["world_state"]["characters"][cid]["life_status"] != "dead"
             ),
             None,
         )
@@ -558,7 +590,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
         camera["world_state"]["camera"]["present_character_ids"] = [actor]
         camera["world_state"]["camera"]["remote_interactions"] = []
         camera["_background_actor_ids"] = sorted(
-            {cid for c in group for cid in c.actor_ids if cid != protected}
+            {cid for c in group for cid in c.actor_ids if authority or cid != protected}
         )
         # Ephemeral scene descriptions date from the interval start, not from
         # this future NPC resolution. Retain them as dated context, never mutate
@@ -571,10 +603,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
         camera["world_state"]["camera"]["situation"] = ""
         for c in camera["world_state"]["characters"].values():
             c["situation"] = ""
-        instruction = (
-            "Прошлая сцена на начало интервала (не продолжается автоматически): "
-            + json.dumps(previous_scene, ensure_ascii=False)
-            + ". Текущий момент разрешения: " + str(minute) + ". "
+        agency_rules = authority.instructions() + " " if authority else (
             "Это самостоятельная жизнь NPC, не следующий обмен репликами в прошлой сцене. "
             "EXTERNAL actor не участвует и не становится свидетелем фоновых событий; "
             "не обращайся к нему и не используй его прошлое присутствие как текущий контакт. "
@@ -583,7 +612,13 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
             "Не придумывай действия, решения, речь или обязательства EXTERNAL actor: "
             + str(protected)
             + ". "
-            "Не переноси знания между персонажами без наблюдения или подтверждённого канала. "
+        )
+        instruction = (
+            "Прошлая сцена на начало интервала (не продолжается автоматически): "
+            + json.dumps(previous_scene, ensure_ascii=False)
+            + ". Текущий момент разрешения: " + str(minute) + ". "
+            + agency_rules
+            + "Не переноси знания между персонажами без наблюдения или подтверждённого канала. "
             "Не создавай случайных людей; используй существующую личность, если она подходит. "
             "Для действительно нового человека достаточно минимальных известных сведений. "
             "Не придумывай биографию. Не воспроизводи каждый день. elapsed_minutes=0. "
@@ -664,7 +699,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
             from backend.services.token_budget import preflight_downstream, extraction_output, extraction_reserve
             from context_builder import estimate
             preflight_downstream(config, lambda reserve: build_context(camera, [], instruction, 'background',
-                config['context_length'],reserve,max_input=max_input,extraction_text='',extraction_contract=version,prompts=config.get('_prompts'),
+                config['context_length'],reserve,max_input=max_input,extraction_text='',period_authority=authority,extraction_contract=version,prompts=config.get('_prompts'),
                 world_history=history,pacing_decision=messages.selection['pacing'],initiative_decision=messages.selection['initiative']),
                 'long_term_extraction')
             report["llm_calls"] += 1
@@ -711,7 +746,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                         "background",
                         config.get("context_length", 32768),
                         extraction_reserve(config, update),
-                        max_input=max_input, extraction_text=narrative,
+                        max_input=max_input, extraction_text=narrative, period_authority=authority,
                         extraction_contract=config.get("_extraction_contract", 1),
                         validation_feedback=feedback,
                         pacing_decision=messages.selection["pacing"],
@@ -730,6 +765,10 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                             response_format={"type": "json_object"},
                         )
                     )
+                    assessment = None
+                    if authority:
+                        payload, assessment = authority.read(payload)
+
                     def apply_group(raw):
                         if raw.final_scene.get("elapsed_minutes", 0) != 0:
                             raise ValueError("Время группы задаётся Runtime, а не Extraction.")
@@ -740,7 +779,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                                for row in raw.records["births"]):
                             raise ValueError("Рождение не входит в причины выбранной фоновой группы.")
                         promotions = prepare(raw, result, [c.id for c in group], full_cards=bool(period_id))
-                        allowed = {cid for c in group for cid in c.actor_ids if cid != protected}
+                        allowed = {cid for c in group for cid in c.actor_ids if authority or cid != protected}
                         # Prevent arbitrary remote facets and unscheduled player choices from
                         # hitchhiking on an accepted NPC group. Knowledge still needs #76 proof.
                         if len(raw.records["events"]) > 8:
@@ -761,7 +800,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                                 > 16
                             ):
                                 raise ValueError("Лимит участников события превышен.")
-                            if protected and protected in event.get("participants", []) + event.get(
+                            if not authority and protected and protected in event.get("participants", []) + event.get(
                                 "witnesses", []
                             ):
                                 raise ValueError(
@@ -783,6 +822,8 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                             observed=False,
                             mode="background",
                             protected_actor_id=protected,
+                            period_authority=authority, hero_assessment=assessment,
+                            advance_external=config.get("_lta_contract") == 3,
                             protected_knowledge_actor_ids=[protected] if protected else [],
                             pacing_decision=messages.selection["pacing"],
                             initiative_decision=messages.selection["initiative"],
@@ -797,7 +838,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                         if resolved.state["meta"]["world_time"] != minute:
                             raise ValueError("Исход изменяет установленную временную границу.")
                         if (
-                            protected
+                            protected and not authority
                             and resolved.state["characters"][protected]
                             != result["world_state"]["characters"][protected]
                         ):
@@ -854,6 +895,11 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                     feedback = semantic_candidate.feedback(exc.diagnostics('long_term_repair'), payload) if semantic_candidate else repair_feedback(exc.diagnostics('long_term_repair'), payload, resolution_state)
             # Restore camera only; off-camera location changes remain canonical.
             resolved.state["camera"] = deepcopy(result["world_state"]["camera"])
+            if authority and (resolved.state["camera"]["pov_actor_id"] or protected) == protected:
+                location = resolved.state["characters"][protected]["location_id"]
+                if location != result["world_state"]["characters"][protected]["location_id"]:
+                    resolved.state["camera"].update(location_id=location, present_character_ids=[protected],
+                                                    situation="", remote_interactions=[], observed_character_ids=[])
             from backend.runtime_v3.remote import release_call_channel
 
             for event in resolved.history["events"]:
@@ -890,7 +936,11 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
             result["world_state"] = resolved.state
             from backend.services.npc_review import publish_cards
             publish_cards(result, resolved)
+            partial = any(w.get("action") in ("skip_group", "skip_section", "skip_claim", "preserve_scene")
+                          for w in resolved.warnings)
             for section, rows in resolved.history.items():
+                if section == 'turns' and config.get('_lta_contract') == 3 and partial:
+                    continue  # Rejected actions in the draft cannot become literary canon.
                 batch[section].extend(rows)
             developed = bool(resolved.history["events"]) or bool(period_id and any(
                 resolved.state[key] != resolution_state[key] for key in resolution_state
@@ -904,8 +954,11 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                 )
             )
             report["diagnostics"].extend(resolved.warnings)
-            if period_id and any(w.get("action") in ("skip_group", "skip_section", "skip_claim", "preserve_scene")
-                                 for w in resolved.warnings):
+            barrier = report['interruption'] or {}
+            if (authority and barrier.get('kind') == 'pregnancy_due' and
+                    resolved.state['pregnancies'][barrier['source_id']]['status'] == 'born'):
+                report['interruption'] = None
+            if period_id and partial:
                 report["unresolved"].extend(dict(id=c.id, reason="rejected") for c in group)
             stop = player_interruption(temporal_boundaries(resolved.state), protected, minute, version)
             if stop and stop["minute"] <= report["actual_target"] and (
@@ -924,8 +977,16 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                     for c in later
                 )
                 break
+        except AgencyBoundary as exc:
+            report["diagnostics"].append(dict(kind="lta_agency", code=exc.code))
+            if exc.code == "player_decision":
+                report.update(actual_target=minute, interruption=dict(kind="hero_decision", minute=minute))
+                report["decisions"].append(dict(id=period_id, kind="hero_decision", domains=[exc.domain],
+                                                option=exc.option, context=decision_context(exc.domain, exc.option), minute=minute))
+            report["unresolved"].extend(dict(id=c.id, reason="player_decision" if exc.domain else "rejected")
+                                        for c in group)
         except (ValueError, StructuralDeltaError, BackgroundGenerationError) as exc:
-            if config.get('_extraction_contract',1) >= 10 and narrative.strip():
+            if config.get('_lta_contract') != 3 and config.get('_extraction_contract',1) >= 10 and narrative.strip():
                 batch['turns'].append(dict(id=identity('advance-prose',turn,[c.id for c in group],narrative),
                     turn_id=turn, sequence=turn-1, narrative=narrative, player_input='',
                     player_observed=False, camera_before=deepcopy(resolution_state['camera']),
@@ -993,7 +1054,7 @@ def run(snapshot, request, *, generate=None, config=None, history=None, cancelle
         from backend.runtime_v3.player_actions import EXTRACTION_VERSION
         if EXTRACTION_VERSION >= 10:
             config = dict(config, _extraction_contract=EXTRACTION_VERSION)
-            config.setdefault('_lta_contract', 2)
+            config.setdefault('_lta_contract', new_contract(snapshot, request, EXTRACTION_VERSION))
     options = dict(generate=generate, config=config, history=history, cancelled=cancelled,
                    on_candidate=on_candidate)
     if config.get('_lta_contract', 1) == 1:

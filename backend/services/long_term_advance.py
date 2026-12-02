@@ -14,7 +14,7 @@ from context_builder import describe_context
 def execute(storage, job, handle, chat_stream, config):
     before = json.loads(job["memory_before_json"] or job["before_json"])
     config = dict(config, _extraction_contract=config.get('_extraction_contract', 1))
-    sequential = config.get('_lta_contract') == 2
+    sequential = config.get('_lta_contract') in (2, 3)
     recovered = json.loads(job.get('lta_checkpoint_json') or 'null')
     def read_at(snapshot):
         head = snapshot.get('history_head')
@@ -156,12 +156,19 @@ def execute(storage, job, handle, chat_stream, config):
         if knowledge_status(state, observer, process["fact_id"]) == "known":
             text += "\nНаступил срок родов."
         text += "\nПереход остановлен. Продолжи обычным ходом: можно осмотреться, отреагировать или остаться в стороне."
+    elif (report["interruption"] or {}).get("kind") == "hero_decision":
+        from backend.runtime_v3.selectors import public_advance_choices
+        public = public_advance_choices(report['interruption'], report['decisions'], state=after['world_state'])
+        question = next(c['context'] for c in public['decisions'] if c['kind'] == 'hero_decision')
+        text += "\n" + question + " Сделай обычный ход за героя."
     elif report["interruption"]:
         text += "\nПереход прерван: требуется решение игрока."
     if report.get('pending_stages'):
         text += "\nПериоды сохранены. Можно продолжить с оставшегося заключительного этапа."
     elif report['status'] == 'incomplete':
         text += "\nСимуляция неполная. Принятые события сохранены; часть причин осталась без результата."
+    elif report.get('awaiting_decision'):
+        text += " После решения можно продолжить к исходной дате."
     elif report['status'] == 'calendar_only' and sequential:
         text += "\nНа этом этапе продвинулись календарь и объективные процессы."
     elif report['status'] == 'calendar_only':
