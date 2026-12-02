@@ -94,10 +94,21 @@ def test_independent_career_and_education_survive_invalid_and_dependent_episodes
 
 
 def test_isolated_scene_cannot_advance_several_months_even_when_dated_at_the_endpoint():
+    from backend.runtime_v3.models import ScheduledEvent
     before = fixture()
+    state = before['world_state']
+    start = state['meta']['world_time']
+    state['meta']['calendar'].update(start_date='2026-07-10', start_minute=start)
+    state['scheduled_events']['delivery'] = ScheduledEvent(
+        id='delivery', description='Заказ мастерской', character_ids=['b'],
+        due_minute=start + 137*1440, commitment=True).model_dump()
+
     def provide(stage, messages):
         if stage=='long_term_narrative':
-            return dict(plan=[dict(line='Продолжение заказа')], episodes=[dict(day=12, actor_ids=['b'],
+            current = next(m['content'] for m in messages if m['content'].startswith('Текущий ввод\n'))
+            window = json.loads(json.loads(current.split('\n', 1)[1])['player_input'].splitlines()[0])
+            assert window['minutes'] == 137*1440
+            return dict(plan=[dict(line='Продолжение заказа')], episodes=[dict(day=137, actor_ids=['b'],
                         text='Дежурная закрыла мастерскую и пошла домой.')])
         return dict(coverage='isolated_scene',episodes=[dict(episode=1, delta={})])
     after, _, report = run_interval(before, dict(amount=3,unit='years',max_llm_calls=2), provide)
