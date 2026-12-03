@@ -238,7 +238,7 @@ class EngineStorage:
             if not json.loads(before)['world_state']['characters']:
                 raise ValueError('В старом сохранении нет персонажей. Сначала подготовь мир для игры.')
             if kind == 'long_term':
-                from backend.runtime_v3.long_term import AdvanceRequest, new_contract, plan, period_budget, track_wishes
+                from backend.runtime_v3.long_term import AdvanceRequest, automatic_call_limit, new_contract, plan, period_budget, track_wishes
                 request = AdvanceRequest.model_validate(config.get('long_term_advance', {}))
                 if replaces is None:
                     from llm import thinking_options
@@ -264,7 +264,9 @@ class EngineStorage:
                     if source and source[0]:
                         context_json = json.dumps([f for f in json.loads(source[0]) if f.get('stage') == 'long_term_arrival'])
                 if replaces is None and config.get('_lta_contract') in (2, 3, 4) and request.max_llm_calls is None:
-                    _, config['_lta_auto_cap'] = period_budget(before_snapshot, preview.start, preview.actual_target, config)
+                    _, estimate = period_budget(before_snapshot, preview.start, preview.actual_target, config)
+                    config['_lta_auto_cap'] = automatic_call_limit(estimate, interval=config.get('_lta_interval'),
+                                                                   start=preview.start, target=preview.actual_target)
             if kind == 'communication':
                 from backend.runtime_v3.communication import validate
                 validate(before_snapshot, config.get('communication', {}))

@@ -64,6 +64,7 @@ const guidance: Record<AdvanceRequest["event_mode"], string> = {
 };
 type Preview = {
   thinking_supported: boolean;
+  automatic_limit: number;
   estimated_calls: number;
   revision: number;
   label: string;
@@ -103,7 +104,7 @@ export function LongTermAdvance({
   const effective = continuing ? {
     ...request, ...continuation, thinking: resumeThinking ?? continuation.thinking, autonomy: continuation.autonomy ?? "player_controlled",
     wish_mode: continuation.wish_mode ?? "desired", wishes: continuation.wishes ?? "", limits: continuation.limits ?? "", forbidden: continuation.forbidden ?? [],
-    max_llm_calls: resumeBudget === undefined ? continuation.max_llm_calls : resumeBudget,
+    max_llm_calls: resumeBudget ?? null,
   } : request;
   const [result, setResult] = useState<{ key: string; value: Preview } | null>(
     null,
@@ -334,9 +335,10 @@ export function LongTermAdvance({
               </Choice>
               <span className="muted">Действует только на этот переход. Размышления и видимый ответ делят один лимит токенов.</span>
             </label>}
+            {effective.max_llm_calls == null && preview && <p className="muted">Автоматический бюджет · оценка {preview.estimated_calls}, предел {preview.automatic_limit} обращений за запуск.</p>}
             <details className="advance-details">
               <summary>
-                Подробности симуляции · лимит {effective.max_llm_calls ?? preview?.estimated_calls ?? "авто"}
+                Подробности симуляции · {effective.max_llm_calls == null ? "автоматически" : `лимит ${effective.max_llm_calls}`}
               </summary>
               <label className="management-field">
                 Лимит обращений к модели
@@ -356,7 +358,6 @@ export function LongTermAdvance({
                 />
               </label>
               <p className="muted">
-                Автооценка для интервала и модели — {preview?.estimated_calls ?? "…"} обращений.
                 Укажи свой потолок или оставь поле пустым. При нулевом лимите
                 продвигаются календарь и объективные процессы, остальные причины
                 остаются нерешёнными.

@@ -55,25 +55,28 @@ export function AdvanceJourney({job,reconnecting,stop,retry,discard,busy}:{job:J
 
 type Report=NonNullable<Save['state']['last_long_term_advance']>;
 export function AdvanceRecovery({report,busy,resume,chronicle,rollback}:{report:Report;busy:boolean;
-  resume:(limit:number)=>void;chronicle:()=>void;rollback:()=>void}) {
+  resume:(limit:number|null)=>void;chronicle:()=>void;rollback:()=>void}) {
   const final=report.actual_target>=report.requested_target;
   const sceneError=report.stop_reason==='arrival_error';
-  const [limit,setLimit]=useState(final?String((report.scene_calls??1)+Number(report.next_stage==='social_activity')):'12');
+  const [limit,setLimit]=useState('');
   const single=final&&(!report.continuation||sceneError);
   const minimum=final||report.interval_prepared?1:2;
-  const valid=Number.isInteger(Number(limit)) && Number(limit)>=minimum && Number(limit)<=64;
+  const valid=limit==='' || (Number.isInteger(Number(limit)) && Number(limit)>=minimum && Number(limit)<=64);
   return <section className="advance-journey recovery" aria-label="Незавершённый длительный переход">
     <header><BookOpen aria-hidden/><span>Промежуточный результат</span></header>
     <h2>{final?'Периоды сохранены':'Симуляция приостановлена'}</h2>
     <div className="journey-current"><small>Достигнутая дата</small><strong>{report.current_label}</strong></div>
     <p>{report.failure?advanceFailure(report.failure):sceneError?'Не удалось сформировать стартовую сцену.':report.stop_reason==='story_review'?advanceReview(report.review_reason):
       report.stop_reason==='provider_error'?'Запрос к модели завершился ошибкой.':report.max_llm_calls===0?'Выбран переход без обращений к модели.':'Оставшегося лимита недостаточно для следующего этапа.'}</p>
-    <dl className="journey-dates"><Metric label="Следующий этап" value={final?(report.next_stage==='social_activity'?'Сообщения и новая глава':'Стартовая сцена'):'Следующий период'}/>
+    <dl className="journey-dates">{report.target_label&&<Metric label="Цель" value={report.target_label}/>}<Metric label="Следующий этап" value={final?(report.next_stage==='social_activity'?'Сообщения и новая глава':'Стартовая сцена'):'Следующий период'}/>
       {report.total_calls!==undefined&&report.total_calls>report.llm_calls&&<Metric label="За весь переход" value={report.total_calls}/>}
       <Metric label="Обращения за попытку" value={report.llm_calls+' / '+report.max_llm_calls}/></dl>
-    <footer><label>Дополнительный лимит <input aria-label="Дополнительный лимит" type="number" disabled={single} min={minimum} max={64} value={limit}
-      onChange={e=>setLimit(e.target.value)}/></label>
-      <Button disabled={busy||!valid} onClick={()=>resume(Number(limit))}>{sceneError?'Повторить генерацию сцены':final?'Завершить переход':'Продолжить переход'}</Button>
+    {!single&&<details className="advance-details"><summary>Настроить лимит вручную</summary>
+      <label>Дополнительный лимит <input aria-label="Дополнительный лимит" type="number" min={minimum} max={64}
+        placeholder="Автоматически" value={limit} onChange={e=>setLimit(e.target.value)}/></label></details>}
+    {!single && limit==='' && report.automatic_limit!==undefined && <p>Продолжение использует сохранённые периоды. До {report.automatic_limit} обращений за запуск.</p>}
+    <footer>
+      <Button disabled={busy||!valid} onClick={()=>resume(single ? report.scene_calls??1 : limit==='' ? null : Number(limit))}>{sceneError?'Повторить генерацию сцены':final?'Завершить переход':'Продолжить переход'}</Button>
       <Button variant="outline" onClick={chronicle}>Открыть хронику перехода</Button>
       <Button variant="ghost" disabled={busy} onClick={rollback}><RotateCcw size={15}/>Откатить переход</Button></footer>
   </section>;

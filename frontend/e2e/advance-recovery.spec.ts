@@ -74,8 +74,14 @@ for(const skin of ['graphite','parchment'])test('Восстановление т
   await expect(book).toContainText('Ожидает продолжения');
   await book.getByRole('button',{name:'К результату перехода'}).click();
   const before=await saved();
-  await card.getByLabel('Дополнительный лимит').fill('48');
+  await expect(card.getByLabel('Дополнительный лимит')).toBeHidden();
+  if(skin==='parchment'){
+    await card.getByText('Настроить лимит вручную').click();
+    await card.getByLabel('Дополнительный лимит').fill('48');
+  }
+  const launched=page.waitForRequest(req=>req.method()==='POST'&&new URL(req.url()).pathname===url+'/long-term');
   await card.getByRole('button',{name:'Продолжить переход'}).click();
+  expect((await launched).postDataJSON().request.max_llm_calls).toBe(skin==='parchment'?48:null);
   await expect(book.getByRole('button',{name:'Начать главу'})).toBeVisible({timeout:45000});
   await expect(book.getByText('Реализовано полностью',{exact:true})).toHaveCount(2);
   await book.getByRole('button',{name:'Начать главу'}).click();

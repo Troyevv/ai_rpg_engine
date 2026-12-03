@@ -300,7 +300,7 @@ export function Game({
       resume={limit=>void run(async()=>{
         const params={config:prefs.game,revision:save.revision,api_key:apiKey};
         const j=advanceReport.continuation && !(advanceReport.stop_reason==='arrival_error'&&entry.turn.changes?.retry_chapter) ? await api<Job>(`/saves/${save.id}/long-term`,{...params,request:{...advanceReport.continuation,max_llm_calls:limit}}):
-          await api<Job>(`/saves/${save.id}/turns/${entry.turn.id}/chronicle/${entry.turn.active_variant_id}/retry-scene`,{...params,max_llm_calls:limit});
+          await api<Job>(`/saves/${save.id}/turns/${entry.turn.id}/chronicle/${entry.turn.active_variant_id}/retry-scene`,{...params,max_llm_calls:limit??advanceReport.scene_calls??1});
         setSubmitted(j);jumpToLatest();
       })}/> : undefined} latest={entry.identity===entries.at(-1)?.identity} hidden={hidden || !!(chronicle?.opening && chronicleTurn?.id===entry.turn.id)} liveTextRef={!toolsOnly && physicalStream && entry.identity===job?.id ? liveText : undefined} toolsOnly={toolsOnly} showTools={toolsOnly||entry.turn.presentation?.surface!=='call'} key={entry.identity} identity={entry.identity} t={entry.turn} i={save.turns.findIndex(t=>t.id===entry.turn.id)} save={save} world={world} prefs={prefs} mobile={mobile} busy={busy} running={turnLocked} mainActor={mainActor} turn={stableTurn} run={stableRun} setSubmitted={setSubmitted} refresh={refresh} setDiagnosticJob={setDiagnosticJob} setDiagnostics={setDiagnostics} openCharacter={openCharacter} showChronicle={showChronicle} job={entry.job} reconnecting={entry.job?reconnecting:false} stop={stopJob} committed={entry.committed} onPresented={onPresented}/>:null;
   const recovery = (physical: boolean) => rejected && job && save && (

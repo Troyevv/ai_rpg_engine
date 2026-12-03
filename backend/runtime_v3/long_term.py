@@ -7,6 +7,7 @@ accepted resolver results and deterministic process/age transitions are committe
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Literal
+from itertools import pairwise
 from math import ceil, log2
 from pydantic import Field
 from backend.runtime_v3.models import (
@@ -57,6 +58,9 @@ def validate_event_causes(raw, selected_ids):
         raise StructuralDeltaError.combine(errors)
 
 
+MAX_ADVANCE_CALLS = 64
+
+
 class AdvanceRequest(StrictModel):
     thinking: Literal["off", "low", "high"] | None = None
     autonomy: Autonomy = "player_controlled"
@@ -66,7 +70,7 @@ class AdvanceRequest(StrictModel):
     forbidden: list[Domain] = Field(default_factory=list, max_length=7)
     amount: int = Field(ge=1, le=200, strict=True)
     unit: Literal["weeks", "months", "years"]
-    max_llm_calls: int | None = Field(default=None, ge=0, le=64, strict=True)
+    max_llm_calls: int | None = Field(default=None, ge=0, le=MAX_ADVANCE_CALLS, strict=True)
     event_mode: Literal["predictable", "balanced", "unpredictable", "fateful"] = "balanced"
     resume_id: str | None = Field(default=None, min_length=1, max_length=128)
     reason: str = Field(default="", max_length=1000)
@@ -175,6 +179,18 @@ def track_wishes(snapshot, request, contract):
     return contract == 4 and bool(request.wishes.strip()) and (not request.resume_id or 'wish_threads' in prior)
 
 
+def automatic_call_limit(estimate, *, interval, start, target):
+    # The forecast guides planning. Only new interval jobs receive the advertised
+    # headroom for later commitments and extraction repairs. Replays use their saved cap.
+    return MAX_ADVANCE_CALLS if interval and start < target else estimate
+
+
+def interval_count(start, target, span, boundaries):
+    """Count split windows without stepping through individual minutes or days."""
+    cuts = sorted({minute for minute in boundaries if start < minute < target})
+    return sum(ceil((end - begin) / span) for begin, end in pairwise([start, *cuts, target]))
+
+
 def period_budget(snapshot, start, target, config):
     """Logarithmic horizons. Large casts add shared periods, never calls per actor."""
     if start == target:
@@ -204,7 +220,13 @@ def period_budget(snapshot, start, target, config):
         periods = max(periods, min(24, lines))
         repairs = min(6, lines)
     phone = state["meta"]["communication"]
-    return periods, 2 * periods + repairs + 1 + int(bool(config.get("_lta_interval"))) + int(bool(phone.get("social") and phone.get("presentation") == "phone"))
+    expected = periods
+    if config.get('_lta_interval'):
+        previous = snapshot.get('last_long_term_advance') or {}
+        span = previous.get('period_span') if settings.get('resume_id') else None
+        span = span or max(1, ceil((target - start) / periods))
+        expected = interval_count(start, target, span, (b['due_minute'] for b in temporal_boundaries(state)))
+    return periods, 2 * expected + repairs + 1 + int(bool(config.get("_lta_interval"))) + int(bool(phone.get("social") and phone.get("presentation") == "phone"))
 
 
 def plan(snapshot, request, history=None, *, version=None, until=None, visits=None, hero_periods=False, calendar_weeks=False, wish_threads=()):

@@ -104,11 +104,17 @@ calendar can still have an outstanding scene. The local elapsed-time display
 does not drive backend stages. The public counts come from the same
 Knowledge-filtered projection as the chronicle.
 
-The automatic allocation includes two calls per estimated period, an arrival and its read-only check,
-an applicable phone stage and a bounded allowance for wish repairs. A smaller
-explicit cap can buy complete periods within a partial advance. It never expands automatically. On a
-saved partial interval the recovery card shows the actual date, stop reason,
-next operation and cap. An interrupted period and a failed arrival have
+Automatic mode is the default. The preview estimates two calls per period and accounts
+for known calendar boundaries, the opening, its read-only check, phone activity and wish repairs.
+A new interval attempt can use up to 64 calls. The estimate and ceiling are shown before launch.
+If new deadlines split periods or Extraction needs another pass, the same job can continue
+past the estimate. It stops spending as soon as the chapter is ready. Explicit limits, including
+zero, stay binding. Recorded jobs keep their original ceiling on worker retry and regeneration.
+
+The recovery card shows the reached date and target time, the stop reason and the pending stage.
+Clicking **Продолжить переход** starts an automatic continuation from the saved checkpoint.
+A manual cap for the new attempt is available under **Настроить лимит вручную**.
+When only chapter preparation remains, the server budgets just the outstanding final stages. An interrupted period and a failed arrival have
 different resume paths. The branch is locked against ordinary turns until
 completion, except at a player decision. Stopping an active job keeps its
 private checkpoints until retry or abandonment. Whole-transition rollback
@@ -133,7 +139,7 @@ npm --prefix frontend run test:e2e -- advance-recovery.spec.ts advance-wishes.sp
 
 The recovery suite seeds 10 July 2026 at 21:06 and authorizes two calls for a
 three-year interval. It reloads while the local provider is gated, releases
-the provider, inspects the saved stop, adds budget via the card, opens the
+the provider, inspects the saved stop, resumes with automatic or manual allocation, opens the
 chapter on 10 July 2029 and plays the next turn. Both consent and the homes
 of all three residents are checked in the backend regression. The anonymized
 off-topic Extraction fixture is based on the supplied shift-closing example.

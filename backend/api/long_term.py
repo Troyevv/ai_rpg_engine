@@ -2,7 +2,7 @@
 
 from dataclasses import asdict
 from backend.api.schemas import Credential, ModelConfig, Revision
-from backend.runtime_v3.long_term import AdvanceRequest, new_contract, plan, period_budget
+from backend.runtime_v3.long_term import AdvanceRequest, automatic_call_limit, new_contract, plan, period_budget
 from backend.runtime_v3.calendar import calendar_label
 from backend.runtime_v3.selectors import public_advance_choices
 from pydantic import Field
@@ -96,13 +96,15 @@ def install(app, repo, credentials, public_job):
             }, version=EXTRACTION_VERSION, hero_periods=contract >= 3, calendar_weeks=contract == 4, wish_threads=wishes,
             visits=(snapshot.get("last_long_term_advance") or {}).get("visits", {}),
         )
+        interval = contract == 4 and (not body.resume_id or bool(prior.get('interval_contract')))
         periods, estimate = period_budget(snapshot, p.start, p.actual_target,
                                           {"context_length": context_length, "_lta_recovery":contract == 4,
-                                           "_lta_interval":contract == 4 and (not body.resume_id or bool((snapshot.get("last_long_term_advance") or {}).get("interval_contract"))), "long_term_advance":body.model_dump()})
+                                           "_lta_interval":interval, "long_term_advance":body.model_dump()})
         choices = public_advance_choices(p.interruption, [asdict(c) for c in p.candidates if c.requires_player],
                                          state=snapshot["world_state"])
         return dict(
             thinking_supported=thinking_options(provider, model, 'low')[0] == 'low',
+            automatic_limit=automatic_call_limit(estimate, interval=interval, start=p.start, target=p.actual_target),
             estimated_calls=estimate, estimated_periods=periods, event_mode=body.event_mode, autonomy=body.autonomy,
             revision=saved["revision"],
             requested_target=p.requested_target,

@@ -446,3 +446,48 @@ def test_zero_budget_retry_with_paid_provider_requires_no_credentials(tmp_path, 
     engine.retry(repo, jid, config)
     engine.run_job(repo.path, jid, engine.Worker(epoch=1))
     assert repo.get_job(jid)['status']=='saved' and repo.request_log(job_id=jid)==[]
+
+
+@pytest.mark.extraction_current
+def test_auto_five_year_advance_finishes_after_midnight_boundary_and_extra_extraction(tmp_path, monkeypatch):
+    import engine
+    from backend.repositories.preparation import Repository
+    from backend.runtime_v3.models import ScheduledEvent
+    from backend.services.provider_attempt import identity
+    from devtools.narrative_test_world import load_fixture
+
+    repo = Repository(tmp_path / 'auto-interval.sqlite')
+    sid = load_fixture(repo, 'long-term')['save']
+    snapshot = repo.get_snapshot(sid)
+    state = snapshot['world_state']
+    start = state['meta']['world_time'] = 1205
+    state['meta']['calendar'].update(start_date='2026-07-10', start_minute=start)
+    target = target_minute(state, 5, 'years')
+    midnight = target - 1205
+    state['scheduled_events']['last_day'] = ScheduledEvent(
+        id='last_day', character_ids=['qa_background_000'], description='Срок сдачи проекта',
+        due_minute=midnight, commitment=True).model_dump()
+    with repo.connect() as db:
+        db.execute('UPDATE saves SET state_json=? WHERE id=?', (json.dumps(snapshot), sid))
+
+    stages = []
+    def provider(**kwargs):
+        stage = identity()['stage']
+        stages.append(stage)
+        if stage == 'long_term_extraction' and stages.count(stage) == 1:
+            yield '{"coverage":"unknown"}'
+        elif stage == 'long_term_repair':
+            yield '{"coverage":"quiet","episodes":[]}'
+        else:
+            yield from quiet_provider(**kwargs)
+    monkeypatch.setattr(engine, 'chat_stream', provider)
+    jid = repo.begin_job(sid, '', 'long_term', dict(CONFIG, long_term_advance=dict(amount=5, unit='years')))
+    engine.run_job(repo.path, jid, engine.Worker())
+    assert repo.get_job(jid)['status'] == 'saved', repo.get_job(jid)['error']
+    report = repo.get_snapshot(sid)['last_long_term_advance']
+    assert report['periods'][-2]['end'] == midnight
+    assert (report['periods'][-1]['start'], report['actual_target']) == (midnight, target)
+    assert report['chapter'] and not report['resumable']
+    assert stages[-2:] == ['long_term_arrival', 'long_term_arrival_check']
+    assert stages.count('long_term_repair') == 1
+    assert report['estimated_calls'] < len(stages) == report['llm_calls'] <= report['max_llm_calls'] == 64

@@ -3,7 +3,7 @@ from copy import deepcopy
 from math import ceil
 
 from backend.runtime_v3.commitments import temporal_boundaries
-from backend.runtime_v3.long_term import _run_period, destination, period_budget, plan
+from backend.runtime_v3.long_term import _run_period, automatic_call_limit, destination, interval_count, period_budget, plan
 from backend.runtime_v3.long_term_agency import PeriodAuthority
 from backend.runtime_v3.models import WorldHistoryV3, identity
 from backend.runtime_v3.simulation import BackgroundGenerationError
@@ -36,7 +36,9 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
     now = state['meta']['world_time']
     target = destination(snapshot, request, calendar_weeks=config.get('_lta_contract') == 4)
     count, estimate = period_budget(snapshot, now, target, config)
-    limit = config.get('_lta_auto_cap', estimate) if request.max_llm_calls is None else request.max_llm_calls
+    limit = request.max_llm_calls
+    if limit is None:
+        limit = config.get('_lta_auto_cap', automatic_call_limit(estimate, interval=config.get('_lta_interval'), start=now, target=target))
     prior = snapshot.get('last_long_term_advance') or {}
     hero_periods = config.get('_lta_contract', 1) >= 3
     recorded_request = request.model_dump(exclude={'resume_id'} if hero_periods else
@@ -106,9 +108,8 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             break
         start = report['actual_target']
         end = target if limit == 0 else min(start + span, target)
-        if limit:
-            end = min([end, *(b['due_minute'] for b in temporal_boundaries(result['world_state'])
-                               if start < b['due_minute'] < end)])
+        boundaries = [b['due_minute'] for b in temporal_boundaries(result['world_state'])] if limit else []
+        end = min((minute for minute in boundaries if start < minute < end), default=end)
         wishes = report.get('wish_threads', [])
         progress('plan', report)
         projection = plan(result, request, history, version=config.get('_extraction_contract', 11),
@@ -132,7 +133,7 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         reserve = 1 + int(interval) + int(bool(phone.get('social') and phone.get('presentation') == 'phone'))
         # Hold completion calls when this allocation can reach the target.
         # A smaller explicit extension still buys complete pairs of period calls.
-        intervals_left = ceil((target-start)/span)
+        intervals_left = interval_count(start, target, span, boundaries) if interval else ceil((target-start)/span)
         if config.get('_lta_recovery') and limit > 2 and (remaining >= intervals_left*2+reserve or (not interval and end == target)):
             remaining = max(0, remaining - reserve)
             if interval:

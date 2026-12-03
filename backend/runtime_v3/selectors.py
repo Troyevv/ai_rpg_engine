@@ -273,10 +273,16 @@ def ui_view(snapshot, history=None):
             visible_report['event_mode'] = report['request'].get('event_mode', 'balanced')
             visible_report['total_calls'] = report.get('previous_calls', 0) + report['llm_calls']
             visible_report['current_label'] = calendar_label(state, report['actual_target'])
+            visible_report['target_label'] = calendar_label(state, report['requested_target'])
             visible_report['next_stage'] = next(iter(report.get('pending_stages', [])), None)
             if report.get('interval_contract'):
                 visible_report['interval_prepared'] = bool(report.get('interval_draft'))
                 visible_report['scene_calls'] = 1 if report.get('arrival_draft') else 2
+                from backend.runtime_v3.long_term import automatic_call_limit
+                pending = report.get('pending_stages', [])
+                final_calls = len(pending) + int('arrival' in pending and not report.get('arrival_draft'))
+                visible_report['automatic_limit'] = automatic_call_limit(final_calls, interval=True,
+                    start=report['actual_target'], target=report['requested_target'])
             visible_report['stop_reason'] = report.get('stop_reason')
             if report.get('review_reason'):
                 visible_report['review_reason'] = report['review_reason']
