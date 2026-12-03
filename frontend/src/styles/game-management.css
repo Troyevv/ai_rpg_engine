@@ -375,6 +375,10 @@
 .dialog-content.advance-panel {
   width: min(680px, calc(100vw - 32px));
   max-width: 680px;
+  height: min(880px, calc(100dvh - 32px));
+  align-content: start;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
   max-height: calc(100dvh - 32px);
   overflow: auto;
   overscroll-behavior: contain;

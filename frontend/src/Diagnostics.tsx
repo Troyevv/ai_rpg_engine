@@ -4,24 +4,49 @@ import type {ReactNode} from 'react';
 import {SectionTabs} from "./components/ui/section-tabs";
 import {useEffect,useState} from "react";
 import {toast} from "sonner";
-import {api} from "./api";
+import {api,download} from "./api";
+import {diagnosticFilename} from "./diagnosticFilename";
 import {Button} from "./components/ui/button";
 import {Dialog,DialogContent,DialogHeader,DialogTitle,DialogDescription} from "./components/ui/dialog";
 import {Markdown} from "./Markdown";
 import {Timing,stages} from './Timing';
+interface SelectionMetadata {
+ pacing?:Record<string,unknown>;
+}
+interface EntitySelection extends SelectionMetadata {
+ mode:string;
+ characters:Record<string,number>;
+ character_total:number;
+ character_included?:Record<string,number>;
+ knowledge?:Record<string,number>;
+ semantic?:Record<string,unknown>;
+ entities?:{entity_type:string;entity_id:string;semantic_similarity:number|null;selection_reasons:string[];selected:boolean;included:boolean}[];
+ sections:Record<string,{selected:number;included?:number;total:number}>;
+ narrative_continuity:number;
+ previous_player_inputs:number;
+ target_context_budget:number;
+ hard_context_limit:number;
+ target_exceeded:boolean;
+}
 export interface RequestRecord {
  id:string; job_id:string; stage:string; provider:string; model:string; thinking:string; status:string; created_at:string;
- input_tokens:number|null; output_tokens:number|null; cached_input_tokens:number|null; cost_usd:string|null;
+ input_tokens:number|null; output_tokens:number|null; reasoning_tokens?:number|null; cached_input_tokens:number|null; cost_usd:string|null;
  response_text?:string|null; duration?:number|null; finish_reason?:string|null; max_tokens?:number|null;
  pricing:{version:string;period?:string}|null;
- diagnostics:{budget_plan?:{reasoning_reserve:number;requested_detail:string|null;effective_detail:string|null;reasons:string[];input_target:number;budget_mode:string;visible_target:number|null;output_allowance:number;safety_margin:number;capabilities:{source?:string};estimate_method:string;policy_version:number};provider_error?:Record<string,unknown>;selection?:{pacing?:Record<string,unknown>;mode:string;characters:Record<string,number>;character_total:number;character_included?:Record<string,number>;knowledge?:Record<string,number>;semantic?:Record<string,unknown>;entities?:{entity_type:string;entity_id:string;semantic_similarity:number|null;selection_reasons:string[];selected:boolean;included:boolean}[];sections:Record<string,{selected:number;included?:number;total:number}>;narrative_continuity:number;previous_player_inputs:number;target_context_budget:number;hard_context_limit:number;target_exceeded:boolean}|null;estimated_tokens:number;overhead_tokens?:number;token_method?:string;parts:{name:string;role:string;estimated_tokens:number;content:string}[]};
+ diagnostics:{provider_attempt?:Record<string,unknown>;budget_plan?:{reasoning_reserve:number;requested_detail:string|null;effective_detail:string|null;reasons:string[];input_target:number;budget_mode:string;visible_target:number|null;output_allowance:number;safety_margin:number;capabilities:{source?:string};estimate_method:string;policy_version:number};provider_error?:Record<string,unknown>;selection?:SelectionMetadata|EntitySelection|null;estimated_tokens:number;overhead_tokens?:number;token_method?:string;parts:{name:string;role:string;estimated_tokens:number;content:string}[]};
  messages:{role:string;content:string}[];
 }
 interface Total {cost_usd:string;unknown_requests:number;input_tokens:number;output_tokens:number;cached_input_tokens:number}
 interface RepairDiagnostic {repair_reason:string;repair_error_type:string;repair_error_code:string;stage:string;section?:string;index?:number;field?:string;entity?:string}
-interface TurnDiagnostic {derivations?:{section:string;index?:number;code?:string;entity:string;origin:string|null;destination:string}[];repairs?:RepairDiagnostic[];id:number;sequence:number;active_variant_id:string;job_id:string|null;timing:Record<string,number>|null;warnings:{action?:string;type?:string;code?:string;section:string;index?:number;field?:string;entity?:string;reason:string}[];requests:RequestRecord[]}
+interface TurnDiagnostic {kind:string;derivations?:{section:string;index?:number;code?:string;entity:string;origin:string|null;destination:string}[];repairs?:RepairDiagnostic[];id:number;sequence:number;active_variant_id:string;job_id:string|null;timing:Record<string,number>|null;warnings:{action?:string;type?:string;code?:string;section:string;index?:number;field?:string;entity?:string;reason:string}[];requests:RequestRecord[]}
 interface Accounting {history_audit?:{section:string;code:string;reason:string}[];session_id:string|null;session:Total;game:Total;world:Total;requests:RequestRecord[];turns:TurnDiagnostic[]}
 const money=(value:string|null)=>value===null?"неизвестно":`$${Number(value).toFixed(6)}`;
+function turnLabel(turn:TurnDiagnostic) {
+ return `#${turn.sequence} · ${turn.timing?.total==null?'нет timing':turn.timing.total.toFixed(1)+' с'}`;
+}
+function requestLabel(request:RequestRecord) {
+ return [request.created_at, stages[request.stage]||request.stage, request.model].join(' · ');
+}
 function RequestTotals({rows}:{rows:RequestRecord[]}){
  const sum=(key:'input_tokens'|'output_tokens'|'cached_input_tokens')=>`${rows.reduce((s,r)=>s+(r[key]??0),0).toLocaleString()}${rows.some(r=>r[key]==null)?' + неизвестно':''}`;
  return <div className="usage-grid">{[['Input',sum('input_tokens')],['Output',sum('output_tokens')],['Cache',sum('cached_input_tokens')],['LLM-вызовов',rows.length],['Стоимость',money(String(rows.reduce((s,r)=>s+Number(r.cost_usd??0),0)))+(rows.some(r=>r.cost_usd==null)?' + неизвестно':'')]].map(([k,v])=><section key={k}><span>{k}</span><strong>{v}</strong></section>)}</div>;
@@ -31,12 +56,13 @@ export function Diagnostics({saveId,workspaceId,jobId,open,onOpenChange,historyT
  const [rows,setRows]=useState<RequestRecord[]>([]);
  const [selected,setSelected]=useState('');
  const [turnId,setTurnId]=useState('');
- const [jobDetails,setJobDetails]=useState<{timing_json?:string|null;warnings:TurnDiagnostic['warnings'];repairs?:RepairDiagnostic[]}|null>(null);
+ const [jobDetails,setJobDetails]=useState<{kind:string;timing_json?:string|null;warnings:TurnDiagnostic['warnings'];repairs?:RepairDiagnostic[]}|null>(null);
  const [tab,setTab]=useState('context');
  const [archive,setArchive]=useState<{id:number;reason:string;payload:string}[]>([]);
  const [busy,setBusy]=useState(false);
+ const [exporting,setExporting]=useState(false);
  const [readVersion,setReadVersion]=useState(0);
- const [communication,setCommunication]=useState<unknown>(null);
+ const [communication,setCommunication]=useState<{job:string;data:unknown}|null>(null);
  const load=async()=>{
   setBusy(true);
   try {
@@ -59,9 +85,54 @@ export function Diagnostics({saveId,workspaceId,jobId,open,onOpenChange,historyT
  const warnings=turn?.warnings||(!turnId?jobDetails?.warnings:[])||[];
  const repairs=turn?.repairs||(!turnId?jobDetails?.repairs:[])||[];
  const request=filtered.find(r=>r.id===selected)||filtered[0];
+ const selection=request?.diagnostics.selection;
+ const entitySelection=selection && 'characters' in selection && 'sections' in selection ? selection : null;
+ const attemptId=request?.job_id || turn?.job_id || jobId;
+ const attemptTurn=attemptId ? turns.find(t=>t.job_id===attemptId) : undefined;
+ const isLta=saveId && attemptId && (attemptTurn?.kind==='long_term' || (jobId===attemptId && jobDetails?.kind==='long_term') ||
+   rows.some(r=>r.job_id===attemptId && r.stage.startsWith('long_term_')));
+ async function exportAttempt() {
+  if (!isLta) return;
+  setExporting(true);
+  try {
+   const response=await fetch(`/api/saves/${saveId}/long-term/diagnostics/${encodeURIComponent(attemptId!)}?full=true`);
+   if (!response.ok) {
+    const error=await response.json();
+    throw new Error(error.detail || 'Не удалось получить диагностику попытки.');
+   }
+   const label=attemptTurn ? `Ход #${attemptTurn.sequence} — ` : '';
+   download(await response.blob(), `${label}Попытка LTA ${attemptId}.json`);
+  } catch(e) { toast.error((e as Error).message); }
+  finally { setExporting(false); }
+ }
+ const phoneJournal=request?.stage.startsWith('remote_') && communication?.job===request.job_id ? communication.data : undefined;
+ async function exportContext() {
+  if (!request) return;
+  const turnName = group==='social'?'Обновления соцсети':group==='all'?'Все запросы прохождения':
+    turn?turnLabel(turn):workspaceId?'Подготовка мира':'Запросы прохождения';
+  const requestName = requestLabel(request);
+  const owner = request.job_id ? turns.find(t=>t.job_id===request.job_id) : undefined;
+  const attempts = request.job_id ? rows.filter(r=>r.job_id===request.job_id).reverse() : [request];
+  setExporting(true);
+  try {
+   const lta = saveId && request.job_id && attempts.some(r=>r.stage.startsWith('long_term_'))
+    ? await api(`/saves/${saveId}/long-term/diagnostics/${encodeURIComponent(request.job_id)}`) : undefined;
+   const exported = {
+    version:1, selection:{turn:turnName, request:requestName}, save_id:saveId, workspace_id:workspaceId,
+    turn:owner?{id:owner.id, sequence:owner.sequence, variant_id:owner.active_variant_id, timing:owner.timing,
+                warnings:owner.warnings, repairs:owner.repairs, derivations:owner.derivations}:null,
+    request, communication:request.messages?.length ? phoneJournal : undefined, history_audit:data?.history_audit, long_term_advance:lta,
+    attempts:attempts.map(r=>({
+     id:r.id, stage:r.stage, model:r.model, status:r.status, max_tokens:r.max_tokens, finish_reason:r.finish_reason,
+     input_tokens:r.input_tokens, output_tokens:r.output_tokens, duration:r.duration})),
+   };
+   download(JSON.stringify(exported,null,2),diagnosticFilename(turnName, requestName),'application/json;charset=utf-8');
+  } catch(e) { toast.error((e as Error).message); }
+  finally { setExporting(false); }
+ }
  useEffect(()=>{
   let live=true;setCommunication(null);
-  if(open&&saveId&&request?.stage.startsWith('remote_'))void api(`/saves/${saveId}/phone/diagnostics/${request.job_id}`).then(v=>{if(live)setCommunication(v)}).catch(()=>{});
+  if(open&&saveId&&request?.stage.startsWith('remote_'))void api(`/saves/${saveId}/phone/diagnostics/${request.job_id}`).then(v=>{if(live)setCommunication({job:request.job_id,data:v})}).catch(()=>{});
   return()=>{live=false};
  },[open,saveId,request?.job_id,request?.stage]);
  return <Dialog open={open} onOpenChange={onOpenChange}><DialogContent className="settings-dialog diagnostics">
@@ -69,7 +140,7 @@ export function Diagnostics({saveId,workspaceId,jobId,open,onOpenChange,historyT
   <SectionTabs className="diagnostic-tabs" label="Раздел диагностики" tablist panelId="diagnostic-panel" value={tab} onChange={setTab} items={[{id:'context',label:'Контекст'},{id:'performance',label:'Производительность'},{id:'cost',label:'Расходы'},...(choiceView?[{id:'choices',label:'Варианты'}]:[]),...(historyTools?[{id:'history',label:'История и восстановление'}]:[])]}/>
   <Button variant="outline" disabled={busy} onClick={()=>void load()}>Обновить</Button>
   {!!data?.history_audit?.length&&<details className="delta-warnings"><summary>Аудит истории · ⚠ {data.history_audit.length}</summary><p>Исторические сведения неполны. Текущее состояние и сохранённые знания не отменены.</p>{data.history_audit.map((w,i)=><p key={i}><code>{w.section} · {w.code}</code><br/>{w.reason}</p>)}</details>}
-  {tab!=='choices'&&turns.length>0&&<label>Ход<Choice aria-label="Ход диагностики" value={group || turn?.active_variant_id || ''} onValueChange={selectedValue => {setTurnId(selectedValue);setSelected('')}}><option value="all">Все запросы прохождения</option>{refreshes.length>0&&<option value="social">Обновления соцсети</option>}{turns.map(t=><option key={t.active_variant_id} value={t.active_variant_id}>#{t.sequence} · {t.timing?.total==null?'нет timing':t.timing.total.toFixed(1)+' с'}</option>)}</Choice></label>}
+  {tab!=='choices'&&turns.length>0&&<label>Ход<Choice aria-label="Ход диагностики" value={group || turn?.active_variant_id || ''} onValueChange={selectedValue => {setTurnId(selectedValue);setSelected('')}}><option value="all">Все запросы прохождения</option>{refreshes.length>0&&<option value="social">Обновления соцсети</option>}{turns.map(t=><option key={t.active_variant_id} value={t.active_variant_id}>{turnLabel(t)}</option>)}</Choice></label>}
   <div role="tabpanel" id="diagnostic-panel" aria-labelledby={`diagnostic-panel-tab-${tab}`}>
   {tab==='choices'&&saveId&&choiceView&&<ChoiceDiagnostics saveId={saveId} view={choiceView} refresh={readVersion}/>}
   {tab==='history'&&historyTools}
@@ -92,26 +163,32 @@ export function Diagnostics({saveId,workspaceId,jobId,open,onOpenChange,historyT
    <details><summary>Расходы отдельных LLM requests</summary>{filtered.map(r=><div key={r.id}><p>{stages[r.stage]||r.stage} · {r.model} · {money(r.cost_usd)}</p><small>Input {r.input_tokens??'—'} · Output {r.output_tokens??'—'} · Cache {r.cached_input_tokens??'—'}</small></div>)}</details>
   </>}
   {tab==='context'&&<>
-   <label>Запрос<Choice aria-label="Запрос диагностики" value={request?.id||''} onValueChange={selectedValue => setSelected(selectedValue)}>{filtered.map(r=><option key={r.id} value={r.id}>{r.created_at} · {stages[r.stage]||r.stage} · {r.model}</option>)}</Choice></label>
+   <label>Запрос<Choice aria-label="Запрос диагностики" value={request?.id||''} onValueChange={selectedValue => setSelected(selectedValue)}>{filtered.map(r=><option key={r.id} value={r.id}>{requestLabel(r)}</option>)}</Choice></label>
+   {isLta&&<Button variant="outline" disabled={exporting||busy} onClick={()=>void exportAttempt()}>Скачать всю попытку LTA</Button>}
    {!request&&<p className="muted">Запросов пока нет. У старых ходов usage и точный контекст не восстанавливаются задним числом.</p>}
    {request&&<>
+    <Button variant="outline" disabled={exporting||busy} onClick={()=>void exportContext()}>Скачать диагностику</Button>
     <p>{stages[request.stage]||request.stage} · {request.provider} / {request.model} · {request.status}</p>
     <RequestTotals rows={[request]}/>
     {request.diagnostics.budget_plan && <p className="muted small">Бюджет · {request.diagnostics.budget_plan.budget_mode==='auto'?'автоматический':'ручной'} · {request.diagnostics.budget_plan.capabilities.source} · {request.diagnostics.budget_plan.estimate_method} · резерв {request.diagnostics.budget_plan.safety_margin} · Thinking {request.diagnostics.budget_plan.reasoning_reserve}{request.diagnostics.budget_plan.visible_target ? ` · ориентир прозы ≈${request.diagnostics.budget_plan.visible_target}` : ''} · {request.diagnostics.budget_plan.reasons.join(', ')}</p>}
-    <p className="muted small">Контекст: ≈{request.diagnostics.estimated_tokens} токенов · max_tokens: {request.max_tokens??'—'} · Finish: {request.finish_reason??'—'} · Время: {request.duration==null?'—':request.duration.toFixed(1)+' с'} · Thinking: {request.thinking}</p>
+    <p className="muted small">Контекст: ≈{request.diagnostics.estimated_tokens} токенов · max_tokens: {request.max_tokens??'—'} · Finish: {request.finish_reason??'—'} · Время: {request.duration==null?'—':request.duration.toFixed(1)+' с'} · Thinking: {request.thinking}{(request.reasoning_tokens != null || request.thinking !== 'off') && <> · Из выходных токенов на размышления: {request.reasoning_tokens ?? 'нет данных'}</>}</p>
     <p className="muted small">Тариф: {request.pricing?.version||'неизвестен'} {request.pricing?.period||''}. {request.diagnostics.token_method||'Размер контекста оценочный; usage API выше — фактический.'}</p>
-    {request.diagnostics.selection&&<section aria-label="Context Selection"><h4>Context Selection · {request.diagnostics.selection.mode}</h4>
-     <p className="small">Персонажи: выбрано / включено / всего</p><div className="usage-grid">{Object.entries(request.diagnostics.selection.characters).map(([mode,count])=><section key={mode}><span>{mode}</span><strong>{count} / {request.diagnostics.selection!.character_included?.[mode]??count} / {request.diagnostics.selection!.character_total}</strong></section>)}</div>
-     <table><thead><tr><th>Данные</th><th>Выбрано / включено / всего</th></tr></thead><tbody>{Object.entries(request.diagnostics.selection.sections).map(([name,v])=><tr key={name}><td>{name}</td><td>{v.selected} / {v.included??v.selected} / {v.total}</td></tr>)}</tbody></table>
-     {request.diagnostics.selection.knowledge&&<p>Knowledge: {Object.entries(request.diagnostics.selection.knowledge).map(([k,v])=>`${k}: ${v}`).join(' · ')}</p>}
-     {request.diagnostics.selection.semantic&&<details><summary>Semantic retrieval · производительность</summary><pre className="context-content">{JSON.stringify(request.diagnostics.selection.semantic,null,2)}</pre></details>}
-     {request.diagnostics.selection.entities&&<details><summary>Причины выбора сущностей</summary><table><thead><tr><th>Сущность</th><th>Similarity / reasons</th><th>Выбрано / включено</th></tr></thead><tbody>{request.diagnostics.selection.entities.map(e=><tr key={`${e.entity_type}:${e.entity_id}`}><td>{e.entity_type}: {e.entity_id}</td><td>{e.semantic_similarity?.toFixed(3)??'—'} · {e.selection_reasons.join(', ')}</td><td>{e.selected?'да':'нет'} / {e.included?'да':'нет'}</td></tr>)}</tbody></table></details>}
-     <p>Narrative continuity: {request.diagnostics.selection.narrative_continuity} · Previous player inputs: {request.diagnostics.selection.previous_player_inputs}</p>
-     <p>Мягкая цель: {request.diagnostics.selection.target_context_budget} · Предел входа: {request.diagnostics.selection.hard_context_limit}{request.diagnostics.selection.target_exceeded?' · Цель превышена для сохранения сцены':''}</p>
+    {entitySelection&&<section aria-label="Context Selection"><h4>Context Selection · {entitySelection.mode}</h4>
+     <p className="small">Персонажи: выбрано / включено / всего</p><div className="usage-grid">{Object.entries(entitySelection.characters).map(([mode,count])=><section key={mode}><span>{mode}</span><strong>{count} / {entitySelection.character_included?.[mode]??count} / {entitySelection.character_total}</strong></section>)}</div>
+     <table><thead><tr><th>Данные</th><th>Выбрано / включено / всего</th></tr></thead><tbody>{Object.entries(entitySelection.sections).map(([name,v])=><tr key={name}><td>{name}</td><td>{v.selected} / {v.included??v.selected} / {v.total}</td></tr>)}</tbody></table>
+     {entitySelection.knowledge&&<p>Knowledge: {Object.entries(entitySelection.knowledge).map(([k,v])=>`${k}: ${v}`).join(' · ')}</p>}
+     {entitySelection.semantic&&<details><summary>Semantic retrieval · производительность</summary><pre className="context-content">{JSON.stringify(entitySelection.semantic,null,2)}</pre></details>}
+     {entitySelection.entities&&<details><summary>Причины выбора сущностей</summary><table><thead><tr><th>Сущность</th><th>Similarity / reasons</th><th>Выбрано / включено</th></tr></thead><tbody>{entitySelection.entities.map(e=><tr key={`${e.entity_type}:${e.entity_id}`}><td>{e.entity_type}: {e.entity_id}</td><td>{e.semantic_similarity?.toFixed(3)??'—'} · {e.selection_reasons.join(', ')}</td><td>{e.selected?'да':'нет'} / {e.included?'да':'нет'}</td></tr>)}</tbody></table></details>}
+     <p>Narrative continuity: {entitySelection.narrative_continuity} · Previous player inputs: {entitySelection.previous_player_inputs}</p>
+     <p>Мягкая цель: {entitySelection.target_context_budget} · Предел входа: {entitySelection.hard_context_limit}{entitySelection.target_exceeded?' · Цель превышена для сохранения сцены':''}</p>
     </section>}
-    {request.diagnostics.selection?.pacing&&<details><summary>Решения политики истории</summary><pre className="context-content">{JSON.stringify(request.diagnostics.selection.pacing,null,2)}</pre></details>}
+    {selection?.pacing&&<details><summary>Решения политики истории</summary><pre className="context-content">{JSON.stringify(selection.pacing,null,2)}</pre></details>}
+    {request.diagnostics.provider_attempt&&request.stage.startsWith('long_term_')&&<details><summary>Диагностика запроса к модели</summary><pre className="context-content">{JSON.stringify({
+      stage:request.stage, model:request.model, max_tokens:request.max_tokens, finish_reason:request.finish_reason,
+      input_tokens:request.input_tokens, output_tokens:request.output_tokens, budget_plan:request.diagnostics.budget_plan,
+      provider_attempt:request.diagnostics.provider_attempt},null,2)}</pre></details>}
     {request.diagnostics.provider_error&&<details open><summary>Ответ API · безопасная диагностика</summary><pre className="context-content">{JSON.stringify(request.diagnostics.provider_error,null,2)}</pre></details>}
-    {communication!=null&&<details><summary>Обработка связи · журнал восстановления</summary><pre className="context-content">{JSON.stringify(communication,null,2)}</pre></details>}
+    {phoneJournal!=null&&<details><summary>Обработка связи · журнал восстановления</summary><pre className="context-content">{JSON.stringify(phoneJournal,null,2)}</pre></details>}
     {request.response_text!=null&&<details><summary>Фактический ответ модели</summary><pre className="context-content">{request.response_text}</pre></details>}
     {request.messages.map((m,i)=><details key={i}><summary>{i+1}. {request.diagnostics.parts?.[i]?.name||m.role} · ≈{request.diagnostics.parts?.[i]?.estimated_tokens??'—'} токенов</summary><pre className="context-content">{m.content}</pre></details>)}
    </>}

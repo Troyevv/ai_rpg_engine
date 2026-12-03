@@ -1,4 +1,5 @@
 import {expect, test} from '@playwright/test';
+import {submitTurn} from './turn-job';
 import {defaults} from '../src/types';
 
 for (const scenario of ['knowledge', 'family', 'phone', 'crisis', 'retry', 'live-knowledge', 'live-family', 'live-phone', 'live-crisis', 'live-social']) {
@@ -22,10 +23,10 @@ for (const scenario of ['knowledge', 'family', 'phone', 'crisis', 'retry', 'live
     await page.goto('/');
     const input = page.getByLabel('Своё действие или реплика');
     await input.fill(selection.action);
-    await page.getByRole('button', {name: 'Отправить действие', exact: true}).click();
     const refused = base === 'crisis' || base === 'retry';
-    await expect.poll(async () => (await view()).job?.status).toBe(refused ? 'error' : 'saved');
+    const jobId = await submitTurn(page, path, refused ? 'error' : 'saved');
     const after = await view();
+    expect(after.job.id).toBe(jobId);
     const accounting = async () => (await (await request.get(path + '/accounting')).json()).requests;
     const spent = await accounting();
     // #250/#251: optional audit and duplicate Movement sources buy no repair.
@@ -57,7 +58,18 @@ for (const scenario of ['knowledge', 'family', 'phone', 'crisis', 'retry', 'live
       expect((await view()).turns).toHaveLength(before.turns.length + 1);
     } else {
       expect(after.turns).toHaveLength(before.turns.length + 1);
-      expect((await view()).turns).toEqual(after.turns);
+      const reloadedTurns = (await view()).turns;
+      expect(reloadedTurns).toHaveLength(after.turns.length);
+      expect(reloadedTurns.slice(0, -1)).toEqual(after.turns.slice(0, -1));
+
+      // The worker finalizes wall time after committing the saved turn and variant.
+      const {timing, timing_json, ...turn} = after.turns.at(-1);
+      const {timing: finalTiming, timing_json: finalJson, ...reloadedTurn} = reloadedTurns.at(-1);
+      expect(reloadedTurn).toEqual(turn);
+      expect(JSON.parse(timing_json)).toEqual(timing);
+      expect(JSON.parse(finalJson)).toEqual(finalTiming);
+      expect(finalTiming.total).toBeGreaterThanOrEqual(timing.total);
+      expect(finalTiming).toEqual({...timing, total: finalTiming.total});
     }
   });
 }

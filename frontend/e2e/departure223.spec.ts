@@ -1,4 +1,5 @@
 import {expect, test} from '@playwright/test';
+import {submitTurn} from './turn-job';
 import {defaults} from '../src/types';
 
 test('Phone #223: future plan plus departure saves unknown location and survives reload', async ({page, request}) => {
@@ -16,9 +17,9 @@ test('Phone #223: future plan plus departure saves unknown location and survives
   }, {selection, profile});
   await page.goto('/');
   await page.getByLabel('Своё действие или реплика').fill('Я остаюсь на месте, занимаюсь своими фотографиями и даю другим возможность связаться со мной.');
-  await page.getByRole('button', {name: 'Отправить действие', exact: true}).click();
-  await expect.poll(async () => (await view()).job?.status).toBe('saved');
+  const jobId = await submitTurn(page, path, 'saved');
   const saved = await view();
+  expect(saved.job.id).toBe(jobId);
   expect(saved.turns).toHaveLength(before.turns.length + 1);
   expect(saved.state.scene_meta.present_ids).not.toContain('qa_timur');
   const canonical = async () => (await (await request.get(path + '/author-state')).json()).snapshot.world_state;

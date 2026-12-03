@@ -64,7 +64,7 @@ def contract_id(messages):
     return 'legacy' if messages else None
 
 
-def _complete_metadata(remainder):
+def _complete_metadata(remainder, chapter=False):
     """Recover only fully decoded values after a complete scene string."""
     frame = {}
     rest = remainder.lstrip()
@@ -105,7 +105,7 @@ def _complete_metadata(remainder):
                 rest = rest[1:].lstrip()
             else:
                 value, end = _DECODER.raw_decode(rest)
-                if key == 'ending':
+                if key == 'ending' or (chapter and key == 'chapter_title'):
                     frame[key] = value
                 rest = rest[end:].lstrip()
     except ValueError:
@@ -143,7 +143,7 @@ def _json_delimiters(text):
     return ''.join(out)
 
 
-def read(text, *, complete):
+def read(text, *, complete, chapter=False):
     """None means a recorded plain-text provider reply. Never stream JSON scaffolding."""
     # Some providers wrap the requested scene object in a Markdown code block.
     # Reserve the opening line while streaming. Keep other fenced prose verbatim.
@@ -170,14 +170,15 @@ def read(text, *, complete):
         except ValueError:
             obj = None
         if isinstance(obj, dict) and isinstance(obj.get('scene'), str):
-            return obj['scene'], {k:obj[k] for k in ('ending','actions') if k in obj}
+            fields = ('ending', 'actions', 'chapter_title') if chapter else ('ending', 'actions')
+            return obj['scene'], {k:obj[k] for k in fields if k in obj}
     match = _START.match(text)
     if match:
         start = match.end()-1
         try:
             prose, end = _DECODER.raw_decode(text, start)
             if complete:
-                return prose, _complete_metadata(text[end:])
+                return prose, _complete_metadata(text[end:], chapter)
         except ValueError:
             # While streaming only the terminal escape may be incomplete.
             prefix = text[start:]
@@ -196,11 +197,11 @@ def read(text, *, complete):
     return None
 
 
-def recorded_reply(text, messages):
+def recorded_reply(text, messages, *, chapter=False):
     """Keep the contract with its authored frame through recovery and later publication."""
     if not requested(messages):
         return None
-    decoded = read(text, complete=True)
+    decoded = read(text, complete=True, chapter=chapter)
     if decoded and explicit_speech(messages):
         decoded[1]['_explicit_speech'] = True
     return decoded

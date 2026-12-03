@@ -90,7 +90,13 @@ class RuntimeStorage:
                 config['_context_selection'] = selection
                 db.execute('UPDATE game_jobs SET config_json=? WHERE id=?', (dump(config), job_id))
 
-    def save_lta_checkpoint(self, job, snapshot, report, frames, *, period_changes=None, final=None):
+    def save_lta_progress(self, job, public):
+        with self.connect() as db:
+            db.execute("""UPDATE game_jobs SET config_json=json_set(config_json,'$._lta_progress',json(?))
+                          WHERE id=? AND attempt_epoch=? AND status IN ('generating','extracting','validating')""",
+                       (dump(public), job['id'], job['attempt_epoch']))
+
+    def save_lta_checkpoint(self, job, snapshot, report, frames, *, period_changes=None, final=None, public_progress=None):
         """Keep staged History off the save lineage until commit_job publishes the variant."""
         from backend.runtime_v3.repository import append_history
         with self.connect() as db:
@@ -105,6 +111,9 @@ class RuntimeStorage:
                 (dump(saved), job['id'], job['attempt_epoch']))
             if not updated.rowcount:
                 raise ValueError('Попытка перехода остановлена или сейв изменился.')
+            if public_progress is not None:
+                db.execute("UPDATE game_jobs SET config_json=json_set(config_json,'$._lta_progress',json(?)) WHERE id=?",
+                           (dump(public_progress), job['id']))
 
     def save_lta_context(self, job, frames, before):
         with self.connect() as db:
@@ -154,15 +163,24 @@ class RuntimeStorage:
               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''', (rid, job_id, job['save_id'] if job else save_id, workspace,
               job['session_id'] if job else None, stage, config.get('provider','local'), config['model'], config.get('thinking','off'),
               dump(messages), dump(diagnostics), dump(config), dump(price_snapshot(config, datetime.now(timezone.utc)))))
+            if stage.startswith('long_term_'):
+                db.execute("""UPDATE game_jobs SET config_json=json_set(config_json,'$._lta_progress.calls',
+                              (SELECT count(*) FROM llm_requests WHERE job_id=?))
+                              WHERE id=? AND json_type(config_json,'$._lta_progress')='object' AND attempt_epoch=?""",
+                           (job_id, job_id, diagnostics['provider_attempt']['attempt_epoch']))
         return rid
 
     def record_extraction_candidate(self, request_id, audit):
         """Attach compiler output to its exact existing request, never latest job."""
         if request_id is None:
             raise ValueError('Нет исходного запроса для кандидата Extraction.')
+        path = '$.extraction_candidate'
+        if audit.get('kind') == 'lta_episode_validation':
+            # One request can cover several episodes. Checkpoint replay replaces the same result.
+            path = '$.episode_validations.' + audit['episode_id']
         with self.connect() as db:
-            db.execute("UPDATE llm_requests SET diagnostics_json=json_set(diagnostics_json,'$.extraction_candidate',json(?)) WHERE id=?",
-                       (dump(audit), request_id))
+            db.execute("UPDATE llm_requests SET diagnostics_json=json_set(diagnostics_json,?,json(?)) WHERE id=?",
+                       (path, dump(audit), request_id))
 
     def record_provider_attempt(self, rid, attempt):
         with self.connect() as db:
@@ -187,7 +205,9 @@ class RuntimeStorage:
     def request_log(self, save_id=None, workspace_id=None, job_id=None):
         field, value = ('save_id', save_id) if save_id is not None else ('workspace_id', workspace_id) if workspace_id else ('job_id', job_id)
         with self.connect() as db:
-            rows = [dict(r) for r in db.execute(f'SELECT * FROM llm_requests WHERE {field}=? ORDER BY rowid DESC', (value,))]
+            rows = [dict(r) for r in db.execute(f'''SELECT *, json_extract(usage_json,
+                  '$.completion_tokens_details.reasoning_tokens') AS reasoning_tokens
+                FROM llm_requests WHERE {field}=? ORDER BY rowid DESC''', (value,))]
         for r in rows:
             r['diagnostics'] = json.loads(r.pop('diagnostics_json'))
             r['messages'] = json.loads(r.pop('context_json'))
@@ -219,7 +239,7 @@ class RuntimeStorage:
         by_job={}
         for request in requests:by_job.setdefault(request['job_id'],[]).append(request)
         with self.connect() as db:
-            turns=[dict(r) for r in db.execute("""SELECT t.id,t.sequence,t.active_variant_id,t.timing_json,t.changes_json,
+            turns=[dict(r) for r in db.execute("""SELECT t.id,t.kind,t.sequence,t.active_variant_id,t.timing_json,t.changes_json,
                 v.job_id,j.warnings_json,j.repair_diagnostics_json FROM turns t
                 LEFT JOIN response_variants v ON v.id=t.active_variant_id
                 LEFT JOIN game_jobs j ON j.id=v.job_id

@@ -200,7 +200,7 @@ def resolve_consequences(payload, before, narrative, turn_id, suggestions, resol
                 else:
                     warning = dict(section=section, code=exc.code, action='skip_group',
                                    records=[dict(section=s, key=k) for s,k,_ in group])
-                    if version >= 11 and exc.code == 'residence_transition_invalid':
+                    if version >= 11:
                         warning['reason'] = str(exc)
                     warnings.append(warning)
         result.warnings.extend(warnings)

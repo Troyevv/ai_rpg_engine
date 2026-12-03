@@ -204,10 +204,11 @@ def test_semantic_regeneration_selects_its_own_receipts(tmp_path, monkeypatch):
     label = 'Практика в музее'
     def provider(**kwargs):
         if attempt()['stage'] == 'long_term_extraction':
-            yield json.dumps(dict(hero_agency=ASSESSMENT, role_changes=[dict(
-                actor_id='qa_kirill', title=label, kind='education', perceived_by=['qa_kirill'])]))
+            delta = dict(hero_agency=ASSESSMENT, role_changes=[dict(
+                actor_id='qa_kirill', title=label, kind='education', perceived_by=['qa_kirill'])])
+            yield json.dumps(dict(coverage='interval',episodes=[dict(episode=1,delta=delta)]))
         else:
-            yield label
+            yield json.dumps(dict(plan=[dict(line=label)],episodes=[dict(day=1,actor_ids=['qa_kirill'],text=label)]))
     monkeypatch.setattr(engine, 'chat_stream', provider)
     def commit(kind):
         jid = repo.begin_job(sid, '', kind, dict(GAME, long_term_advance=dict(amount=5, unit='years',
@@ -221,10 +222,12 @@ def test_semantic_regeneration_selects_its_own_receipts(tmp_path, monkeypatch):
     alternative, second = commit('regenerate')
     assert 'Практика в музее' in str(first) and label not in str(first)
     assert label in str(second) and 'Практика в музее' not in str(second)
+    assert repo.get_snapshot(sid)['last_long_term_advance']['story_plan'][0]['line'] == label
     with pytest.raises(LookupError):
         advance_chronicle.read(repo, sid, original['id'], original['active_variant_id'])
     repo.select_variant(sid, original['id'], original['active_variant_id'], repo.get_save(sid)['revision'])
     assert advance_chronicle.read(repo, sid, original['id'], original['active_variant_id']) == first
+    assert repo.get_snapshot(sid)['last_long_term_advance']['story_plan'][0]['line'] == 'Практика в музее'
     with pytest.raises(LookupError):
         advance_chronicle.read(repo, sid, alternative['id'], alternative['active_variant_id'])
 

@@ -135,8 +135,69 @@ def test_custom_calendar_resume_never_recalculates_original_goal():
 def quiet_provider(**kwargs):
     from backend.services.provider_attempt import identity
     stage = identity()['stage']
-    yield {'long_term_narrative': 'Тихий период.', 'social_activity': '{"actions":[]}',
-           'long_term_arrival': '{"scene":"Тихое утро.","actions":[]}'}.get(stage, '{}')
+    if stage == 'long_term_arrival_check':
+        yield json.dumps(dict(location_id=None,present_ids=[],time_consistent=True,contradiction=False))
+        return
+    yield {'long_term_narrative': json.dumps(dict(plan=[], episodes=[], quiet_reason='Мастерская продолжала обычную работу.')),
+           'long_term_extraction': json.dumps(dict(coverage='quiet',episodes=[])), 'social_activity': '{"actions":[]}',
+           'long_term_arrival': json.dumps(dict(scene='Тихое утро.', actions=[dict(text=f'Осмотреть предмет {n}', speech=None) for n in range(6)]))}.get(stage, '{}')
+
+
+def _run_until_process_loss(db_path, job_id):
+    import os
+    from unittest.mock import patch
+    import engine
+    from backend.repositories.runtime import RuntimeStorage
+
+    persist = RuntimeStorage.save_lta_checkpoint
+
+    def lose_worker(storage, *args, **kwargs):
+        persist(storage, *args, **kwargs)
+        if kwargs.get('period_changes') is not None:
+            os._exit(23)  # No exception handler or shutdown hook gets to run.
+
+    with patch.object(engine, 'chat_stream', quiet_provider), patch.object(RuntimeStorage, 'save_lta_checkpoint', lose_worker):
+        engine.run_job(db_path, job_id, engine.Worker())
+
+
+@pytest.mark.extraction_current
+def test_server_startup_recovers_after_abrupt_worker_exit(tmp_path, monkeypatch):
+    import multiprocessing
+    import engine
+    from fastapi.testclient import TestClient
+    from backend.api.app import create_app
+    from backend.repositories.preparation import Repository
+    from devtools.narrative_test_world import load_fixture
+
+    path = tmp_path / 'restart.sqlite'
+    repo = Repository(path)
+    sid = load_fixture(repo, 'long-term')['save']
+    req = dict(amount=5, unit='years', max_llm_calls=4)
+    jid = repo.begin_job(sid, '', 'long_term', dict(CONFIG, long_term_advance=req))
+    process = multiprocessing.get_context('spawn').Process(target=_run_until_process_loss, args=(path, jid))
+    process.start()
+    try:
+        process.join(45)
+        assert process.exitcode == 23
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+
+    previous = json.loads(repo.get_job(jid)['lta_checkpoint_json'])['report']['periods']
+    assert len(previous) == 1
+    monkeypatch.setattr(engine, 'chat_stream', quiet_provider)
+    app = create_app(path)
+    with TestClient(app):
+        recovered = app.state.repository
+        assert recovered.get_job(jid)['status'] == 'stopped'
+        recovered.retry_job(jid)
+        engine.run_job(path, jid, engine.Worker(epoch=1))
+        assert recovered.get_job(jid)['status'] == 'saved'
+        report = recovered.get_snapshot(sid)['last_long_term_advance']
+        assert report['periods'][:1] == previous
+        assert len(report['periods']) == len({p['id'] for p in report['periods']}) == 2
+        assert report['llm_calls'] == len(recovered.request_log(job_id=jid)) == 4
 
 
 @pytest.mark.extraction_current
@@ -282,7 +343,8 @@ def test_fateful_cannot_authorize_death_and_keeps_independent_work():
 
 
 @pytest.mark.extraction_current
-def test_cancel_after_private_checkpoint_fences_stale_worker(tmp_path, monkeypatch):
+@pytest.mark.parametrize('after_period', [False, True])
+def test_cancel_after_private_checkpoint_fences_stale_worker(tmp_path, monkeypatch, after_period):
     import engine
     from backend.repositories.preparation import Repository
     from backend.repositories.runtime import RuntimeStorage
@@ -296,6 +358,8 @@ def test_cancel_after_private_checkpoint_fences_stale_worker(tmp_path, monkeypat
     persist = RuntimeStorage.save_lta_checkpoint
     def stop(self, job, snapshot, report, frames, **kwargs):
         persist(self, job, snapshot, report, frames, **kwargs)
+        if after_period and kwargs.get('period_changes') is None:
+            return
         handle.cancelled.set()
         self.job_progress(jid, 'stopped')
     monkeypatch.setattr(RuntimeStorage,'save_lta_checkpoint',stop)
@@ -303,7 +367,9 @@ def test_cancel_after_private_checkpoint_fences_stale_worker(tmp_path, monkeypat
     job = repo.get_job(jid)
     assert job['status']=='stopped' and repo.get_snapshot(sid)==before
     saved = json.loads(job['lta_checkpoint_json'])
-    assert len(saved['report']['periods'])==1
+    assert len(saved['report']['periods']) == int(after_period)
+    if not after_period:
+        assert saved['report']['interval_draft']['narrative']['quiet_reason']
     with repo.connect() as db:
         count = db.execute('SELECT COUNT(*) FROM world_history_v3').fetchone()[0]
         db.execute('UPDATE saves SET revision=revision+1 WHERE id=?',(sid,))
@@ -352,10 +418,17 @@ def test_phone_and_failed_arrival_share_budget_and_resume_only_arrival(tmp_path,
     assert repo.get_job(finish)['status']=='saved',repo.get_job(finish)['error']
     final = repo.get_snapshot(sid)['last_long_term_advance']
     assert final['execution_id']==report['execution_id'] and final['periods']==[]
-    assert final['actual_target']==report['requested_target'] and not final['resumable']
-    assert final['estimated_calls']==1
+    assert final['actual_target']==report['requested_target'] and final['resumable']
+    assert final['estimated_calls']==2 and final['arrival_draft']
     assert final['previous_calls']==len(stages) and final['llm_calls']==1
     assert [r['stage'] for r in repo.request_log(job_id=finish)]==['long_term_arrival']
+    continuation = repo.get_save(sid)['state']['last_long_term_advance']['continuation']
+    verify = repo.begin_job(sid,'','long_term',dict(CONFIG,long_term_advance=dict(continuation,max_llm_calls=1)))
+    engine.run_job(repo.path, verify, engine.Worker())
+    assert [r['stage'] for r in repo.request_log(job_id=verify)]==['long_term_arrival_check']
+    final = repo.get_snapshot(sid)['last_long_term_advance']
+    assert not final['resumable'] and not final['pending_stages']
+
 
 @pytest.mark.extraction_current
 def test_zero_budget_retry_with_paid_provider_requires_no_credentials(tmp_path, monkeypatch):
@@ -373,3 +446,48 @@ def test_zero_budget_retry_with_paid_provider_requires_no_credentials(tmp_path, 
     engine.retry(repo, jid, config)
     engine.run_job(repo.path, jid, engine.Worker(epoch=1))
     assert repo.get_job(jid)['status']=='saved' and repo.request_log(job_id=jid)==[]
+
+
+@pytest.mark.extraction_current
+def test_auto_five_year_advance_finishes_after_midnight_boundary_and_extra_extraction(tmp_path, monkeypatch):
+    import engine
+    from backend.repositories.preparation import Repository
+    from backend.runtime_v3.models import ScheduledEvent
+    from backend.services.provider_attempt import identity
+    from devtools.narrative_test_world import load_fixture
+
+    repo = Repository(tmp_path / 'auto-interval.sqlite')
+    sid = load_fixture(repo, 'long-term')['save']
+    snapshot = repo.get_snapshot(sid)
+    state = snapshot['world_state']
+    start = state['meta']['world_time'] = 1205
+    state['meta']['calendar'].update(start_date='2026-07-10', start_minute=start)
+    target = target_minute(state, 5, 'years')
+    midnight = target - 1205
+    state['scheduled_events']['last_day'] = ScheduledEvent(
+        id='last_day', character_ids=['qa_background_000'], description='Срок сдачи проекта',
+        due_minute=midnight, commitment=True).model_dump()
+    with repo.connect() as db:
+        db.execute('UPDATE saves SET state_json=? WHERE id=?', (json.dumps(snapshot), sid))
+
+    stages = []
+    def provider(**kwargs):
+        stage = identity()['stage']
+        stages.append(stage)
+        if stage == 'long_term_extraction' and stages.count(stage) == 1:
+            yield '{"coverage":"unknown"}'
+        elif stage == 'long_term_repair':
+            yield '{"coverage":"quiet","episodes":[]}'
+        else:
+            yield from quiet_provider(**kwargs)
+    monkeypatch.setattr(engine, 'chat_stream', provider)
+    jid = repo.begin_job(sid, '', 'long_term', dict(CONFIG, long_term_advance=dict(amount=5, unit='years')))
+    engine.run_job(repo.path, jid, engine.Worker())
+    assert repo.get_job(jid)['status'] == 'saved', repo.get_job(jid)['error']
+    report = repo.get_snapshot(sid)['last_long_term_advance']
+    assert report['periods'][-2]['end'] == midnight
+    assert (report['periods'][-1]['start'], report['actual_target']) == (midnight, target)
+    assert report['chapter'] and not report['resumable']
+    assert stages[-2:] == ['long_term_arrival', 'long_term_arrival_check']
+    assert stages.count('long_term_repair') == 1
+    assert report['estimated_calls'] < len(stages) == report['llm_calls'] <= report['max_llm_calls'] == 64

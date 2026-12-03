@@ -90,15 +90,16 @@ def prepare(raw, snapshot, candidate_ids, *, full_cards=False):
         names[name] = {stable}
     raw.records["promotions"] = retained
 
-    def replace(value):
-        if isinstance(value, str):
-            return remap.get(value, value)
-        if isinstance(value, list):
-            return [replace(v) for v in value]
-        if isinstance(value, dict):
-            return {k: replace(v) for k, v in value.items()}
-        return value
-
-    raw.records = replace(raw.records)
-    raw.final_scene = replace(raw.final_scene)
+    raw.records = remap_references(raw.records, remap)
+    raw.final_scene = remap_references(raw.final_scene, remap)
     return allowed
+
+
+def remap_references(value, remap):
+    if isinstance(value, str):
+        return remap.get(value, value)
+    if isinstance(value, list):
+        return [remap_references(v, remap) for v in value]
+    if isinstance(value, dict):
+        return {k: remap_references(v, remap) for k, v in value.items()}
+    return value
