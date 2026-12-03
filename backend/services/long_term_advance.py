@@ -446,8 +446,10 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
                         return optional_generate(call)(stage, messages, *args, **kwargs)
                     active_stage = 'long_term_arrival_check'
                     try:
-                        verify(check, after['world_state'], decoded[0], reasoning_reserve=(
-                            config.get('_reasoning_reserve', 0) if config.get('budget_mode') == 'auto' else 0))
+                        check_limit = 512 + config.get('_reasoning_reserve', 0)
+                        if config.get('budget_mode') != 'auto':
+                            check_limit = min(check_limit, config.get('max_tokens', check_limit))
+                        verify(check, after['world_state'], decoded[0], output_limit=check_limit)
                     except ChapterContradiction as exc:
                         report.pop('arrival_draft', None)
                         report['arrival_feedback'] = str(exc)

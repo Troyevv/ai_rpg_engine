@@ -94,6 +94,10 @@ def prepare(config, operation, *, loaded=None, detail='balanced', api_key=None):
         from backend.services.draft_response import MAX_FRAGMENTS
         working.setdefault('_draft_token_budget', 3 * MAX_FRAGMENTS * (32768 + 12000))
 
+    if operation == 'long_term' and config.get('_lta_interval') and auto and thinking != 'off':
+        # Use the same structured-output headroom as world generation for the
+        # combined interval plan/episodes and for the batch of WorldDeltas.
+        working['_interval_reasoning_ratio'] = 2 if thinking == 'low' else 3
     structured_world = operation == 'draft_world' or (operation == 'draft_editor' and config.get('_review_action') in ('fix','recheck'))
     if structured_world and auto and provider == 'deepseek' and thinking != 'off':
         # Structured generation may spend several reasoning tokens per visible
@@ -111,6 +115,8 @@ def prepare(config, operation, *, loaded=None, detail='balanced', api_key=None):
                 or caps.get('max_output') and max(pinned['max_tokens'], pinned['update_tokens']) > caps['max_output']
                 or caps.get('max_input') and not previous.get('max_input') and pinned['context_length'] > caps['max_input']):
             raise BudgetError('Возможности модели изменились. Сохранённый план несовместим. Подтвердите новые лимиты для восстановления.')
+        if '_interval_reasoning_ratio' not in pinned:
+            working.pop('_interval_reasoning_ratio', None)
         if '_world_budget_policy' not in pinned:
             working.pop('_world_budget_policy', None)
             working.pop('_world_reasoning_ratio', None)
@@ -120,7 +126,7 @@ def prepare(config, operation, *, loaded=None, detail='balanced', api_key=None):
 
 def snapshot(config):
     keys = ('_budget_caps', '_visible_target', '_policy_version', '_reasoning_reserve',
-            '_output_target', '_world_budget_policy', '_world_reasoning_ratio', '_detail', 'context_length', 'max_tokens', 'update_tokens')
+            '_output_target', '_interval_reasoning_ratio', '_world_budget_policy', '_world_reasoning_ratio', '_detail', 'context_length', 'max_tokens', 'update_tokens')
     return {key: config[key] for key in keys if key in config}
 
 
@@ -144,6 +150,17 @@ def extraction_output(config, scene_size):
     return min(target, config['_budget_caps'].get('max_output') or target, config['context_length'] - MARGIN)
 
 
+def interval_total(config, visible):
+    ratio = config.get('_interval_reasoning_ratio', 0)
+    target = visible * (1 + ratio) if ratio else visible + config['_reasoning_reserve']
+    return min(target, config['_budget_caps'].get('max_output') or target, config['context_length'] - MARGIN)
+
+
+def interval_visible(config, total):
+    ratio = config.get('_interval_reasoning_ratio', 0)
+    return total // (1 + ratio) if ratio else max(0, total - config.get('_reasoning_reserve', 0))
+
+
 def interval_output(config, minutes, threads, wishes):
     """Budget JSON plan/targets separately from dated prose. Weights allocate space, never events."""
     if config.get('budget_mode') != 'auto':
@@ -152,22 +169,24 @@ def interval_output(config, minutes, threads, wishes):
     days = max(1, ceil(minutes / 1440))
     plan = 512 + 192 * min(threads, 16) + 256 * min(wishes, 12)
     prose = 1024 + 512 * ceil(log2(days + 1))
-    target = plan + prose + config['_reasoning_reserve']
-    return min(target, config['_budget_caps'].get('max_output') or target, config['context_length'] - MARGIN)
+    return interval_total(config, plan + prose)
 
 
 def interval_extraction_output(config, source_size, episode_count):
     if config.get('budget_mode') != 'auto':
         return config.get('update_tokens', 4096)
     # Each independent WorldDelta carries an episode reference, agency and evidence.
-    target = extraction_output(config, source_size) + 256 * episode_count
-    return min(target, config['_budget_caps'].get('max_output') or target, config['context_length'] - MARGIN)
+    return interval_total(config, 4096 + min(source_size, 12000) + 256 * episode_count)
 
 
 def extraction_reserve(config, requested):
     """Keep the structured baseline and reasoning; longer scenes need more room."""
     if config.get('budget_mode') != 'auto':
         return requested
+    if ratio := config.get('_interval_reasoning_ratio'):
+        visible = interval_visible(config, requested)
+        growth = max(0, visible - 4096 - 2048) // 2
+        return min(requested, (4096 + growth) * (1 + ratio))
     baseline = 4096 + config['_reasoning_reserve']
     growth = max(0, requested - baseline - 2048) // 2
     return max(1024, min(requested, baseline + growth))
@@ -203,13 +222,15 @@ def plan_request(config, stage, messages, requested, *, response_format=None, st
     ceiling = requested
     if config.get('budget_mode') == 'manual':
         structured = stage in ('extraction','extraction_repair','world_simulation_delta','world_simulation_repair','long_term_extraction','long_term_repair','communication') or stage.startswith('remote_')
+        if stage == 'social_activity' and config.get('_lta_interval'):
+            structured = True
         ceiling = config['update_tokens' if structured else 'max_tokens']
     output = min(requested, ceiling, caps.get('max_output') or requested, window - consumed - MARGIN)
     minimum = min(requested, 256)
     if stage in ('extraction', 'extraction_repair', 'world_simulation_delta', 'world_simulation_repair', 'long_term_extraction', 'long_term_repair'):
         minimum = extraction_reserve(config, requested) if config.get('budget_mode') == 'auto' else min(requested, 1024)
     elif stage == 'long_term_narrative' and config.get('_lta_interval') and config.get('budget_mode') == 'auto':
-        minimum = min(requested, 1024 + config['_reasoning_reserve'])
+        minimum = min(requested, interval_total(config, 1024))
     elif stage in ('narrative', 'world_simulation', 'long_term_narrative','long_term_arrival') and config.get('budget_mode') in ('auto', 'manual'):
         minimum = config['_visible_target'] + config['_reasoning_reserve']
         if output < minimum:
@@ -225,11 +246,15 @@ def plan_request(config, stage, messages, requested, *, response_format=None, st
     if caps.get('max_output') == output: reasons.append('provider_output_limit')
     if detail and config.get('_output_target',0) > requested: reasons.append('stage_limit')
     visible_target=config.get('_visible_target', DETAILS[detail].visible) if detail else None
-    reserve=config.get('_reasoning_reserve',0) if config.get('thinking') in ('low','high') else 0
+    reserve=min(output, config.get('_reasoning_reserve',0)) if config.get('thinking') in ('low','high') else 0
     if stage == 'long_term_narrative' and config.get('_lta_interval') and config.get('budget_mode') == 'auto':
         detail = None
         visible_target = max(0, output - config['_reasoning_reserve'])
         reasons.append('interval_plan_and_episodes')
+    if config.get('_interval_reasoning_ratio') and stage in ('long_term_narrative','long_term_extraction','long_term_repair'):
+        visible_target = interval_visible(config, output)
+        reserve = output - visible_target
+        reasons.append('interval_reasoning')
     if config.get('_world_budget_policy')==2:
         visible_target=output//(1+config['_world_reasoning_ratio'])
         reserve=output-visible_target
@@ -247,7 +272,8 @@ def preflight_downstream(config, build_projection, stage='extraction', *, expect
     if not config.get('budget_mode'):
         return
     visible = expected_visible if expected_visible is not None else min(config['_visible_target'], config['max_tokens'])
-    reserve = extraction_output(config, visible)
+    reserve = (interval_extraction_output(config, visible, 0) if stage == 'long_term_extraction'
+               else extraction_output(config, visible))
     # Let the existing selector trim optional material before accounting for
     # the future prose. Required scene facts and the completed text remain whole.
     messages = build_projection(extraction_reserve(config, reserve) + visible)

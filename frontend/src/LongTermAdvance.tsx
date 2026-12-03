@@ -12,7 +12,7 @@ import {
   DialogDescription,
 } from "./components/ui/dialog";
 import { SceneClock } from "./SceneClock";
-import type { Save } from "./types";
+import type { ModelConfig, Save } from "./types";
 import "./styles/game-management.css";
 
 const autonomyModes = {
@@ -37,6 +37,7 @@ const restrictions = {
 type Restriction = keyof typeof restrictions;
 
 export type AdvanceRequest = {
+  thinking?: ModelConfig["thinking"] | null;
   autonomy: keyof typeof autonomyModes;
   wish_mode?: "desired" | "authored";
   wishes: string;
@@ -62,6 +63,7 @@ const guidance: Record<AdvanceRequest["event_mode"], string> = {
   fateful: "Крупные жизненные перемены вероятнее, если для них есть основания.",
 };
 type Preview = {
+  thinking_supported: boolean;
   estimated_calls: number;
   revision: number;
   label: string;
@@ -72,18 +74,20 @@ type Preview = {
 export function LongTermAdvance({
   save,
   disabled,
-  contextLength,
+  modelConfig,
   submit,
   open,
   onOpenChange: setOpen,
 }: {
   save: Save;
   disabled: boolean;
-  contextLength: number;
+  modelConfig: ModelConfig;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   submit: (request: AdvanceRequest) => Promise<void>;
 }) {
+  const contextLength = modelConfig.context_length;
+  const [resumeThinking, setResumeThinking] = useState<ModelConfig["thinking"]>();
   const [request, setRequest] = useState<AdvanceRequest>({
     amount: 1,
     unit: "years",
@@ -93,11 +97,11 @@ export function LongTermAdvance({
     autonomy: "player_controlled", wish_mode: "desired", wishes: "", limits: "", forbidden: [],
   });
   const continuation = save.state.last_long_term_advance?.continuation;
-  const [resume, setResume] = useState(!!save.state.last_long_term_advance?.decision_played && !!continuation);
+  const [resume, setResume] = useState(!!continuation && (!save.state.last_long_term_advance?.interruption || !!save.state.last_long_term_advance?.decision_played));
   const continuing = resume && !!continuation;
   const [resumeBudget, setResumeBudget] = useState<number | null>();
   const effective = continuing ? {
-    ...request, ...continuation, autonomy: continuation.autonomy ?? "player_controlled",
+    ...request, ...continuation, thinking: resumeThinking ?? continuation.thinking, autonomy: continuation.autonomy ?? "player_controlled",
     wish_mode: continuation.wish_mode ?? "desired", wishes: continuation.wishes ?? "", limits: continuation.limits ?? "", forbidden: continuation.forbidden ?? [],
     max_llm_calls: resumeBudget === undefined ? continuation.max_llm_calls : resumeBudget,
   } : request;
@@ -112,7 +116,7 @@ export function LongTermAdvance({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const locked = useRef(false);
-  const key = JSON.stringify([save.id, save.revision, effective, contextLength, retry, open]);
+  const key = JSON.stringify([save.id, save.revision, effective, contextLength, modelConfig.provider, modelConfig.model, retry, open]);
   // These bounds mirror the existing API schema, not additional simulation limits.
   const valid =
     Number.isInteger(effective.amount) &&
@@ -126,7 +130,7 @@ export function LongTermAdvance({
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       api<Preview>(
-        `/saves/${save.id}/long-term/preview?context_length=${contextLength}`,
+        `/saves/${save.id}/long-term/preview?context_length=${contextLength}&provider=${modelConfig.provider}&model=${encodeURIComponent(modelConfig.model)}`,
         effective,
         "POST",
         controller.signal,
@@ -144,6 +148,7 @@ export function LongTermAdvance({
     setSubmitError("");
   }, [open, request]);
   const preview = result?.value;
+  const supportsThinking = modelConfig.provider === "deepseek" && preview?.thinking_supported;
   const currentPreview = failure?.key !== key && valid && result?.key === key && result.value.revision === save.revision;
   const error = failure?.key === key ? failure.message : null;
   return (
@@ -192,7 +197,7 @@ export function LongTermAdvance({
             setSubmitting(true);
             setSubmitError("");
             try {
-              await submit(effective);
+              await submit({...effective, thinking: supportsThinking ? effective.thinking ?? "off" : "off"});
               setOpen(false);
             } catch (e) {
               setSubmitError((e as Error).message);
@@ -316,6 +321,19 @@ export function LongTermAdvance({
                 }
               />
             </label>
+            {supportsThinking && <label className="management-field">
+              Thinking длительного перехода
+              <Choice aria-label="Thinking длительного перехода" value={effective.thinking ?? "off"}
+                onValueChange={value => {
+                  const level = value as ModelConfig["thinking"];
+                  if (continuing) setResumeThinking(level);
+                  else setRequest({...request, thinking: level});
+                }}>
+                <option value="off">Off · выключен</option>
+                <option value="low">Low</option><option value="high">High</option>
+              </Choice>
+              <span className="muted">Действует только на этот переход. Размышления и видимый ответ делят один лимит токенов.</span>
+            </label>}
             <details className="advance-details">
               <summary>
                 Подробности симуляции · лимит {effective.max_llm_calls ?? preview?.estimated_calls ?? "авто"}

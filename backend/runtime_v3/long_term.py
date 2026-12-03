@@ -58,6 +58,7 @@ def validate_event_causes(raw, selected_ids):
 
 
 class AdvanceRequest(StrictModel):
+    thinking: Literal["off", "low", "high"] | None = None
     autonomy: Autonomy = "player_controlled"
     wish_mode: Literal["desired", "authored"] = "desired"
     wishes: str = Field(default="", max_length=1000)

@@ -17,7 +17,7 @@ def anchor(state):
                 pov_actor_id=camera.get('pov_actor_id'), time=current_time(state))
 
 
-def verify(generate, state, prose, *, reasoning_reserve=0):
+def verify(generate, state, prose, *, output_limit=512):
     expected = anchor(state)
     location_id = expected['location_id']
     location = state['locations'].get(location_id)
@@ -39,7 +39,7 @@ def verify(generate, state, prose, *, reasoning_reserve=0):
         'Отметь contradiction при противоречии канону, в том числе по описанию обстановки, '
         'неустановленному физическому участнику, перемещению или действиям за игрока.')),
         dict(role='user', content=json.dumps(source, ensure_ascii=False))], {})
-    wire, _ = object_payload(''.join(generate('long_term_arrival_check', messages, 512 + reasoning_reserve, .1,
+    wire, _ = object_payload(''.join(generate('long_term_arrival_check', messages, output_limit, .1,
                                                response_format={'type':'json_object'})))
     cast = wire.get('present_ids')
     same_place = 'location_id' in wire and wire['location_id'] in (None, expected['location_id'])

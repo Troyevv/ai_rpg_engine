@@ -338,3 +338,106 @@ def test_unrecoverable_batch_splits_and_resumes_with_completed_range_intact():
     assert calls == ['author', 'malformed', 1, 2]
     assert report['actual_target'] == report['requested_target']
     assert any(d['code']=='extraction_json_range_split' and (d['first'],d['last'])==(1,2) for d in report['diagnostics'])
+
+
+@pytest.mark.extraction_current
+@pytest.mark.parametrize('level,game_level,multiplier', [('off','high',1),('low','off',3),('high','off',4)])
+def test_lta_thinking_wire_and_combined_budget(tmp_path, monkeypatch, level, game_level, multiplier):
+    import engine
+    from backend.repositories.preparation import Repository
+    from backend.services.provider_attempt import identity
+    from devtools.narrative_test_world import load_fixture
+    from test_sequential_long_term import quiet_provider
+
+    repo = Repository(tmp_path/'thinking.sqlite')
+    sid = load_fixture(repo, 'long-term')['save']
+    config = ModelConfig(model='deepseek-flash',provider='deepseek',budget_mode='auto',thinking=game_level).model_dump()
+    request = dict(amount=2, unit='weeks', max_llm_calls=2)
+    if level != 'off':
+        request['thinking'] = level
+    jid = repo.begin_job(sid,'','long_term',dict(config,long_term_advance=request))
+    sent = {}
+    thinking_tokens = 120 if level != 'off' else 0
+    def text_for(stage):
+        return ''.join(quiet_provider()) if stage != 'long_term_repair' else QUIET_DELTA
+    def chat(**payload):
+        stage = identity()['stage']
+        sent[identity()['request_id']] = payload['max_tokens']
+        assert payload['extra_body']['thinking']['type'] == ('disabled' if level=='off' else 'enabled')
+        assert payload.get('reasoning_effort') == (None if level=='off' else level)
+        assert ('temperature' in payload) == (level=='off')
+        return MockStream([SimpleNamespace(choices=[SimpleNamespace(finish_reason='stop',
+            delta=SimpleNamespace(content=text_for(stage), reasoning_content='PRIVATE_REASONING'))],
+            usage=dict(prompt_tokens=500,completion_tokens=240,completion_tokens_details=dict(reasoning_tokens=thinking_tokens)))])
+    def responses(**payload):
+        stage = identity()['stage']
+        first_extraction = len(sent) == 1
+        sent[identity()['request_id']] = payload['max_output_tokens']
+        assert payload['reasoning']['effort'] == ('none' if level=='off' else level)
+        assert ('temperature' in payload) == (level=='off')
+        body = '{"coverage":"invalid"}' if first_extraction else text_for(stage)
+        return MockStream([dict(type='response.output_text.delta',delta=body),
+            dict(type='response.completed',response=dict(status='completed',
+                 output=[dict(type='reasoning'),dict(type='message',content=[dict(type='output_text',text=body)])],
+                 usage=dict(input_tokens=500,output_tokens=240,output_tokens_details=dict(reasoning_tokens=thinking_tokens))))])
+    client = Mock()
+    client.chat.completions.create.side_effect = chat
+    client.responses.create.side_effect = responses
+    monkeypatch.setattr(llm,'OpenAI',lambda **kw:client)
+    engine.run_job(repo.path,jid,engine.Worker(api_key='offline-test'))
+    assert repo.get_job(jid)['status']=='saved',repo.get_job(jid)['error']
+    partial = repo.get_snapshot(sid)
+    assert partial['last_long_term_advance']['failure']['stage'] == EXTRACT
+    resume = continuation_id(partial, partial['last_long_term_advance'])
+    # An API client can omit the mode on resume. The leading narrator's mode
+    # must not replace the original LTA choice.
+    next_request = dict(amount=2, unit='weeks', max_llm_calls=32, resume_id=resume)
+    resumed = repo.begin_job(sid,'','long_term',dict(config,long_term_advance=next_request))
+    engine.run_job(repo.path,resumed,engine.Worker(api_key='offline-test'))
+    assert repo.get_snapshot(sid)['last_long_term_advance']['chapter']
+    rows = repo.request_log(job_id=jid) + repo.request_log(job_id=resumed)
+    assert {NARRATIVE, EXTRACT, 'long_term_repair','long_term_arrival','long_term_arrival_check'} <= {r['stage'] for r in rows}
+    for row in rows:
+        stage = row['stage']
+        plan = row['diagnostics']['budget_plan']
+        assert row['thinking']==level and sent[row['id']]==plan['output_allowance']==row['max_tokens']
+        assert row['output_tokens']==240 and row['reasoning_tokens']==thinking_tokens
+        assert 'PRIVATE_REASONING' not in row['response_text']
+        if stage in (NARRATIVE,EXTRACT,'long_term_repair') and level != 'off':
+            assert sent[row['id']]==plan['visible_target'] * multiplier
+            assert plan['visible_target'] + plan['reasoning_reserve'] == sent[row['id']]
+    variant = repo.begin_job(sid, '', 'regenerate', config)
+    assert json.loads(repo.get_job(variant)['config_json'])['thinking'] == level
+    assert config['thinking']==game_level
+
+
+def test_manual_lta_thinking_respects_output_ceiling():
+    from backend.services.token_budget import interval_extraction_output
+    cfg = prepare(dict(auto(), thinking='high', budget_mode='manual',context_length=32768,
+                       max_tokens=5000,update_tokens=6000), 'long_term')
+    messages = [dict(role='user',content='JSON')]
+    for stage, limit in [(NARRATIVE, interval_output(cfg, 20160, 2, 1)),
+                         (EXTRACT, interval_extraction_output(cfg, 8000, 3))]:
+        assert plan_request(cfg,stage,messages,limit)['output_allowance'] == (5000 if stage==NARRATIVE else 6000)
+    assert plan_request(cfg, 'social_activity', messages, 5500)['output_allowance'] == 5500
+
+
+def test_thinking_only_length_receipt_counts_reasoning_once(db, monkeypatch):
+    from backend.services.usage import cost
+    repo, _, sid = db
+    config = prepare(dict(auto(), thinking='high'), 'long_term')
+    jid = repo.begin_job(sid, '', 'start', config)
+    limit = interval_output(config, 1440, 0, 0)
+    client = Mock()
+    client.chat.completions.create.return_value = MockStream([SimpleNamespace(
+        choices=[SimpleNamespace(finish_reason='length', delta=SimpleNamespace(content=None,reasoning_content='private'))],
+        usage=dict(prompt_tokens=64,completion_tokens=limit,prompt_cache_hit_tokens=0,
+                   completion_tokens_details=dict(reasoning_tokens=limit)))])
+    monkeypatch.setattr(llm,'OpenAI',lambda **kw:client)
+    with pytest.raises(llm.OutputLimitReached):
+        list(tracked_stream(repo,llm.chat_stream,jid,NARRATIVE,config,[dict(role='user',content='JSON')],
+                            provider='deepseek',model=config['model'],max_tokens=limit,api_key='offline',require_complete=True))
+    row, = repo.request_log(job_id=jid)
+    assert row['finish_reason']=='length' and row['response_text']==''
+    assert row['output_tokens']==row['reasoning_tokens']==row['max_tokens']==limit
+    assert row['cost_usd']==cost(64,limit,0,row['pricing'])

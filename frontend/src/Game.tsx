@@ -397,7 +397,7 @@ export function Game({
       {save&&chronicleTurn&&presentationActive&&<AdvanceChronicle key={`${save.revision}:${chronicleTurn.active_variant_id}`} save={save} turn={chronicleTurn}
         opening={!!chronicle?.opening} consume={()=>{localStorage.removeItem(handoffKey);sessionStorage.removeItem(handoffKey);setChronicle(c=>c?{...c,opening:false}:null)}}
         close={()=>{localStorage.removeItem(handoffKey);sessionStorage.removeItem(handoffKey);setChronicle(null)}} openCharacter={openCharacter}/>}
-      {save&&<> <LongTermAdvance key={`${save.id}:${save.revision}`} contextLength={prefs.game.context_length} open={longTermOpen} onOpenChange={setLongTermOpen} save={save} disabled={busy||turnLocked||!save.turns.length||!!save.state.protagonist_required} submit={async request=>{
+      {save&&<> <LongTermAdvance key={`${save.id}:${save.revision}`} modelConfig={prefs.game} open={longTermOpen} onOpenChange={setLongTermOpen} save={save} disabled={busy||turnLocked||!save.turns.length||!!save.state.protagonist_required} submit={async request=>{
                       if(requestLock.current)throw new Error('Дождись завершения текущего действия.');
                       requestLock.current=true;setBusy(true);
                       try {

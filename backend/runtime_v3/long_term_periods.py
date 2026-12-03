@@ -60,6 +60,8 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
                   periods=[], visits=dict(prior.get('visits', {})), considered=list(prior['considered']) if continuing else [],
                   max_llm_calls=limit, estimated_calls=estimate, llm_calls=0, interruption=None,
                   decisions=[], accepted=[], quiet=[], unresolved=[], diagnostics=[])
+    if continuing and request.thinking is not None:
+        report['request'] = dict(report['request'], thinking=request.thinking)
     if config.get("_lta_contract") == 4:
         report["chapter_contract"] = True
     if hero_periods:

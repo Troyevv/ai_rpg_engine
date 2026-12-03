@@ -12,7 +12,7 @@ from backend.runtime_v3.long_term import Candidate, _run_period, advance_clock, 
 from backend.runtime_v3.models import WorldHistoryV3, identity
 from backend.runtime_v3.simulation import BackgroundGenerationError, optional_generate
 from backend.runtime_v3.structured_payload import object_payload
-from backend.services.token_budget import interval_extraction_output, extraction_reserve, interval_output, preflight_downstream
+from backend.services.token_budget import interval_extraction_output, extraction_reserve, interval_output, interval_visible, preflight_downstream
 from context_builder import estimate
 
 
@@ -266,7 +266,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
         if draft is None:
             messages = build_context(camera, [], direction, 'background', length, narrative_limit,
                                      interval_author_rules=AUTHOR + RELATION_TARGETS, **context)
-            expected = max(1, narrative_limit - config.get('_reasoning_reserve', 0))
+            expected = max(1, interval_visible(config, narrative_limit))
             preflight_downstream(config, lambda reserve: extraction('', reserve), 'long_term_extraction',
                                  expected_visible=expected if config.get('budget_mode') == 'auto' else None)
             draft, _ = object_payload(call('long_term_narrative', messages, narrative_limit, config.get('temperature', .8)))

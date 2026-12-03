@@ -70,7 +70,9 @@ def install(app, repo, credentials, public_job):
             raise HTTPException(404, str(exc)) from None
 
     @app.post("/api/saves/{sid}/long-term/preview")
-    def preview(sid: int, body: AdvanceRequest, context_length: int = Query(32768, ge=2048)):
+    def preview(sid: int, body: AdvanceRequest, context_length: int = Query(32768, ge=2048),
+                provider: str = 'local', model: str = ''):
+        from llm import thinking_options
         saved = repo.get_save(sid)
         snapshot = repo.get_snapshot(sid)
         from backend.runtime_v3.repository import advance_receipt_reader
@@ -100,6 +102,7 @@ def install(app, repo, credentials, public_job):
         choices = public_advance_choices(p.interruption, [asdict(c) for c in p.candidates if c.requires_player],
                                          state=snapshot["world_state"])
         return dict(
+            thinking_supported=thinking_options(provider, model, 'low')[0] == 'low',
             estimated_calls=estimate, estimated_periods=periods, event_mode=body.event_mode, autonomy=body.autonomy,
             revision=saved["revision"],
             requested_target=p.requested_target,

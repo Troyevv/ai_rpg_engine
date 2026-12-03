@@ -88,3 +88,27 @@ test('Пожелания периода: набор, подтверждённа�
   await page.locator('.turn').last().getByRole('button',{name:'Открыть хронику перехода'}).click();
   await expect(results.getByText('Реализовано полностью',{exact:true})).toHaveCount(2);
 });
+
+test('Отдельный Thinking перехода при выключенном Thinking ведущего', async ({page,request}) => {
+  const selection=await (await request.post('/test/long-term-seed?sequential=true')).json();
+  const profile='lta-thinking-'+selection.save;
+  const game={...defaults.game,provider:'deepseek',model:'deepseek-flash',thinking:'off'};
+  await request.put('/api/settings/'+profile,{data:{...defaults,game}});
+  await page.addInitScript(({selection,profile})=>{
+    localStorage.setItem('selection',JSON.stringify(selection));
+    localStorage.setItem('profile',profile);
+  },{selection,profile});
+  await page.goto('/');
+  await gameAction(page,'Длительный переход');
+  const dialog=page.getByRole('dialog',{name:'Длительный переход'});
+  const field=dialog.getByLabel('Thinking длительного перехода',{exact:true});
+  await chooseOption(field,'low');
+  await chooseOption(field,'high');
+  await dialog.getByText('Подробности симуляции',{exact:false}).click();
+  await dialog.getByLabel('Лимит обращений к модели',{exact:true}).fill('0');
+  const accepted=page.waitForResponse(r=>r.url().endsWith('/long-term') && r.request().method()==='POST');
+  await dialog.getByRole('button',{name:'Подтвердить длительный переход'}).click();
+  const response=await accepted;
+  expect(response.ok(),await response.text()).toBeTruthy();
+  expect(response.request().postDataJSON()).toMatchObject({request:{thinking:'high',max_llm_calls:0},config:{thinking:'off'}});
+});

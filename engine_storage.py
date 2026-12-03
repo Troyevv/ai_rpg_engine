@@ -240,6 +240,14 @@ class EngineStorage:
             if kind == 'long_term':
                 from backend.runtime_v3.long_term import AdvanceRequest, new_contract, plan, period_budget, track_wishes
                 request = AdvanceRequest.model_validate(config.get('long_term_advance', {}))
+                if replaces is None:
+                    from llm import thinking_options
+                    previous_mode = (prior.get('request') or {}).get('thinking') if request.resume_id else None
+                    level = request.thinking or previous_mode or 'off'
+                    if thinking_options(config.get('provider', 'local'), config.get('model',''), level)[0] != level:
+                        raise ValueError('Выбранная модель не поддерживает Thinking для длительного перехода.')
+                    config['thinking'] = level
+                    config['long_term_advance'] = dict(config['long_term_advance'], thinking=level)
                 if replaces is None and config['_extraction_contract'] >= 10:
                     config['_lta_contract'] = new_contract(before_snapshot, request, config['_extraction_contract'])
                     config['_lta_recovery'] = config['_lta_contract'] == 4
@@ -388,6 +396,12 @@ class EngineStorage:
                 raise ValueError('Сейв изменился. Этот черновик устарел.')
             previous_provider = (settings.get('provider','local'), settings.get('model'))
             if config:
+                if job['kind'] == 'long_term':
+                    config = dict(config, thinking=settings.get('thinking', 'off'))
+                    from llm import thinking_options
+                    if thinking_options(config.get('provider', settings.get('provider','local')),
+                                        config.get('model', settings.get('model','')), config['thinking'])[0] != config['thinking']:
+                        raise ValueError('Выбранная модель не поддерживает сохранённый режим Thinking перехода.')
                 if any(k in config and config[k] != settings.get(k) for k in
                        ('model','provider','budget_mode','context_length','max_tokens','update_tokens','thinking')):
                     settings.pop('_recorded_budget',None)

@@ -517,7 +517,7 @@ def consider(before, snapshot, history, config, generate, cancelled, warnings):
             optional_generate(generate)(
                 "social_activity",
                 prompt,
-                min(1800, config["update_tokens"]),
+                min(1800 + (config.get("_reasoning_reserve", 0) if config.get("_lta_interval") else 0), config["update_tokens"]),
                 0.7,
                 response_format={"type": "json_object"},
             )

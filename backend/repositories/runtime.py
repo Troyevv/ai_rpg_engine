@@ -205,7 +205,9 @@ class RuntimeStorage:
     def request_log(self, save_id=None, workspace_id=None, job_id=None):
         field, value = ('save_id', save_id) if save_id is not None else ('workspace_id', workspace_id) if workspace_id else ('job_id', job_id)
         with self.connect() as db:
-            rows = [dict(r) for r in db.execute(f'SELECT * FROM llm_requests WHERE {field}=? ORDER BY rowid DESC', (value,))]
+            rows = [dict(r) for r in db.execute(f'''SELECT *, json_extract(usage_json,
+                  '$.completion_tokens_details.reasoning_tokens') AS reasoning_tokens
+                FROM llm_requests WHERE {field}=? ORDER BY rowid DESC''', (value,))]
         for r in rows:
             r['diagnostics'] = json.loads(r.pop('diagnostics_json'))
             r['messages'] = json.loads(r.pop('context_json'))
