@@ -21,7 +21,8 @@ def encode(value):
 
 
 AUTHOR = """Ты ведущий длительного перехода. Весь отрезок времени проживают люди с разными целями и знаниями.
-Покажи, что происходило между началом и концом, как прежние события меняли дальнейшие решения. Можно
+day=0 начинается в start текущего периода. Используй даты от start до end включительно. Исходная сцена
+кампании и прожитые события до start — прошлое. Продолжай их последствия. Покажи, как прежние события меняли дальнейшие решения. Можно
 сжимать месяцы в несколько предложений. Выбирай значимые эпизоды и их даты согласно истории. Возможны
 инициативы вне исходной камеры, повседневные перемены, отказ, новая линия и обоснованное спокойствие.
 Контекст Director подсказывает возможности. Ни камера, ни список подсказок не ограничивают место и состав
@@ -56,6 +57,10 @@ claim={subject_id:ID жильца,predicate:"residence",value:ID места,scop
 спокойствия или isolated_scene, если одиночное мгновение подменяет длительный период. Краткость сама по себе
 не ошибка. Если ведущий пропустил критерии проверки пожеланий, можно добавить wish_targets с wish_id
 и evidence (relation, residence, household, role); критерий сам по себе не подтверждает результат. Верни JSON {"coverage":"interval","episodes":[{"episode":1,"delta":{...}}]}."""
+
+
+RELATION_TARGETS = (' Для критерия relation используй в value канонический вид связи: '
+                    + ', '.join(advance_wishes.RELATION_KINDS) + '. Начало отношений пары — partner.')
 
 
 def story_plan(rows):
@@ -96,6 +101,29 @@ def extraction_envelope(messages):
     schema['$defs'] = definitions
     msg['content'] = 'JSON Schema\n' + encode(schema)
     return messages
+
+
+def extraction_payload(reply):
+    """Recover one missing object terminator in a complete extraction envelope."""
+    try:
+        wire, _ = object_payload(reply)
+    except json.JSONDecodeError as exc:
+        # A closing array cannot end an open JSON object. Only insert its
+        # terminator if the entire response then parses with unique keys.
+        if exc.msg != "Expecting ',' delimiter" or exc.doc[exc.pos:exc.pos + 1] != ']':
+            raise
+        prefix = exc.doc[:exc.pos] + '}]'
+        try:
+            # Require this exact bracket to terminate the top-level episodes
+            # array. Never guess delimiters inside an individual consequence.
+            envelope, _ = object_payload(prefix + '}')
+            if not envelope or next(reversed(envelope)) != 'episodes':
+                raise exc
+            wire, _ = object_payload(prefix + exc.doc[exc.pos + 1:])
+        except ValueError:
+            raise exc from None
+        return wire, dict(code='extraction_object_terminator_restored', position=exc.pos)
+    return wire, None
 
 
 def episode_delta(entry, diagnostics):
@@ -217,17 +245,18 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
         report['llm_calls'] += 1
         return ''.join(generate(stage, messages, limit, temperature, context_key=key, response_format={'type':'json_object'}))
 
-    def extraction(text, reserve, feedback=None):
+    def extraction(text, reserve, feedback=None, *, resolver_feedback=False):
         nonlocal active_stage
         active_stage = 'long_term_repair' if feedback else 'long_term_extraction'
-        instructions = (EXTRACT + f'\nПериод {start}–{end}. Пожелания: ' + json.dumps(
+        instructions = (EXTRACT + RELATION_TARGETS + f'\nПериод {start}–{end}. Пожелания: ' + json.dumps(
             [dict(wish_id=w['id'], text=w['text']) for w in wishes], ensure_ascii=False))
         if authority:
             instructions += '\n' + authority.instructions(tracked=True)
         if obligations:
             instructions += '\nДатированные процессы: ' + encode(obligations)
         if feedback:
-            instructions += '\nИсправь извлечение по диагностике Resolver: ' + feedback
+            instructions += ('\nИсправь извлечение по диагностике Resolver: ' if resolver_feedback else
+                             '\nИсправь структуру ответа Extraction: ') + feedback
         return extraction_envelope(build_context(camera, [], instructions, 'background', length, reserve,
             extraction_text=text, period_authority=authority, wish_tracking=bool(wishes),
             **context))
@@ -236,7 +265,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
         draft = pending.get('narrative')
         if draft is None:
             messages = build_context(camera, [], direction, 'background', length, narrative_limit,
-                                     interval_author_rules=AUTHOR, **context)
+                                     interval_author_rules=AUTHOR + RELATION_TARGETS, **context)
             expected = max(1, narrative_limit - config.get('_reasoning_reserve', 0))
             preflight_downstream(config, lambda reserve: extraction('', reserve), 'long_term_extraction',
                                  expected_visible=expected if config.get('budget_mode') == 'auto' else None)
@@ -267,7 +296,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
                              episodes=[dict(episode=i, text=e.get('text'), day=e.get('day'), offset_minutes=e.get('offset_minutes'))
                                        for i,e in enumerate(episodes, 1) if isinstance(e, dict)]))
         # Keep global episode numbers and the entire lived text for causality and
-        # coverage. Split only the requested output after an observed length stop.
+        # coverage. Retry smaller output ranges after length or JSON syntax failures.
         ranges = pending.setdefault('ranges', [[1, len(episodes)]])
         parts = pending.setdefault('parts', [])
         while ranges:
@@ -279,7 +308,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             if first != 1 or last != len(episodes):
                 messages.append(dict(role='user', content=f'Оцени coverage всего текста. Верни delta только для эпизодов {first}–{last}. Сохрани исходную нумерацию и зависимости.'))
             try:
-                wire, _ = object_payload(call('long_term_repair' if feedback else 'long_term_extraction', messages, batch_limit, .1))
+                wire, normalization = extraction_payload(call(active_stage, messages, batch_limit, .1))
                 rows, coverage = wire.get('episodes'), wire.get('coverage')
                 if not isinstance(rows, list) or coverage not in ('interval', 'quiet', 'isolated_scene'):
                     raise ValueError('Extraction не подтвердила охват периода или не вернула episodes')
@@ -288,28 +317,36 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
                 if (first, last) != (1, len(episodes)) and any(not isinstance(row, dict)
                         or type(row.get('episode')) is not int or not first <= row['episode'] <= last for row in rows):
                     raise ValueError('Extraction вернула эпизод за пределами запрошенной группы')
-            except BackgroundGenerationError as exc:
-                if exc.code != 'output_limit' or first >= last:
+            except (BackgroundGenerationError, ValueError) as exc:
+                transport = isinstance(exc, BackgroundGenerationError)
+                if transport and exc.code != 'output_limit':
                     raise
-                mid = (first + last) // 2
-                ranges[:1] = [[first, mid], [mid + 1, last]]
-                pending.pop('feedback', None)
+                if first < last and (transport or isinstance(exc, json.JSONDecodeError)):
+                    if not transport:
+                        diagnostic = dict(code='extraction_json_range_split', first=first, last=last,
+                                          position=exc.pos, request_id=getattr(messages, 'request_id', None))
+                        pending.setdefault('range_diagnostics', []).append(diagnostic)
+                    mid = (first + last) // 2
+                    ranges[:1] = [[first, mid], [mid + 1, last]]
+                    pending.pop('feedback', None)
+                elif feedback or transport:
+                    raise
+                else:
+                    pending['feedback'] = str(exc)
                 save_draft()
                 if report['llm_calls'] >= request.max_llm_calls:
                     raise
                 continue
-            except ValueError as exc:
-                if feedback:
-                    raise
-                pending['feedback'] = str(exc)
-                save_draft()
-                if report['llm_calls'] >= request.max_llm_calls:
-                    raise
-                continue
-            parts.append(dict(wire=wire, receipt=resolver_receipt(messages)))
+            part = dict(wire=wire, receipt=resolver_receipt(messages))
+            if normalization:
+                part['normalization'] = normalization
+            parts.append(part)
             ranges.pop(0)
             pending.pop('feedback', None)
             save_draft()
+        report['diagnostics'].extend(pending.get('range_diagnostics', []))
+        report['diagnostics'].extend(dict(part['normalization'], request_id=part['receipt']['request_id'])
+                                     for part in parts if part.get('normalization'))
         entries = [row for part in parts for row in part['wire']['episodes']]
         coverage = 'isolated_scene' if any(part['wire']['coverage'] == 'isolated_scene' for part in parts) else parts[0]['wire']['coverage']
         receipts = {row['episode']:part['receipt'] for part in parts for row in part['wire']['episodes']
@@ -436,13 +473,15 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             repair_source = encode([dict(episode=n, text=ep['text'])])
             repair_limit = interval_extraction_output(config, estimate([{'content':repair_source}]), 1)
             repair = extraction(repair_source, extraction_reserve(config, repair_limit),
-                                encode(dict(episode=n, rejected=errors, previous=delta)))
+                                encode(dict(episode=n, rejected=errors, previous=delta)), resolver_feedback=True)
             pending['repair_pending'] = n
             save_draft()
             fixed_reply = call('long_term_repair', repair, repair_limit, .1)
             pending.pop('repair_pending', None)
             pending['repair_used'] = True
-            fixed, _ = object_payload(fixed_reply)
+            fixed, normalization = extraction_payload(fixed_reply)
+            if normalization:
+                report['diagnostics'].append(dict(normalization, episode=n, request_id=getattr(repair, 'request_id', None)))
             proposals = fixed.get('episodes')
             if (not isinstance(proposals, list) or len(proposals) != 1 or not isinstance(proposals[0], dict)
                     or proposals[0].get('episode') != n or not isinstance(proposals[0].get('delta'), dict)):

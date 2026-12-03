@@ -263,7 +263,13 @@ def test_three_year_recovery_with_off_topic_scene_and_bad_extraction(tmp_path, m
                 if fault=='wrong_home':
                     assert 'Runtime v3: unknown residence location' in feedback
                 repaired=True
-            yield json.dumps(dict(episodes=[dict(episode=1,delta=wire)],coverage='interval'))
+            response = json.dumps(dict(episodes=[dict(episode=1,delta=wire)],coverage='interval'))
+            if fault == 'bad_json' and stage == 'long_term_repair':
+                # The provider completed normally but missed the final episode's closing brace.
+                response = response.replace('}}], "coverage":', '}], "coverage":')
+                with pytest.raises(json.JSONDecodeError):
+                    json.loads(response)
+            yield response
         else:
             yield source
     monkeypatch.setattr(engine,'chat_stream',provider)
@@ -305,6 +311,9 @@ def test_three_year_recovery_with_off_topic_scene_and_bad_extraction(tmp_path, m
     new=repo.get_snapshot(sid)
     report=new['last_long_term_advance']
     turn=repo.list_turns(sid)[-1]
+    if fault == 'bad_json':
+        assert any(d['code']=='extraction_object_terminator_restored' and d['request_id']
+                   for d in report['diagnostics'])
     assert report['periods'][0]['start']==partial['actual_target']
     assert current_time(new['world_state'])['date']=='2029-07-10' and current_time(new['world_state'])['time']=='21:06'
     assert all(w['complete'] for w in report['wish_threads'])

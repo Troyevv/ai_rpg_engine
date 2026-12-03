@@ -328,3 +328,31 @@ def test_career_decision_at_interval_boundary(mode, operation, significance, pau
     if pauses:
         assert report['interruption']['kind']=='hero_decision' and report['decisions'][-1]['domains']==['career']
         assert not any(r.get('kind')=='roles' for r in history['state_changes'])
+
+
+def test_resume_can_refine_unknown_relation_kind_only_for_the_original_pair():
+    from types import SimpleNamespace
+    from backend.runtime_v3 import advance_wishes
+
+    before = household(fixture())
+    state = before['world_state']
+    wish = advance_wishes.threads(before, WISH)[0]
+    def relation(a, b, value):
+        return advance_wishes.Evidence(kind='relation', actor=a, target=b, value=value).model_dump()
+    def declare(*refs):
+        advance_wishes.bind_targets([wish], [dict(wish_id=wish['id'], evidence=list(refs))], state)
+
+    unknown = relation('ilya','sonya','romantic_relationship')
+    # Previously saved author plans bound both directions even for a symmetric relation.
+    legacy = [unknown, relation('sonya','ilya','romantic_relationship')]
+    declare(*legacy)
+    wish['targets'] = json.loads(json.dumps(wish['targets']))
+    assert wish['targets'] == legacy
+    declare(relation('ilya','murph','friend'))
+    declare(relation('ilya','sonya','spouse'), relation('ilya','sonya','partner'))
+    assert wish['targets'] == legacy
+    declare(relation('ilya','sonya','partner'))
+    declare(relation('ilya','sonya','spouse'))
+    assert [r['value'] for r in wish['targets']] == ['partner', 'partner']
+    advance_wishes.record([wish], [], state, SimpleNamespace(state=state,history={'events':[]}), 1, 'period', False)
+    assert not wish['complete'] and not wish['proofs']

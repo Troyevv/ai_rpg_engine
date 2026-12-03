@@ -272,3 +272,69 @@ def test_automatic_interval_dispatch_uses_its_window_and_cast():
     assert limits[NARRATIVE] == interval_output(config, report['actual_target']-report['start'], threads, 0)
     assert limits[NARRATIVE] > config['max_tokens']
     assert limits[EXTRACT] == interval_extraction_output(config, estimate([{'content':'[]'}]), 0)
+
+
+def test_saved_repair_missing_one_brace_resumes_to_target_with_original_episode_numbers():
+    # A previous worker checkpointed the author and an unsuccessful Extraction.
+    # A fresh, complete repair ends the final episode's delta but omits the row's brace.
+    req = dict(amount=2, unit='weeks', max_llm_calls=2)
+    draft = dict(plan=['Training'], episodes=[
+        dict(day=day, actor_ids=['b'], text='The apprentice studies.') for day in (1, 2)])
+    def first_worker(stage, *args, **kwargs):
+        return [json.dumps(draft) if stage == NARRATIVE else '{"coverage":"interval","episodes":false}']
+    stop, _, previous = run(fixture(), req, config=INTERVAL, generate=first_worker)
+    assert previous['failure']['stage'] == EXTRACT and previous['interval_draft']['feedback']
+    rows = [dict(episode=1, delta={}), dict(episode=2, delta=dict(role_changes=[
+        dict(actor_id='b', kind='education', title='Apprentice', perceived_by=['b'])]))]
+    reply = json.dumps(dict(coverage='interval', episodes=rows, wish_outcomes=[dict(status='fulfilled')]))
+    reply = reply.replace('}}], "wish_outcomes"', '}], "wish_outcomes"')
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(reply)
+    def resumed(stage, *args, **kwargs):
+        assert stage == 'long_term_repair'
+        return [reply]
+    after, history, report = run(stop, dict(req, resume_id=continuation_id(stop, previous), max_llm_calls=1),
+                                 config=INTERVAL, generate=resumed)
+    assert report['llm_calls'] == 1 and report['actual_target'] == report['requested_target']
+    assert [x['number'] for x in report['periods'][0]['episodes']] == [1, 2]
+    assert any(r['title'] == 'Apprentice' for r in after['world_state']['roles'].values())
+    assert history['state_changes'] and any(d['code']=='extraction_object_terminator_restored' for d in report['diagnostics'])
+
+
+@pytest.mark.parametrize('reply', [
+    '{"coverage":"interval","episodes":[{"episode":1,"delta":{"x":',
+    '{"episodes":[{"episode":1,"delta":{"x":false,"x":true}] }',
+    '{"coverage":"interval","episodes":[{"episode":1,"delta":{"x":]}]}',
+    '{"episodes":[{"episode":1,"delta":{}] trailing',
+    '{"episodes":[{"episode":1,"delta":{"rows":[{"value":1]}}]}',
+    '{"episodes":[],"metadata":[{"value":1]}',
+])
+def test_ambiguous_or_unfinished_json_cannot_be_normalized(reply):
+    from backend.runtime_v3.long_term_interval import extraction_payload
+    with pytest.raises(ValueError):
+        extraction_payload(reply)
+
+
+def test_unrecoverable_batch_splits_and_resumes_with_completed_range_intact():
+    request = dict(amount=2, unit='weeks', max_llm_calls=3)
+    calls = []
+    def provider(stage, messages, *args, **kw):
+        if stage == NARRATIVE:
+            assert not calls
+            calls.append('author')
+            return [json.dumps(dict(plan=['Study'], episodes=[dict(day=i, actor_ids=['b'], text='In class.') for i in (1, 2)]))]
+        scope = messages[-1]['content']
+        if '1–1' in scope or '2–2' in scope:
+            n = 1 if '1–1' in scope else 2
+            calls.append(n)
+            return [json.dumps(dict(coverage='interval', episodes=[dict(episode=n, delta={})]))]
+        calls.append('malformed')
+        return ['{"episodes":[{"episode":1,"delta":}]}']
+    stop, _, previous = run(fixture(), request, config=INTERVAL, generate=provider)
+    assert previous['interval_draft']['ranges'] == [[2, 2]]
+    assert previous['actual_target'] == previous['start']
+    _, _, report = run(stop, dict(request, resume_id=continuation_id(stop, previous), max_llm_calls=1),
+                       config=INTERVAL, generate=provider)
+    assert calls == ['author', 'malformed', 1, 2]
+    assert report['actual_target'] == report['requested_target']
+    assert any(d['code']=='extraction_json_range_split' and (d['first'],d['last'])==(1,2) for d in report['diagnostics'])

@@ -1,10 +1,11 @@
 """Player-authored period directions and receipts for accepted outcomes on this branch."""
 import json
 import re
-from typing import Literal
+from typing import Literal, get_args
 
 from pydantic import Field, ValidationError
-from backend.runtime_v3.models import StrictModel, identity
+from backend.runtime_v3.life import SYMMETRIC
+from backend.runtime_v3.models import ObjectiveRelation, StrictModel, identity
 from backend.runtime_v3.scope import actor_aliases, mentions
 
 
@@ -49,6 +50,9 @@ class Target(StrictModel):
     evidence: list[Evidence] = Field(min_length=1, max_length=12)
 
 
+RELATION_KINDS = get_args(ObjectiveRelation.model_fields['kind'].annotation)
+
+
 def bind_targets(items, rows, state):
     # An author's intended outcome is a verification target, never a world delta.
     by_id = {w['id']:w for w in items}
@@ -66,8 +70,22 @@ def bind_targets(items, rows, state):
             if ref.kind in ('residence', 'household'):
                 return ref.target in state['locations'] and set(ref.co_residents) <= state['characters'].keys()
             return bool(ref.value)
-        if item and not item.get('targets') and all(valid(ref) for ref in target.evidence):
+        if not item or not all(valid(ref) for ref in target.evidence):
+            continue
+        if not item.get('targets'):
+            # Keep the whole requested outcome even if a kind needs clarification.
+            # Dropping it would allow a narrower wish_outcome to stand in for it.
             item['targets'] = [ref.model_dump() for ref in target.evidence]
+            continue
+        # Older plans could bind a relation kind that Runtime can never store.
+        # Keep every other criterion and respect direction for asymmetric relations.
+        for old in item['targets']:
+            if old['kind'] == 'relation' and old['value'] not in RELATION_KINDS:
+                kinds = {ref.value for ref in target.evidence if ref.kind == 'relation' and ref.value in RELATION_KINDS
+                         and ((ref.actor, ref.target) == (old['actor'], old['target'])
+                              or ref.value in SYMMETRIC and (ref.target, ref.actor) == (old['actor'], old['target']))}
+                if len(kinds) == 1:
+                    old['value'] = kinds.pop()
 
 
 class Outcome(StrictModel):
