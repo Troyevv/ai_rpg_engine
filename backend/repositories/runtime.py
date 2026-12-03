@@ -174,9 +174,13 @@ class RuntimeStorage:
         """Attach compiler output to its exact existing request, never latest job."""
         if request_id is None:
             raise ValueError('Нет исходного запроса для кандидата Extraction.')
+        path = '$.extraction_candidate'
+        if audit.get('kind') == 'lta_episode_validation':
+            # One request can cover several episodes. Checkpoint replay replaces the same result.
+            path = '$.episode_validations.' + audit['episode_id']
         with self.connect() as db:
-            db.execute("UPDATE llm_requests SET diagnostics_json=json_set(diagnostics_json,'$.extraction_candidate',json(?)) WHERE id=?",
-                       (dump(audit), request_id))
+            db.execute("UPDATE llm_requests SET diagnostics_json=json_set(diagnostics_json,?,json(?)) WHERE id=?",
+                       (path, dump(audit), request_id))
 
     def record_provider_attempt(self, rid, attempt):
         with self.connect() as db:
@@ -233,7 +237,7 @@ class RuntimeStorage:
         by_job={}
         for request in requests:by_job.setdefault(request['job_id'],[]).append(request)
         with self.connect() as db:
-            turns=[dict(r) for r in db.execute("""SELECT t.id,t.sequence,t.active_variant_id,t.timing_json,t.changes_json,
+            turns=[dict(r) for r in db.execute("""SELECT t.id,t.kind,t.sequence,t.active_variant_id,t.timing_json,t.changes_json,
                 v.job_id,j.warnings_json,j.repair_diagnostics_json FROM turns t
                 LEFT JOIN response_variants v ON v.id=t.active_variant_id
                 LEFT JOIN game_jobs j ON j.id=v.job_id

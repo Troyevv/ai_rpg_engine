@@ -151,4 +151,24 @@ test('Три обращения, точная причина остановки 
     expect(data.long_term_advance.report.diagnostics.some((d:{code:string})=>d.code==='lta_assessment_missing')).toBe(true);
     expect(data.attempts.map((r:{stage:string})=>r.stage)).toEqual(['long_term_narrative','long_term_extraction','long_term_repair']);
   }
+  const getting=page.waitForEvent('download');
+  await dialog.getByRole('button',{name:'Скачать всю попытку LTA'}).click();
+  const file=await getting;
+  const chunks:Buffer[]=[];
+  for await (const chunk of (await file.createReadStream())!) chunks.push(Buffer.from(chunk));
+  const bundle=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  expect(file.suggestedFilename()).toContain(repair.job_id);
+  expect(bundle.job_id).toBe(repair.job_id);
+  expect(bundle.report.review_reason).toBe('unconfirmed_episodes');
+  const expected=accounting.requests.filter((r:{job_id:string})=>r.job_id===repair.job_id).reverse();
+  expect(bundle.requests.map((r:{id:string})=>r.id)).toEqual(expected.map((r:{id:string})=>r.id));
+  for (let i=0;i<expected.length;i++) {
+    expect(bundle.requests[i].messages).toEqual(expected[i].messages);
+    expect(bundle.requests[i].response_text).toBe(expected[i].response_text);
+  }
+  const extraction=bundle.requests.find((r:{stage:string})=>r.stage==='long_term_extraction');
+  const validations=Object.values(extraction.diagnostics.episode_validations);
+  expect(validations).toContainEqual(expect.objectContaining({episode:1, diagnostics:expect.arrayContaining([
+    expect.objectContaining({code:'lta_assessment_missing'})])}));
+  expect(bundle.report.diagnostics.some((d:{code:string})=>d.code==='lta_assessment_missing')).toBe(true);
 });

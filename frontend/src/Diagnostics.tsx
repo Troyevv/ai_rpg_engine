@@ -20,7 +20,7 @@ export interface RequestRecord {
 }
 interface Total {cost_usd:string;unknown_requests:number;input_tokens:number;output_tokens:number;cached_input_tokens:number}
 interface RepairDiagnostic {repair_reason:string;repair_error_type:string;repair_error_code:string;stage:string;section?:string;index?:number;field?:string;entity?:string}
-interface TurnDiagnostic {derivations?:{section:string;index?:number;code?:string;entity:string;origin:string|null;destination:string}[];repairs?:RepairDiagnostic[];id:number;sequence:number;active_variant_id:string;job_id:string|null;timing:Record<string,number>|null;warnings:{action?:string;type?:string;code?:string;section:string;index?:number;field?:string;entity?:string;reason:string}[];requests:RequestRecord[]}
+interface TurnDiagnostic {kind:string;derivations?:{section:string;index?:number;code?:string;entity:string;origin:string|null;destination:string}[];repairs?:RepairDiagnostic[];id:number;sequence:number;active_variant_id:string;job_id:string|null;timing:Record<string,number>|null;warnings:{action?:string;type?:string;code?:string;section:string;index?:number;field?:string;entity?:string;reason:string}[];requests:RequestRecord[]}
 interface Accounting {history_audit?:{section:string;code:string;reason:string}[];session_id:string|null;session:Total;game:Total;world:Total;requests:RequestRecord[];turns:TurnDiagnostic[]}
 const money=(value:string|null)=>value===null?"неизвестно":`$${Number(value).toFixed(6)}`;
 function turnLabel(turn:TurnDiagnostic) {
@@ -38,7 +38,7 @@ export function Diagnostics({saveId,workspaceId,jobId,open,onOpenChange,historyT
  const [rows,setRows]=useState<RequestRecord[]>([]);
  const [selected,setSelected]=useState('');
  const [turnId,setTurnId]=useState('');
- const [jobDetails,setJobDetails]=useState<{timing_json?:string|null;warnings:TurnDiagnostic['warnings'];repairs?:RepairDiagnostic[]}|null>(null);
+ const [jobDetails,setJobDetails]=useState<{kind:string;timing_json?:string|null;warnings:TurnDiagnostic['warnings'];repairs?:RepairDiagnostic[]}|null>(null);
  const [tab,setTab]=useState('context');
  const [archive,setArchive]=useState<{id:number;reason:string;payload:string}[]>([]);
  const [busy,setBusy]=useState(false);
@@ -67,6 +67,24 @@ export function Diagnostics({saveId,workspaceId,jobId,open,onOpenChange,historyT
  const warnings=turn?.warnings||(!turnId?jobDetails?.warnings:[])||[];
  const repairs=turn?.repairs||(!turnId?jobDetails?.repairs:[])||[];
  const request=filtered.find(r=>r.id===selected)||filtered[0];
+ const attemptId=request?.job_id || turn?.job_id || jobId;
+ const attemptTurn=attemptId ? turns.find(t=>t.job_id===attemptId) : undefined;
+ const isLta=saveId && attemptId && (attemptTurn?.kind==='long_term' || (jobId===attemptId && jobDetails?.kind==='long_term') ||
+   rows.some(r=>r.job_id===attemptId && r.stage.startsWith('long_term_')));
+ async function exportAttempt() {
+  if (!isLta) return;
+  setExporting(true);
+  try {
+   const response=await fetch(`/api/saves/${saveId}/long-term/diagnostics/${encodeURIComponent(attemptId!)}?full=true`);
+   if (!response.ok) {
+    const error=await response.json();
+    throw new Error(error.detail || 'Не удалось получить диагностику попытки.');
+   }
+   const label=attemptTurn ? `Ход #${attemptTurn.sequence} — ` : '';
+   download(await response.blob(), `${label}Попытка LTA ${attemptId}.json`);
+  } catch(e) { toast.error((e as Error).message); }
+  finally { setExporting(false); }
+ }
  const phoneJournal=request?.stage.startsWith('remote_') && communication?.job===request.job_id ? communication.data : undefined;
  async function exportContext() {
   if (!request) return;
@@ -126,6 +144,7 @@ export function Diagnostics({saveId,workspaceId,jobId,open,onOpenChange,historyT
   </>}
   {tab==='context'&&<>
    <label>Запрос<Choice aria-label="Запрос диагностики" value={request?.id||''} onValueChange={selectedValue => setSelected(selectedValue)}>{filtered.map(r=><option key={r.id} value={r.id}>{requestLabel(r)}</option>)}</Choice></label>
+   {isLta&&<Button variant="outline" disabled={exporting||busy} onClick={()=>void exportAttempt()}>Скачать всю попытку LTA</Button>}
    {!request&&<p className="muted">Запросов пока нет. У старых ходов usage и точный контекст не восстанавливаются задним числом.</p>}
    {request&&<>
     <Button variant="outline" disabled={exporting||busy} onClick={()=>void exportContext()}>Скачать диагностику</Button>

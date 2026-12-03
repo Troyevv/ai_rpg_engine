@@ -8,7 +8,10 @@ from backend.runtime_v3.personality import initialize_profiles
 from backend.repositories.portraits import world_asset
 
 
-def interval(db, start, end):
+def interval(db, start, end, *, include_turns=False):
+    sections = ('events', 'state_changes', 'relationship_changes', 'knowledge_acquisitions', 'movements')
+    if include_turns:
+        sections += ('turns',)
     packets = []
     visited = set()
     partial = False
@@ -23,7 +26,7 @@ def interval(db, start, end):
         try:
             batch = json.loads(row['payload_json'])
             packet = {}
-            for section in ('events', 'state_changes', 'relationship_changes', 'knowledge_acquisitions', 'movements'):
+            for section in sections:
                 rows = batch.get(section, [])
                 if not isinstance(rows, list):
                     partial = True
@@ -137,11 +140,17 @@ def read(repo, sid, tid, variant, *, image=None):
             report['chapter']['marks'] = list(marks.values())
         return report
 
-def diagnostic_report(repo, sid, jid):
+def diagnostic_report(repo, sid, jid, *, full=False):
     """GM context export for exactly the selected job, including inactive variants."""
     with repo.connect() as db:
         db.execute('BEGIN')
         row = db.execute("""SELECT j.status, json_extract(j.config_json,'$.private_artifacts') AS private, v.id AS variant_id,
+                json_extract(j.before_json,'$.history_head') AS before_head,
+                COALESCE(json_extract(json_extract(v.payload,'$.after_json'),'$.history_head'),
+                         json_extract(j.lta_checkpoint_json,'$.snapshot.history_head')) AS after_head,
+                json_extract(j.config_json,'$._retry_chapter_variant') AS retry_of,
+                json_extract(j.config_json,'$.long_term_advance') AS parameters, j.attempt_epoch,
+                j.warnings_json, j.repair_diagnostics_json, json_extract(j.lta_checkpoint_json,'$.final.warnings') AS final_warnings,
                 json_extract(v.payload,'$.sequence') AS turn_number,
                 COALESCE(json_extract(json_extract(v.payload,'$.after_json'),'$.last_long_term_advance'),
                          json_extract(j.lta_checkpoint_json,'$.report')) AS report,
@@ -153,10 +162,40 @@ def diagnostic_report(repo, sid, jid):
         if row['private'] or db.execute("""SELECT 1 FROM llm_requests WHERE save_id=?
                 AND json_extract(config_json,'$.private_artifacts')=1 LIMIT 1""", (sid,)).fetchone():
             return None
-    report = json.loads(row['report'] or 'null')
-    keys = ('execution_id','request','start','requested_target','actual_target','status','stop_reason','review_reason',
-            'failure','period_offset','periods','previous_calls','llm_calls','max_llm_calls','coverage',
-            'unresolved','diagnostics','stalled','wish_threads','pending_stages','interruption','resumable')
-    return dict(job_id=jid, job_status=row['status'], variant_id=row['variant_id'], turn_number=row['turn_number'],
-                progress=json.loads(row['progress'] or 'null'),
-                report={key: report[key] for key in keys if key in report} if report is not None else None)
+        report = json.loads(row['report'] or 'null')
+        keys = ('execution_id','request','start','requested_target','actual_target','status','stop_reason','review_reason',
+                'failure','period_offset','periods','previous_calls','llm_calls','max_llm_calls','coverage',
+                'unresolved','diagnostics','stalled','wish_threads','pending_stages','interruption','resumable')
+        if full:
+            keys += ('accepted','quiet','decisions','chapter','story_plan','accepted_memory')
+        audit = dict(job_id=jid, job_status=row['status'], variant_id=row['variant_id'], turn_number=row['turn_number'],
+                     progress=json.loads(row['progress'] or 'null'),
+                     report={key: report[key] for key in keys if key in report} if report is not None else None)
+        if not full:
+            return audit
+
+        from backend.repositories.lta_export import attempt_requests, redact_credentials
+        start = row['before_head']
+        partial = False
+        if row['retry_of']:
+            # Scene-only retries inherit their source's period History. Export only this job's suffix.
+            source = db.execute("""SELECT json_extract(j.lta_checkpoint_json,'$.snapshot.history_head') AS head
+                FROM response_variants v JOIN game_jobs j ON j.id=v.job_id AND j.save_id=v.save_id
+                WHERE v.save_id=? AND v.id=?""", (sid, row['retry_of'])).fetchone()
+            if source:
+                start = source['head']
+            else:
+                partial = True
+        packets = []
+        if row['after_head'] and not partial:
+            packets, partial = interval(db, start, row['after_head'], include_turns=True)
+        for packet in packets:
+            for change in packet['state_changes']:
+                if change.get('kind') == 'long_term_advance':
+                    change.pop('report', None)  # The report is already included above.
+        return redact_credentials(dict(version=1, save_id=sid, **audit, chapter_retry_of=row['retry_of'],
+                                       attempt_epoch=row['attempt_epoch'], parameters=json.loads(row['parameters'] or 'null'),
+                                       warnings=json.loads(row['warnings_json'] or '[]'),
+                                       repairs=json.loads(row['repair_diagnostics_json'] or '[]'),
+                                       final_warnings=json.loads(row['final_warnings'] or '[]'),
+                                       requests=attempt_requests(db, sid, jid), history=packets, history_partial=partial))

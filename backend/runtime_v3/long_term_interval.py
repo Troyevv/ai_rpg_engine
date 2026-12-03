@@ -44,6 +44,10 @@ residence или role. Нужны ID персонажей и места; у hous
 EXTRACT = """Извлеки изменения из каждого пронумерованного эпизода по отдельности, включая независимые
 и причинно связанные изменения. В depends_on перечисли номера более ранних эпизодов, без исхода которых данный эпизод невозможен. Номер episode начинается с 1. Каждая delta использует обычный контракт
 последствий; elapsed_minutes=0, время уже задал ведущий. Оценку полномочий запиши в episodes[i].delta.hero_agency. Не добавляй длительность к дате эпизода.
+Для решения героя о работе или учёбе различай обычную смену и радикальный отказ от сложившейся карьеры.
+При закрытии или замене роли укажи significance: routine для обычного перевода, повышения или планового окончания
+обучения, major для радикального выбора (например, уход из профессии). Такой выбор в hero_agency — irreversible.
+При увольнении по решению другого лица укажи transition=external и decision_actor_id.
 При подтверждённом сообщении о постоянном жилье можно связать Fact с каноническим адресом:
 claim={subject_id:ID жильца,predicate:"residence",value:ID места,scope:""}. Отметь только фактических получателей.
 Предположения плана не события. Пожелания и список участников не дают согласия, Knowledge или присутствия.
@@ -413,11 +417,18 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             if not episode_authority and isinstance(delta, dict):
                 # NPC-only episodes use the usual protected-player Resolver.
                 delta = {k:v for k,v in delta.items() if k != 'hero_agency'}
-            return _run_period(result, request.model_copy(update={'max_llm_calls':2}), config=config, history=history,
+            output = _run_period(result, request.model_copy(update={'max_llm_calls':2}), config=config, history=history,
                                cancelled=cancelled, projection=projection_ep, period_id=episode_id, turn_id=turn_id,
                                selected_group=group, authority=replace(episode_authority, period_id=episode_id) if episode_authority else None,
                                wishes=trial_wishes, on_candidate=on_candidate, progress=progress,
                                material=(ep['text'], delta, source_messages))
+            if on_candidate and output is not None:
+                _, changes, validation = output
+                on_candidate(source_messages, dict(kind='lta_episode_validation', period_id=period_id,
+                    episode_id=episode_id, episode=n, minute=minute, event_ids=[e['id'] for e in changes['events']],
+                    accepted=validation['accepted'], quiet=validation['quiet'], unresolved=validation['unresolved'],
+                    diagnostics=validation['diagnostics'], interruption=validation['interruption']))
+            return output
         def repair_episode(errors):
             cached = pending.get('episode_fix') or {}
             if cached.get('number') == n:

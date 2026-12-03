@@ -214,10 +214,19 @@ def hero_changes(raw, state, actor, *, interval=False):
             if section == 'social_relation_changes' and row.get('kind') in FAMILY:
                 rank_family = 2 if interval and row.get('kind') == 'partner' else 3
                 yield 'family', rank_family, row.get('kind') if row.get('status') != 'closed' else None
-            if section == 'role_changes' and (row.get('significance') == 'major' or
-                                              (not interval and (row.get('replaces') or row.get('status') == 'closed'))):
-                yield domain, 3, 'leave_role' if row.get('status') == 'closed' else row.get('kind')
-            elif section == 'appearance_deltas' and (row.get('kind') in ('tattoo', 'piercing') or row.get('category') == 'intrinsic'):
+            if section == 'role_changes':
+                closes = row.get('status') == 'closed'
+                replaces = row.get('replaces')
+                ending = closes or replaces
+                if interval:
+                    ending = (closes and old.get('status') == 'active') or (
+                        isinstance(replaces, list) and any(isinstance(rid, str)
+                        and state['roles'].get(rid, {}).get('actor_id') == actor
+                        and state['roles'][rid]['status'] == 'active' for rid in replaces))
+                if row.get('significance') == 'major' or ending and (not interval or row.get('significance') != 'routine'):
+                    yield domain, 3, 'leave_role' if closes else row.get('kind')
+                    continue
+            if section == 'appearance_deltas' and (row.get('kind') in ('tattoo', 'piercing') or row.get('category') == 'intrinsic'):
                 yield domain, 3, row.get('kind')
             else:
                 detail = row.get('kind') if section == 'role_changes' else domain

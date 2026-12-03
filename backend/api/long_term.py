@@ -58,11 +58,14 @@ def install(app, repo, credentials, public_job):
         return public_job(jid)
 
     @app.get("/api/saves/{sid}/long-term/diagnostics/{jid}")
-    def diagnostics(sid: int, jid: str, response: Response):
+    def diagnostics(sid: int, jid: str, response: Response, full: bool = False):
         from backend.repositories.advance_chronicle import diagnostic_report
         response.headers['Cache-Control'] = 'private, no-store'
         try:
-            return diagnostic_report(repo, sid, jid)
+            result = diagnostic_report(repo, sid, jid, full=full)
+            if full and result is None:
+                raise HTTPException(403, "Полная диагностика недоступна для закрытого журнала.", headers={"Cache-Control":"no-store"})
+            return result
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from None
 

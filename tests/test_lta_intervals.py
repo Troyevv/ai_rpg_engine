@@ -300,3 +300,31 @@ def test_unconfirmed_first_period_reports_actual_review_reason_at_three_of_twelv
     assert report['actual_target'] == report['start'] and report['resumable']
     assert build(before,after,[history])['review_reason'] == 'unconfirmed_episodes'
     assert ui_view(after,history)['last_long_term_advance']['review_reason'] == 'unconfirmed_episodes'
+
+
+@pytest.mark.parametrize('mode,operation,significance,pauses', [
+    ('natural','replace','major',True), ('natural','replace',None,True),
+    ('natural','replace','routine',False), ('natural','close','major',True),
+    ('natural','dismiss','major',False), ('full','replace','major',False),
+    ('player_controlled','replace','routine',True),
+])
+def test_career_decision_at_interval_boundary(mode, operation, significance, pauses):
+    from backend.runtime_v3.models import NarrativeRole
+    before = fixture()
+    before['world_state']['roles']['job'] = NarrativeRole(id='job',actor_id='a',kind='employment',title='Учитель').model_dump()
+    proposal = dict(actor_id='a',kind='employment',title='Новая работа',replaces='current') if operation=='replace' else dict(id='job',status='closed')
+    if operation=='dismiss':
+        proposal.update(transition='external',decision_actor_id='b')
+    if significance:
+        proposal['significance'] = significance
+    def provide(stage, messages):
+        if stage=='long_term_narrative':
+            return dict(plan=[],episodes=[dict(day=1,actor_ids=['a','b'],text='В мастерской обсудили дальнейшую работу героя.')])
+        return dict(coverage='interval',episodes=[dict(episode=1,delta=dict(role_changes=[proposal],
+                    hero_agency=dict(choice='external',domains=[],conflicts_with_limits=False)))])
+    after, history, report = run_interval(before,dict(amount=1,unit='months',autonomy=mode,max_llm_calls=2),provide)
+    assert bool(report.get('interruption')) == pauses, report['diagnostics']
+    assert after['world_state']['roles']['job']['status'] == ('active' if pauses else 'closed')
+    if pauses:
+        assert report['interruption']['kind']=='hero_decision' and report['decisions'][-1]['domains']==['career']
+        assert not any(r.get('kind')=='roles' for r in history['state_changes'])

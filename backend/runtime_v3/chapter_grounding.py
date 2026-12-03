@@ -19,13 +19,23 @@ def anchor(state):
 
 def verify(generate, state, prose, *, reasoning_reserve=0):
     expected = anchor(state)
-    source = dict(text=prose, canon=expected, locations={k:v['name'] for k,v in state['locations'].items()},
-                  characters={k:v.get('display_name') or k for k,v in state['characters'].items()})
+    location_id = expected['location_id']
+    location = state['locations'].get(location_id)
+    cast = dict.fromkeys([*expected['present_ids'], *expected['observed_ids'],
+                          expected['controlled_actor_id'], expected['pov_actor_id']])
+    source = dict(text=prose, canon=expected,
+                  locations={location_id:location['name']} if location else {},
+                  characters={cid:state['characters'][cid].get('display_name') or cid
+                              for cid in cast if cid in state['characters']})
+    if location:
+        source['place'] = dict(kind=location.get('kind'), aliases=location.get('aliases', []))
     messages = ContextMessages([dict(role='system', content=(
         'Проверь ТОЛЬКО готовый текст открытия. Определи фактическое место камеры и тех, кто физически '
         'действует в этом месте. Упоминание, воспоминание, звонок, прошлое и возможный выбор не означают '
         'присутствия. Люди, видимые в отдалении, не находятся рядом с героем. Верни JSON {location_id:null или ID, present_ids:[ID], time_consistent:true/false, '
         'contradiction:true/false}. Если место не конкретизировано и совместимо, допустим null. '
+        'Справочник ограничен текущей камерой. Если проза устанавливает другое место или физическое '
+        'присутствие постороннего человека, поставь contradiction=true даже без его ID. '
         'Отметь contradiction при противоречии канону, в том числе по описанию обстановки, '
         'неустановленному физическому участнику, перемещению или действиям за игрока.')),
         dict(role='user', content=json.dumps(source, ensure_ascii=False))], {})
