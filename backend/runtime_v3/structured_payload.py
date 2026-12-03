@@ -28,6 +28,18 @@ def _decode(payload, hook):
     return payload, normalization
 
 
+def invalid_response_code(exc):
+    if getattr(exc, 'code', None) == 'budget_preflight':
+        return 'budget_preflight'
+    if isinstance(exc, json.JSONDecodeError):
+        tail = exc.doc[exc.pos:]
+        partial_literal = exc.msg == 'Expecting value' and any(
+            word.startswith(tail) for word in ('null', 'true', 'false'))
+        if exc.pos >= len(exc.doc.rstrip()) or exc.msg.startswith('Unterminated string') or partial_literal:
+            return 'incomplete_response'
+    return 'invalid_structure'
+
+
 def object_payload(payload):
     value, normalization = _decode(payload, _unique)
     if not isinstance(value, dict):

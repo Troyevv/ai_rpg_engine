@@ -1,5 +1,6 @@
 import {useEffect, useRef, useState} from 'react';
 import {ArrowRight, ArrowUpRight, BookOpen, CalendarDays, ListTree, UsersRound} from 'lucide-react';
+import {advanceFailure, advanceReview, type AdvanceFailure} from './advanceFailure';
 import {api} from './api';
 import {Button} from './components/ui/button';
 import {Choice} from './components/ui/choice';
@@ -7,6 +8,7 @@ import {Dialog, DialogContent, DialogDescription, DialogTitle} from './component
 import {profileDate} from './gameDate';
 import {ViewablePortrait, type PortraitSubject} from './Portrait';
 import type {Save, Turn} from './types';
+import {ChapterTransition, type Chapter} from './ChapterTransition';
 import './styles/advance-chronicle.css';
 
 type Side = Omit<PortraitSubject,'id'> & {age:number|null};
@@ -14,8 +16,13 @@ type Change = {category:string;label:string;before:string|number|null;after:stri
 type Person = {id:string;name:string;hero:boolean;before:Side|null;after:Side;changes:Change[]};
 type Entry = Change & {minute:number|null;date:string|null;actors:string[];basis?:string};
 type Report = {
-  calendar?:{system?:string;month_names?:string[]};unknown?:boolean;start:string;end:string;target:string;stop:'decision'|'budget'|'arrival_error'|'call'|'protagonist'|'boundary'|null;
-  calendar_only:boolean;incomplete:boolean;rejected:boolean;unattempted:boolean;people:Person[];timeline:Entry[];
+  chapter?:Chapter;
+  failure?:AdvanceFailure;
+  review_reason?:string;
+  wish_mode?:'authored'|'desired';
+  wishes?:{text:string; status:'fulfilled'|'partial'|'unfulfilled'|'unconfirmed'|'pending'; reason:string}[];
+  calendar?:{system?:string;month_names?:string[]};unknown?:boolean;start:string;end:string;target:string;stop:'decision'|'budget'|'arrival_error'|'call'|'protagonist'|'boundary'|'provider_error'|'story_review'|null;
+  calendar_only:boolean;intermediate:boolean;incomplete:boolean;rejected:boolean;unattempted:boolean;people:Person[];timeline:Entry[];
 };
 
 function ageLabel(n:number) {
@@ -65,7 +72,7 @@ function Contents({report,save,path,openCard}:{report:Report;save:Save;path:stri
       <strong>{date(report.start)}</strong></div><ArrowRight aria-hidden size={18}/><div><small>Фактическое окончание</small>
       <strong>{date(report.end)}</strong></div></div>
     {(report.stop||report.incomplete||report.rejected||report.unattempted||report.unknown||report.calendar_only)&&<aside className="chronicle-note">
-      {report.stop&&<p>{{boundary:'Переход остановлен у обязательной сцены.',call:'Переход остановлен для текущего звонка.',protagonist:'Требуется выбор главного героя.',decision:'Переход остановлен для решения игрока.',budget:'Исчерпан лимит обращений к модели.',arrival_error:'Сцена прибытия пока не завершена.'}[report.stop]}</p>}
+      {report.stop&&<p>{report.failure?advanceFailure(report.failure):{boundary:'Переход остановлен у обязательной сцены.',call:'Переход остановлен для текущего звонка.',protagonist:'Требуется выбор главного героя.',decision:'Переход остановлен для решения игрока.',budget:'Оставшегося лимита недостаточно для следующего этапа.',provider_error:'Запрос к модели завершился ошибкой.',story_review:advanceReview(report.review_reason),arrival_error:'Сцена прибытия пока не завершена.'}[report.stop]}</p>}
       {report.end!==report.target&&<p>Запрошенная дата · {date(report.target)}</p>}
       {report.incomplete&&<p>Часть записей истории недоступна. Сравнение использует сохранившиеся снимки.</p>}
       {report.rejected&&<p>Часть предложенных последствий отклонена при проверке.</p>}
@@ -73,6 +80,13 @@ function Contents({report,save,path,openCard}:{report:Report;save:Save;path:stri
       {report.unattempted&&<p>Часть возможностей осталась без рассмотрения.</p>}
       {report.calendar_only&&<p>В этом периоде календарь и объективные процессы обновились автоматически.</p>}
     </aside>}
+    {!!report.wishes?.length && <section className="chronicle-wishes" aria-label="Пожелания на период">
+      <h3>Пожелания на период</h3><p>{report.wish_mode==='authored'?'Заданный сюжет':'Желаемое развитие'}</p><ul>{report.wishes.map((wish,index)=><li key={index}>
+        <strong>{wish.text}</strong>
+        <span>{{fulfilled:'Реализовано полностью',partial:'Реализовано частично',unfulfilled:'Не реализовано',unconfirmed:'Нет подтверждения',pending:'Ожидает продолжения'}[wish.status]}</span>
+        <p>{wish.reason}</p>
+      </li>)}</ul>
+    </section>}
     <nav className="chronicle-tabs" aria-label="Разделы хроники">{(['people','events'] as const).map(value=>
       <button key={value} type="button" aria-pressed={tab===value} onClick={()=>{setTab(value);setPage(0);setActor('');setCategory('')}}>
         {value==='people'?<UsersRound size={17}/>:<ListTree size={17}/>}
@@ -111,7 +125,7 @@ function Contents({report,save,path,openCard}:{report:Report;save:Save;path:stri
   </>;
 }
 
-export function AdvanceChronicle({save,turn,close,openCharacter}:{save:Save;turn:Turn;close:()=>void;openCharacter:(id:string)=>void}) {
+export function AdvanceChronicle({save,turn,close,openCharacter,opening,consume}:{opening:boolean;consume:()=>void;save:Save;turn:Turn;close:()=>void;openCharacter:(id:string)=>void}) {
   const heading=useRef<HTMLHeadingElement>(null);
   const path=`/saves/${save.id}/turns/${turn.id}/chronicle/${encodeURIComponent(turn.active_variant_id)}`;
   const [report,setReport]=useState<Report|null>(null);
@@ -124,17 +138,23 @@ export function AdvanceChronicle({save,turn,close,openCharacter}:{save:Save;turn
       .catch(e=>{if(!controller.signal.aborted)setError(e.message)});
     return ()=>controller.abort();
   },[path,attempt]);
-  return <Dialog open onOpenChange={open=>{if(!open)close()}}>
+  const [playing,setPlaying]=useState(false);
+  const play=()=>{consume();setPlaying(true)};
+  const loadingOpening=opening && !report && !error;
+  const leave=()=>{if(loadingOpening)return;if(opening && report?.chapter)play();else close()};
+  if(playing && report?.chapter) return <ChapterTransition chapter={report.chapter} finish={close}/>;
+  return <Dialog open onOpenChange={open=>{if(!open)leave()}}>
     <DialogContent className="chronicle-dialog" onOpenAutoFocus={e=>{e.preventDefault();heading.current?.focus({preventScroll:true})}}>
-      <header className="chronicle-heading"><span><BookOpen size={18}/> Хроника перехода</span>
+      <header className="chronicle-heading"><span><BookOpen size={18}/> {report?.intermediate?'Промежуточная хроника':'Хроника перехода'}</span>
         <DialogTitle ref={heading} tabIndex={-1}>Что изменилось за это время</DialogTitle>
         <DialogDescription>Ход {turn.sequence} · Вариант {turn.variants.find(v=>v.id===turn.active_variant_id)?.ordinal??1}</DialogDescription>
       </header>
       <div className="chronicle-scroll">
         {error?<div role="alert"><p>{error}</p><Button variant="outline" onClick={()=>setAttempt(a=>a+1)}>Повторить загрузку</Button></div>:
-          report?<Contents report={report} save={save} path={path} openCard={id=>{close();openCharacter(id)}}/>:<p role="status">Загружаем хронику…</p>}
+          report?<Contents report={report} save={save} path={path} openCard={id=>{if(!opening)close();openCharacter(id)}}/>:<p role="status">Загружаем хронику…</p>}
       </div>
-      <footer><Button variant="outline" onClick={close}>Вернуться к игре <ArrowRight size={16}/></Button></footer>
+      <footer>{report?.chapter&&!opening&&<Button variant="ghost" onClick={play}>Повторить переход</Button>}
+        <Button variant="outline" disabled={loadingOpening} onClick={leave}>{loadingOpening||opening&&report?.chapter?'Начать главу':report?.intermediate?'К результату перехода':'Вернуться к игре'} <ArrowRight size={16}/></Button></footer>
     </DialogContent>
   </Dialog>;
 }

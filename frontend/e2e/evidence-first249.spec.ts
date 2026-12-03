@@ -1,4 +1,5 @@
 import {expect, test} from '@playwright/test';
+import {submitTurn} from './turn-job';
 import {defaults} from '../src/types';
 
 for (const mode of ['saved', 'missing', 'uncertain', 'invalid', 'reauthor']) {
@@ -20,9 +21,9 @@ for (const mode of ['saved', 'missing', 'uncertain', 'invalid', 'reauthor']) {
     await page.goto('/');
     const input = page.getByLabel('Своё действие или реплика');
     await input.fill(selection.action);
-    await page.getByRole('button', {name: 'Отправить действие', exact: true}).click();
-    await expect.poll(async () => (await view()).job?.status).toBe(['reauthor','invalid'].includes(mode) ? 'error' : 'saved');
+    const jobId = await submitTurn(page, path, ['reauthor','invalid'].includes(mode) ? 'error' : 'saved');
     const after = await view();
+    expect(after.job.id).toBe(jobId);
     const requests = (await (await request.get(path + '/accounting')).json()).requests;
     expect(requests.filter((r: {job_id: string}) => r.job_id === after.job.id)).toHaveLength(mode === 'invalid' ? 3 : 2);
     await page.reload();

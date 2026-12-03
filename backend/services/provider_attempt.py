@@ -6,6 +6,7 @@ changing provider wire parameters or adding a second production log.
 from contextvars import ContextVar
 import hashlib
 import re
+from llm import ProviderGenerationError
 
 CURRENT = ContextVar('provider_attempt', default=None)
 
@@ -63,7 +64,7 @@ def failed(exc):
         emit(error=failure(exc))
 
 
-class ResponseStreamError(RuntimeError):
+class ResponseStreamError(ProviderGenerationError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code

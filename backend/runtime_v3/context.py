@@ -109,6 +109,10 @@ def project_temporal_context(snapshot, turns, current):
         return
 
 
+class ContextWindowError(ValueError):
+    code = 'budget_preflight'
+
+
 class ContextMessages(list):
     """Wire-compatible list; diagnostics do not consume LLM tokens."""
     def __init__(self, messages, selection):
@@ -737,7 +741,7 @@ from backend.services.token_budget import INPUT_TARGET
 
 def build_context(snapshot, turns, user_text, kind, context_length, reserve, extraction_text=None,
                   validation_feedback=None, recent_turns=6, prompts=None, world_history=None,
-                  target_context_budget=INPUT_TARGET, pacing_decision=None, initiative_decision=None, continuity_decision=None, extraction_contract=EXTRACTION_VERSION, suggestions=(), public_observation=False, max_input=None, period_authority=None):
+                  target_context_budget=INPUT_TARGET, pacing_decision=None, initiative_decision=None, continuity_decision=None, extraction_contract=EXTRACTION_VERSION, suggestions=(), public_observation=False, max_input=None, period_authority=None, chapter_opening=None, wish_tracking=False, interval_author_rules=None):
     from context_builder import estimate
     state = snapshot['world_state']; camera = state['camera']
     if extraction_text is None:
@@ -940,11 +944,20 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         for message in messages:
             if message['content'].startswith('JSON Schema\n'):
                 schema = json.loads(message['content'].split('\n', 1)[1])
+                if wish_tracking:
+                    from backend.runtime_v3.advance_wishes import EXTRACTION, Outcome
+                    outcome_schema = Outcome.model_json_schema()
+                    # References are relative to the complete Extraction schema.
+                    schema.setdefault('$defs', {}).update(outcome_schema.pop('$defs', {}))
+                    schema['properties']['wish_outcomes'] = dict(type='array', items=outcome_schema)
+                    schema.setdefault('required', []).append('wish_outcomes')
+                    rules += '\n' + EXTRACTION
                 if period_authority:
                     from backend.runtime_v3.long_term_agency import Assessment, EXTRACTION_INSTRUCTION
                     schema['properties']['hero_agency'] = Assessment.model_json_schema()
                     schema.setdefault('required', []).append('hero_agency')
-                    rules += '\n' + EXTRACTION_INSTRUCTION
+                    placement = 'внутри каждой episodes[i].delta' if period_authority.interval else 'верхнего уровня'
+                    rules += '\n' + EXTRACTION_INSTRUCTION.replace('{placement}', placement)
                 if not suggestions:
                     schema['properties'].pop('choices', None)
                 if extraction_contract >= 11:
@@ -1077,8 +1090,15 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     if not builder.extraction:
         from backend.services.token_budget import prose_guidance
         rules += '\n' + prose_guidance(state['meta'].get('narrative_detail', 'balanced'))
+    if interval_author_rules:
+        rules = interval_author_rules
+        messages[:] = [m for m in messages if not m['content'].startswith('Авторские настройки стиля и тона')]
     messages.insert(0, dict(role='system', content='Постоянные правила\n'+rules))
     current_input = dict(kind=kind, player_input=user_text)
+    if chapter_opening:
+        current_input['chapter_opening'] = chapter_opening
+        reply_format += (' После actions добавь chapter_title — короткое художественное название главы'
+                         ' на языке истории, без номера главы и без спойлеров.')
     if reply_format:
         current_input['response_format'] = reply_format
     messages.append(block('Текущий ввод', current_input))
@@ -1389,7 +1409,7 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         current.pop('relationship_evidence')
         replace_block('Текущее состояние / GM-only', extraction_state(current, extraction_contract) if builder.extraction else dict(current, knowledge=[]))
     if estimate(messages) > hard_context_limit:
-        raise ValueError(f'Контекст v3 не помещается в выбранную модель ({estimate(messages)} / {hard_context_limit}). Увеличь контекст или уменьши лимит ответа. Критические данные сцены и последние narrative сохранены.')
+        raise ContextWindowError(f'Контекст v3 не помещается в выбранную модель ({estimate(messages)} / {hard_context_limit}). Увеличь контекст или уменьши лимит ответа. Критические данные сцены и последние narrative сохранены.')
     classifier = CharacterContextClassifier()
     counts = {mode: 0 for mode in (FULL_PRESENT, FULL_OBSERVED, FULL_REMOTE, ACTIVE_REFERENCED, COMPACT_REFERENCED, INDEX)}
     for cid in state['characters']: counts[classifier.classify(cid, scope)] += 1

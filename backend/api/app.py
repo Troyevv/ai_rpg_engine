@@ -198,6 +198,10 @@ def create_app(db_path=None, recover=True):
 
     @app.get('/api/saves/{sid}')
     def save(sid: int):
+        with repo.read_snapshot():
+            return save_view(sid)
+
+    def save_view(sid):
         value = repo.get_save(sid)
         value['scene_meta'] = scene_metadata(value['state'])
         value['turns'] = [{**t, 'choices': json.loads(t['choices_json']), 'changes': json.loads(t['changes_json']),

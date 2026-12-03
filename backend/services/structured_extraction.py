@@ -68,7 +68,7 @@ def response_events(stream, cancel_event, on_usage, on_finish):
                 on_usage(dict(prompt_tokens=usage['input_tokens'],completion_tokens=usage['output_tokens'],
                     total_tokens=usage.get('total_tokens',usage['input_tokens']+usage['output_tokens']),
                     prompt_cache_hit_tokens=(usage.get('input_tokens_details') or {}).get('cached_tokens',0),
-                    completion_tokens_details={'reasoning_tokens':(usage.get('output_tokens_details') or {}).get('reasoning_tokens',0)}))
+                    completion_tokens_details={'reasoning_tokens':(usage.get('output_tokens_details') or {}).get('reasoning_tokens')}))
             status=response.get('status')
             reason=(response.get('incomplete_details') or {}).get('reason')
             finish='stop' if kind=='response.completed' and status=='completed' else 'length' if reason=='max_output_tokens' else status or 'failed'

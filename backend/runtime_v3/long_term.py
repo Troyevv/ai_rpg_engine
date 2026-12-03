@@ -7,6 +7,7 @@ accepted resolver results and deterministic process/age transitions are committe
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Literal
+from itertools import pairwise
 from math import ceil, log2
 from pydantic import Field
 from backend.runtime_v3.models import (
@@ -57,14 +58,19 @@ def validate_event_causes(raw, selected_ids):
         raise StructuralDeltaError.combine(errors)
 
 
+MAX_ADVANCE_CALLS = 64
+
+
 class AdvanceRequest(StrictModel):
+    thinking: Literal["off", "low", "high"] | None = None
     autonomy: Autonomy = "player_controlled"
+    wish_mode: Literal["desired", "authored"] = "desired"
     wishes: str = Field(default="", max_length=1000)
     limits: str = Field(default="", max_length=1000)
     forbidden: list[Domain] = Field(default_factory=list, max_length=7)
     amount: int = Field(ge=1, le=200, strict=True)
     unit: Literal["weeks", "months", "years"]
-    max_llm_calls: int | None = Field(default=None, ge=0, le=64, strict=True)
+    max_llm_calls: int | None = Field(default=None, ge=0, le=MAX_ADVANCE_CALLS, strict=True)
     event_mode: Literal["predictable", "balanced", "unpredictable", "fateful"] = "balanced"
     resume_id: str | None = Field(default=None, min_length=1, max_length=128)
     reason: str = Field(default="", max_length=1000)
@@ -144,15 +150,15 @@ def player_interruption(boundaries, controlled, start, version):
                 minute=max(start, event["due_minute"]), source_id=event["id"])
 
 
-def destination(snapshot, request):
+def destination(snapshot, request, *, calendar_weeks=False):
     state = snapshot["world_state"]
     if not request.resume_id:
-        return target_minute(state, request.amount, request.unit)
+        return target_minute(state, request.amount, request.unit, calendar_weeks=calendar_weeks)
     prior = snapshot.get("last_long_term_advance") or {}
     original = AdvanceRequest.model_validate(prior["request"]) if prior.get("request") else None
     if (not original or continuation_id(snapshot, prior) != request.resume_id
             or any(getattr(original, k) != getattr(request, k) for k in
-                   ("amount", "unit", "event_mode", "reason", "autonomy", "wishes", "limits", "forbidden"))):
+                   ("amount", "unit", "event_mode", "reason", "autonomy", "wishes", "wish_mode", "limits", "forbidden"))):
         raise ValueError("Этот переход уже завершён или исходный мир изменился.")
     return prior["requested_target"]
 
@@ -163,14 +169,33 @@ def new_contract(snapshot, request, extraction_version):
     previous = snapshot.get("last_long_term_advance") or {}
     if request.resume_id and "branch_root" not in previous.get("delegation", {}):
         return 2
-    return 3
+    if request.resume_id and not previous.get("chapter_contract"):
+        return 3
+    return 4
+
+
+def track_wishes(snapshot, request, contract):
+    prior = snapshot.get('last_long_term_advance') or {}
+    return contract == 4 and bool(request.wishes.strip()) and (not request.resume_id or 'wish_threads' in prior)
+
+
+def automatic_call_limit(estimate, *, interval, start, target):
+    # The forecast guides planning. Only new interval jobs receive the advertised
+    # headroom for later commitments and extraction repairs. Replays use their saved cap.
+    return MAX_ADVANCE_CALLS if interval and start < target else estimate
+
+
+def interval_count(start, target, span, boundaries):
+    """Count split windows without stepping through individual minutes or days."""
+    cuts = sorted({minute for minute in boundaries if start < minute < target})
+    return sum(ceil((end - begin) / span) for begin, end in pairwise([start, *cuts, target]))
 
 
 def period_budget(snapshot, start, target, config):
     """Logarithmic horizons. Large casts add shared periods, never calls per actor."""
     if start == target:
         pending = (snapshot.get('last_long_term_advance') or {}).get('pending_stages', [])
-        return 0, len(pending)
+        return 0, len(pending) + int(bool(config.get('_lta_interval') and 'arrival' in pending and not snapshot['last_long_term_advance'].get('arrival_draft')))
     state = snapshot['world_state']
     profile = profile_of(state)
     dates = [current_time(state, minute)['date'] for minute in (start, target)]
@@ -187,11 +212,24 @@ def period_budget(snapshot, start, target, config):
     if config.get("context_length", 32768) < 16384 and cast > 4:
         periods += 1
     periods = min(24, periods)
+    settings = config.get('long_term_advance') or {}
+    repairs = 0
+    if config.get('_lta_recovery') and settings.get('wishes'):
+        from backend.runtime_v3.advance_wishes import threads
+        lines = len(threads(snapshot, settings['wishes']))
+        periods = max(periods, min(24, lines))
+        repairs = min(6, lines)
     phone = state["meta"]["communication"]
-    return periods, 2 * periods + 1 + int(bool(phone.get("social") and phone.get("presentation") == "phone"))
+    expected = periods
+    if config.get('_lta_interval'):
+        previous = snapshot.get('last_long_term_advance') or {}
+        span = previous.get('period_span') if settings.get('resume_id') else None
+        span = span or max(1, ceil((target - start) / periods))
+        expected = interval_count(start, target, span, (b['due_minute'] for b in temporal_boundaries(state)))
+    return periods, 2 * expected + repairs + 1 + int(bool(config.get("_lta_interval"))) + int(bool(phone.get("social") and phone.get("presentation") == "phone"))
 
 
-def plan(snapshot, request, history=None, *, version=None, until=None, visits=None, hero_periods=False):
+def plan(snapshot, request, history=None, *, version=None, until=None, visits=None, hero_periods=False, calendar_weeks=False, wish_threads=()):
     if version is None:
         from backend.runtime_v3.player_actions import EXTRACTION_VERSION
         version = EXTRACTION_VERSION
@@ -200,10 +238,10 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
     request = AdvanceRequest.model_validate(request)
     s = snapshot["world_state"]
     start = s["meta"]["world_time"]
-    target = destination(snapshot, request) if until is None else until
+    target = destination(snapshot, request, calendar_weeks=calendar_weeks) if until is None else until
     # Disallow embedding retrieval here: candidate ordering is a pure projection.
     scope = RelevanceResolver().resolve(
-        snapshot, request.reason, world_history=history, completed_narrative=""
+        snapshot, '\n'.join([request.reason, *(w['text'] for w in wish_threads if not w['complete'])]), world_history=history, completed_narrative=""
     )
     levels = relevance(snapshot, scope)
     controlled = s["camera"]["controlled_actor_id"]
@@ -260,6 +298,19 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
             needs_player,
             tuple(domains),
         )
+
+    for item in wish_threads:
+        if item['complete'] or item.get('blocked') == 'lta_explicit_limit':
+            continue
+        if request.wish_mode == 'authored' and any(w['id'] in item.get('follows', []) and
+                not w['complete'] and not w.get('obstacle') and w.get('blocked') != 'lta_explicit_limit'
+                for w in wish_threads):
+            continue
+        actors = item['actors'] or [controlled or s['camera']['pov_actor_id'] or next(iter(s['characters']), None)]
+        living = [cid for cid in actors if cid in s['characters'] and s['characters'][cid]['life_status'] != 'dead']
+        if living:
+            focus = controlled if controlled in living else living[0]
+            add('wish', item['id'], [focus], actual, 120)
 
     for event in due:
         actors = event["character_ids"]
@@ -468,9 +519,36 @@ def advance_clock(snapshot, minute, batch, *, age_portraits=False):
     return snapshot
 
 
+def preserves_outcomes(before, accepted, revised):
+    """A repair may add facts; it cannot silently retract an accepted independent result."""
+    for section, rows in accepted.history.items():
+        if section == 'turns':
+            continue
+        for row in rows:
+            # This derived patch aggregates all upserts for an episode. Adding a
+            # valid home changes the patch even when every previously accepted
+            # row survives. Compare the canonical rows below and keep checking
+            # every independent event, movement and domain receipt verbatim.
+            if section == 'state_changes' and 'upserts' in row:
+                continue
+            if row not in revised.history[section]:
+                return False
+    for section, rows in accepted.state.items():
+        if section in ('meta','camera') or rows == before[section]:
+            continue
+        if not isinstance(rows, dict):
+            if revised.state[section] != rows:
+                return False
+            continue
+        for key in rows.keys() | before[section].keys():
+            if rows.get(key) != before[section].get(key) and revised.state[section].get(key) != rows.get(key):
+                return False
+    return True
+
+
 def _run_period(snapshot, request, *, generate=None, config=None, history=None, cancelled=None,
                 recorded_groups=None, on_candidate=None, projection=None, period_id=None,
-                selected_group=None, turn_id=None, authority=None):
+                selected_group=None, turn_id=None, authority=None, wishes=(), preceding=(), material=None, progress=lambda stage: None):
     """Narrative + Extraction, optionally one repair within the same total budget.
 
     Failed/unselected groups remain unresolved. Deterministic transitions are
@@ -600,10 +678,13 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
             situation=camera["world_state"]["camera"]["situation"],
             actors={cid: c["situation"] for cid, c in camera["world_state"]["characters"].items()
                     if c.get("situation") and cid in camera["_background_actor_ids"]})
+        if wishes:
+            camera['_background_actor_ids'] = sorted(set(camera['_background_actor_ids']) |
+                {cid for w in wishes for cid in w['actors'] if authority or cid != protected})
         camera["world_state"]["camera"]["situation"] = ""
         for c in camera["world_state"]["characters"].values():
             c["situation"] = ""
-        agency_rules = authority.instructions() + " " if authority else (
+        agency_rules = authority.instructions(tracked=config.get('_wish_tracking', False)) + " " if authority else (
             "Это самостоятельная жизнь NPC, не следующий обмен репликами в прошлой сцене. "
             "EXTERNAL actor не участвует и не становится свидетелем фоновых событий; "
             "не обращайся к нему и не используй его прошлое присутствие как текущий контакт. "
@@ -632,7 +713,8 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                 ensure_ascii=False,
             )
         )
-        if period_id:
+        authored = bool(wishes and request.wish_mode == 'authored' and config.get('_lta_recovery'))
+        if period_id and not authored:
             instruction = instruction.replace("Для действительно нового человека достаточно минимальных известных сведений. ", "")
             instruction += (" Характер развития: " + projection.policy["period_direction"]
                 + ". Рассмотри жизнь в сеттинге за этот период: работу, учёбу, семью, круг общения, "
@@ -643,6 +725,10 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                 "обоснованные изменения прежнего профиля. Для значимого нового NPC заполни "
                 "общедоступные исходные поля карточки и известные атрибуты. Частные сведения оформляй через Facts/Knowledge. "
                 "Укажи portrait_form=human для человеческого облика, neutral для иного. Уважай ограничения риска.")
+        if wishes:
+            from backend.runtime_v3 import advance_wishes
+            instruction += advance_wishes.instructions(wishes, request.wish_mode, camera['world_state'], actor,
+                                                       (history or {}).get('events', []))
         group_key = [c.id for c in group]
         namespace = identity("advance-group", *([period_id] if period_id else []), sorted(group_key))
         group_policy = deepcopy(projection.policy)
@@ -658,7 +744,20 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
         if config.get('_extraction_contract',1) >= 6:
             instruction=instruction.replace('events и information_events','scene_steps')
         with_arrival = config.get('_extraction_contract',1) >= 10 and not period_id and group_index == len(chosen)-1
+        if authored:
+            group_policy['outcome'] = dict(group_policy['outcome'], period_wishes=[
+                dict(id=w['id'], actors=w['actors'], follows=w.get('follows', [])) for w in wishes],
+                guarantee='authored_events_subject_to_canon_risk_agency')
+            instruction += (' Принятые перемены предыдущих периодов, доступные этой точке зрения: ' +
+                json.dumps(advance_wishes.known_progress(preceding, camera['world_state'], actor,
+                           (history or {}).get('events', [])), ensure_ascii=False))
         narrative_instruction = instruction
+        if authored:
+            narrative_instruction += (' Верни JSON с полем scene (готовая художественная сцена) и wish_targets. '
+                'Для проверяемого ключевого события зафиксируй целевое состояние, даже если сцена раскрывает '
+                'только первый шаг. Формат wish_targets: [{wish_id,evidence:[{kind,actor,target,value,co_residents}]}]. '
+                'kind: relation, residence, household или role. Для household укажи ID переезжающего, места и '
+                'всех сожителей. Используй существующие ID. Для остальных целей оставь список пустым.')
         if with_arrival:
             from backend.runtime_v3.narrative_frame import EXPLICIT_FORMAT, CHOICE_CONTRACT
             destination = current_time(original, report['actual_target'])
@@ -680,94 +779,122 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
         narrative = ""
         max_input = config.get("_budget_caps", {}).get("max_input")
         try:
-            messages = build_context(
-                camera,
-                [],
-                narrative_instruction,
-                "background",
-                config.get("context_length", 32768),
-                config.get("max_tokens", 2000),
-                max_input=max_input, prompts=config.get("_prompts"),
-                world_history=history,
-                pacing_decision=group_policy, extraction_contract=version,
-            )
-            if with_arrival:
-                from backend.runtime_v3.context_contract import PROSE_ONLY_OUTPUT
-                for message in messages:
-                    if message['role'] == 'system':
-                        message['content'] = message['content'].replace(PROSE_ONLY_OUTPUT, '').replace('Не выводи варианты действий.', '')
-            from backend.services.token_budget import preflight_downstream, extraction_output, extraction_reserve
-            from context_builder import estimate
-            preflight_downstream(config, lambda reserve: build_context(camera, [], instruction, 'background',
-                config['context_length'],reserve,max_input=max_input,extraction_text='',period_authority=authority,extraction_contract=version,prompts=config.get('_prompts'),
-                world_history=history,pacing_decision=messages.selection['pacing'],initiative_decision=messages.selection['initiative']),
-                'long_term_extraction')
-            report["llm_calls"] += 1
-            from backend.services.letter_sources import generate_result
-            narrative, artifacts = generate_result(generate, "long_term_narrative", messages,
-                config.get("max_tokens", 2000), config.get("temperature", 0.8), camera['world_state'],
-                context_key=([period_id, *group_key] if period_id else group_key))
-            if with_arrival:
-                try:
-                    wire = json.loads(narrative)
-                except ValueError:
-                    wire = None
-                private = _scene_text(wire.get('scene')) if isinstance(wire, dict) else None
-                if isinstance(private, str):
-                    narrative = private
-                    from backend.services.letter_sources import enabled, parse
-                    artifacts = parse(narrative) if enabled(camera['world_state']) else []
-                    public = _scene_text(wire.get('arrival'))
-                    if isinstance(public, str) and public.strip():
-                        frame = {'actions': wire.get('actions')}
-                        # Replayed stages can carry an older authoring contract.
-                        if any(m['content'].startswith('Текущий ввод\n') and EXPLICIT_FORMAT in m['content']
-                               for m in messages):
-                            frame['_explicit_speech'] = True
-                        arrival = (report['actual_target'], public, frame)
+            if material is None:
+                messages = build_context(
+                    camera,
+                    [],
+                    narrative_instruction,
+                    "background",
+                    config.get("context_length", 32768),
+                    config.get("max_tokens", 2000),
+                    max_input=max_input, prompts=config.get("_prompts"),
+                    world_history=history,
+                    pacing_decision=group_policy, extraction_contract=version,
+                )
+                if with_arrival or authored:
+                    from backend.runtime_v3.context_contract import PROSE_ONLY_OUTPUT
+                    for message in messages:
+                        if message['role'] == 'system':
+                            message['content'] = message['content'].replace(PROSE_ONLY_OUTPUT, '').replace('Не выводи варианты действий.', '')
+                from backend.services.token_budget import preflight_downstream, extraction_output, extraction_reserve
+                from context_builder import estimate
+                preflight_downstream(config, lambda reserve: build_context(camera, [], instruction, 'background',
+                    config['context_length'],reserve,max_input=max_input,extraction_text='',period_authority=authority,wish_tracking=bool(wishes),extraction_contract=version,prompts=config.get('_prompts'),
+                    world_history=history,pacing_decision=messages.selection['pacing'],initiative_decision=messages.selection['initiative']),
+                    'long_term_extraction')
+                report["llm_calls"] += 1
+                from backend.services.letter_sources import generate_result
+                narrative, artifacts = generate_result(generate, "long_term_narrative", messages,
+                    config.get("max_tokens", 2000), config.get("temperature", 0.8), camera['world_state'],
+                    context_key=([period_id, *group_key] if period_id else group_key))
+                if authored and narrative.lstrip().startswith(('{','```')):
+                    from backend.runtime_v3.structured_payload import object_payload
+                    wire, _ = object_payload(narrative)
+                    narrative = _scene_text(wire.get('scene'))
+                    if not isinstance(narrative, str):
+                        raise ValueError('Модель не вернула текст сцены периода.')
+                    advance_wishes.bind_targets(wishes, wire.get('wish_targets', []), resolution_state)
+                if with_arrival:
+                    try:
+                        wire = json.loads(narrative)
+                    except ValueError:
+                        wire = None
+                    private = _scene_text(wire.get('scene')) if isinstance(wire, dict) else None
+                    if isinstance(private, str):
+                        narrative = private
+                        from backend.services.letter_sources import enabled, parse
+                        artifacts = parse(narrative) if enabled(camera['world_state']) else []
+                        public = _scene_text(wire.get('arrival'))
+                        if isinstance(public, str) and public.strip():
+                            frame = {'actions': wire.get('actions')}
+                            # Replayed stages can carry an older authoring contract.
+                            if any(m['content'].startswith('Текущий ввод\n') and EXPLICIT_FORMAT in m['content']
+                                   for m in messages):
+                                frame['_explicit_speech'] = True
+                            arrival = (report['actual_target'], public, frame)
+            else:
+                narrative, supplied_delta, messages = material
+                from backend.services.letter_sources import enabled, parse
+                artifacts = parse(narrative) if enabled(camera['world_state']) else []
             if cancelled is not None and cancelled.is_set():
                 return None
             if not narrative.strip():
                 raise ValueError("Пустой результат длительного перехода.")
-            update = extraction_output(config,estimate([{'content':narrative}]))
+            update = extraction_output(config,estimate([{'content':narrative}])) if material is None else 0
             feedback = None
             from backend.runtime_v3.scene_repair import SceneCandidate
             semantic_candidate = SceneCandidate(resolution_state, narrative, '', turn,
                 namespace=namespace,
                 version=config.get('_extraction_contract', 1), on_record=(lambda audit:on_candidate(messages,audit)) if on_candidate else None) if config.get('_extraction_contract', 1) >= 6 else None
             current_policy = config.get('_extraction_contract',1) >= 10
-            for attempt in range(1 if current_policy else 2):
+            repair_wish = material is None and bool(config.get('_lta_recovery') and wishes)
+            fallback = None
+            for attempt in range(2 if repair_wish or not current_policy else 1):
                 payload = None
                 try:
-                    messages = build_context(
-                        camera,
-                        [],
-                        instruction,
-                        "background",
-                        config.get("context_length", 32768),
-                        extraction_reserve(config, update),
-                        max_input=max_input, extraction_text=narrative, period_authority=authority,
-                        extraction_contract=config.get("_extraction_contract", 1),
-                        validation_feedback=feedback,
-                        pacing_decision=messages.selection["pacing"],
-                        initiative_decision=messages.selection["initiative"],
-                        prompts=config.get("_prompts"),
-                        world_history=history,
-                    )
-                    report["llm_calls"] += 1
-                    payload = "".join(
-                        generate(
-                            "long_term_extraction" if attempt == 0 else "long_term_repair",
-                            messages,
-                            update,
-                            0.1,
-                            context_key=([period_id, *group_key] if period_id else group_key),
-                            response_format={"type": "json_object"},
+                    if material is None:
+                        messages = build_context(
+                            camera,
+                            [],
+                            instruction,
+                            "background",
+                            config.get("context_length", 32768),
+                            extraction_reserve(config, update),
+                            max_input=max_input, extraction_text=narrative, period_authority=authority, wish_tracking=bool(wishes),
+                            extraction_contract=config.get("_extraction_contract", 1),
+                            validation_feedback=feedback,
+                            pacing_decision=messages.selection["pacing"],
+                            initiative_decision=messages.selection["initiative"],
+                            prompts=config.get("_prompts"),
+                            world_history=history,
                         )
-                    )
+                        report["llm_calls"] += 1
+                        payload = "".join(
+                            generate(
+                                "long_term_extraction" if attempt == 0 else "long_term_repair",
+                                messages,
+                                update,
+                                0.1,
+                                context_key=([period_id, *group_key] if period_id else group_key),
+                                response_format={"type": "json_object"},
+                            )
+                        )
+                    else:
+                        payload = deepcopy(supplied_delta)
+                    original_wire = payload
                     assessment = None
+                    outcomes = []
+                    if wishes:
+                        from backend.runtime_v3.structured_payload import object_payload
+                        payload, _ = object_payload(payload)
+                        outcomes = payload.pop('wish_outcomes', [])
                     if authority:
-                        payload, assessment = authority.read(payload)
+                        try:
+                            payload, assessment = authority.read(payload)
+                        except AgencyBoundary as exc:
+                            if not repair_wish or exc.code != 'lta_assessment_missing':
+                                raise
+                            raise StructuralDeltaError('Отсутствует или некорректна обязательная оценка hero_agency.', exc.code, repairable=True) from exc
 
                     def apply_group(raw):
                         if raw.final_scene.get("elapsed_minutes", 0) != 0:
@@ -779,10 +906,12 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                                for row in raw.records["births"]):
                             raise ValueError("Рождение не входит в причины выбранной фоновой группы.")
                         promotions = prepare(raw, result, [c.id for c in group], full_cards=bool(period_id))
-                        allowed = {cid for c in group for cid in c.actor_ids if authority or cid != protected}
+                        allowed = set(camera['_background_actor_ids'])
+                        if material is not None:
+                            allowed.update(promotions)
                         # Prevent arbitrary remote facets and unscheduled player choices from
                         # hitchhiking on an accepted NPC group. Knowledge still needs #76 proof.
-                        if len(raw.records["events"]) > 8:
+                        if material is None and len(raw.records["events"]) > 8:
                             raise ValueError("Лимит событий группы превышен.")
                         if not current_policy:
                             validate_event_causes(raw, [c.id for c in group])
@@ -823,7 +952,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                             mode="background",
                             protected_actor_id=protected,
                             period_authority=authority, hero_assessment=assessment,
-                            advance_external=config.get("_lta_contract") == 3,
+                            advance_external=config.get("_lta_contract", 1) >= 3,
                             protected_knowledge_actor_ids=[protected] if protected else [],
                             pacing_decision=messages.selection["pacing"],
                             initiative_decision=messages.selection["initiative"],
@@ -864,6 +993,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                                 raise ValueError("Изменение мира без принятого события исхода.")
                         return resolved
 
+                    progress('validate')
                     if current_policy:
                         from backend.runtime_v3.consequences import resolve_consequences
                         def resolve_group(raw):
@@ -883,14 +1013,26 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                             raw = compile_semantic(raw, resolution_state, narrative, turn,
                                 namespace=namespace)
                         resolved = apply_group(raw)
+                    rejected = [w for w in resolved.warnings if w.get('action') in
+                                ('skip_group','skip_section','skip_claim','preserve_scene')]
+                    if repair_wish and attempt == 0 and rejected and report['llm_calls'] < request.max_llm_calls:
+                        fallback = raw, resolved, outcomes
+                        report['diagnostics'].extend(rejected)
+                        feedback = semantic_candidate.feedback(rejected, original_wire)
+                        continue
+                    if fallback and not preserves_outcomes(resolution_state, fallback[1], resolved):
+                        raw, resolved, outcomes = fallback
                     break
                 except (StructuralDeltaError, ValueError) as exc:
                     if not isinstance(exc, StructuralDeltaError):
                         exc = StructuralDeltaError(str(exc), 'long_term_outcome_invalid', repairable=True)
-                    can_repair = (not current_policy and payload is not None and attempt == 0 and exc.repairable
+                    can_repair = ((repair_wish or not current_policy) and payload is not None and attempt == 0 and exc.repairable
                                   and report['llm_calls'] < request.max_llm_calls)
                     report['diagnostics'].extend(exc.diagnostics('long_term_repair' if can_repair else 'unresolved_group'))
                     if not can_repair:
+                        if fallback:
+                            raw, resolved, outcomes = fallback
+                            break
                         raise exc
                     feedback = semantic_candidate.feedback(exc.diagnostics('long_term_repair'), payload) if semantic_candidate else repair_feedback(exc.diagnostics('long_term_repair'), payload, resolution_state)
             # Restore camera only; off-camera location changes remain canonical.
@@ -900,6 +1042,14 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                 if location != result["world_state"]["characters"][protected]["location_id"]:
                     resolved.state["camera"].update(location_id=location, present_character_ids=[protected],
                                                     situation="", remote_interactions=[], observed_character_ids=[])
+            if material is not None:
+                # A background endpoint belongs to its own camera. Apply only proven
+                # departures to the player's cast; sharing an address grants no sight.
+                moved = {m['actor_id'] for m in resolved.history['movements']}
+                arrival_camera = resolved.state['camera']
+                for field in ('present_character_ids', 'observed_character_ids'):
+                    arrival_camera[field] = [cid for cid in arrival_camera[field] if cid not in moved or
+                                             resolved.state['characters'][cid]['location_id'] == arrival_camera['location_id']]
             from backend.runtime_v3.remote import release_call_channel
 
             for event in resolved.history["events"]:
@@ -938,8 +1088,21 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
             publish_cards(result, resolved)
             partial = any(w.get("action") in ("skip_group", "skip_section", "skip_claim", "preserve_scene")
                           for w in resolved.warnings)
+            if wishes:
+                advance_wishes.record(wishes, outcomes, resolution_state, resolved, turn, namespace, partial)
+                if authored:
+                    for item in wishes:
+                        if item['complete']:
+                            item.pop('blocked', None)
+                            item.pop('rejection', None)
+                        elif not item.get('obstacle'):
+                            item['blocked'] = 'rejected' if partial else 'unaddressed'
+                            for warning in resolved.warnings:
+                                if warning.get('code') in ('residence_transition_invalid', 'risk_denied'):
+                                    item['rejection'] = ('unknown_home' if warning.get('reason') == 'Runtime v3: unknown residence location'
+                                                         else warning['code'])
             for section, rows in resolved.history.items():
-                if section == 'turns' and config.get('_lta_contract') == 3 and partial:
+                if section == 'turns' and config.get('_lta_contract', 1) >= 3 and partial:
                     continue  # Rejected actions in the draft cannot become literary canon.
                 if section in ('movements', 'relationship_changes', 'state_changes'):
                     # Several accepted groups may share a turn ID. Keep the
@@ -983,6 +1146,8 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                 )
                 break
         except AgencyBoundary as exc:
+            for item in wishes:
+                item['blocked'] = exc.code
             report["diagnostics"].append(dict(kind="lta_agency", code=exc.code))
             if exc.code == "player_decision":
                 report.update(actual_target=minute, interruption=dict(kind="hero_decision", minute=minute))
@@ -991,11 +1156,17 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
             report["unresolved"].extend(dict(id=c.id, reason="player_decision" if exc.domain else "rejected")
                                         for c in group)
         except (ValueError, StructuralDeltaError, BackgroundGenerationError) as exc:
-            if config.get('_lta_contract') != 3 and config.get('_extraction_contract',1) >= 10 and narrative.strip():
+            if isinstance(exc, BackgroundGenerationError) and config.get('_lta_recovery'):
+                # The period's clock and provisional targets have not been committed.
+                exc.calls = report['llm_calls']
+                raise
+            if config.get('_lta_contract', 1) < 3 and config.get('_extraction_contract',1) >= 10 and narrative.strip():
                 batch['turns'].append(dict(id=identity('advance-prose',turn,[c.id for c in group],narrative),
                     turn_id=turn, sequence=turn-1, narrative=narrative, player_input='',
                     player_observed=False, camera_before=deepcopy(resolution_state['camera']),
                     camera=deepcopy(resolution_state['camera']), game_time_before=minute,world_time=minute))
+            for item in wishes:
+                item['blocked'] = 'rejected'
             report["diagnostics"].append(
                 dict(
                     kind="unresolved_group",
@@ -1052,7 +1223,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
 
 
 def run(snapshot, request, *, generate=None, config=None, history=None, cancelled=None,
-        recorded_groups=None, on_candidate=None, checkpoint=None, recovered=None, spent=0):
+        recorded_groups=None, on_candidate=None, checkpoint=None, stage_checkpoint=None, recovered=None, spent=0, progress=lambda stage, report=None: None):
     request = AdvanceRequest.model_validate(request)
     config = config or {}
     if '_extraction_contract' not in config:
@@ -1060,6 +1231,12 @@ def run(snapshot, request, *, generate=None, config=None, history=None, cancelle
         if EXTRACTION_VERSION >= 10:
             config = dict(config, _extraction_contract=EXTRACTION_VERSION)
             config.setdefault('_lta_contract', new_contract(snapshot, request, EXTRACTION_VERSION))
+            if config['_lta_contract'] == 4:
+                prior = snapshot.get('last_long_term_advance') or {}
+                config.setdefault('_lta_interval', not request.resume_id or bool(prior.get('interval_contract')))
+                config.setdefault('_lta_recovery', not request.resume_id or bool(prior.get('recovery_contract')))
+            if track_wishes(snapshot, request, config['_lta_contract']):
+                config['_wish_tracking'] = True
     options = dict(generate=generate, config=config, history=history, cancelled=cancelled,
                    on_candidate=on_candidate)
     if config.get('_lta_contract', 1) == 1:
@@ -1067,4 +1244,4 @@ def run(snapshot, request, *, generate=None, config=None, history=None, cancelle
             request = request.model_copy(update={'max_llm_calls': 4})
         return _run_period(snapshot, request, recorded_groups=recorded_groups, **options)
     from backend.runtime_v3.long_term_periods import advance
-    return advance(snapshot, request, checkpoint=checkpoint, recovered=recovered, spent=spent, **options)
+    return advance(snapshot, request, checkpoint=checkpoint, stage_checkpoint=stage_checkpoint, recovered=recovered, spent=spent, progress=progress, **options)

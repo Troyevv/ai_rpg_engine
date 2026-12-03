@@ -1,5 +1,5 @@
 import { Choice } from "@/components/ui/choice";
-import { formatDateLabel } from "./gameDate";
+import { profileDate } from "./gameDate";
 import { useEffect, useRef, useState } from "react";
 import { Hourglass, ArrowRight } from "lucide-react";
 import { api } from "./api";
@@ -12,7 +12,7 @@ import {
   DialogDescription,
 } from "./components/ui/dialog";
 import { SceneClock } from "./SceneClock";
-import type { Save } from "./types";
+import type { ModelConfig, Save } from "./types";
 import "./styles/game-management.css";
 
 const autonomyModes = {
@@ -22,7 +22,7 @@ const autonomyModes = {
 } as const;
 const boundaries = {
   player_controlled: "Герой живёт обычной жизнью. Перед значимым добровольным решением переход остановится.",
-  natural: "Герой следует своему характеру и целям. Переезд, семья, смена жизненных ценностей и крупные перемены карьеры требуют твоего решения.",
+  natural: "Герой может начать отношения, выбрать учёбу, работу или жильё. Перед радикальным или необратимым выбором игра спросит тебя.",
   full: "Ведущий может выбирать жизненный путь героя. Согласие других персонажей, правила мира и твои запреты обязательны.",
 };
 const restrictions = {
@@ -37,7 +37,9 @@ const restrictions = {
 type Restriction = keyof typeof restrictions;
 
 export type AdvanceRequest = {
+  thinking?: ModelConfig["thinking"] | null;
   autonomy: keyof typeof autonomyModes;
+  wish_mode?: "desired" | "authored";
   wishes: string;
   limits: string;
   forbidden: Restriction[];
@@ -61,6 +63,8 @@ const guidance: Record<AdvanceRequest["event_mode"], string> = {
   fateful: "Крупные жизненные перемены вероятнее, если для них есть основания.",
 };
 type Preview = {
+  thinking_supported: boolean;
+  automatic_limit: number;
   estimated_calls: number;
   revision: number;
   label: string;
@@ -71,34 +75,36 @@ type Preview = {
 export function LongTermAdvance({
   save,
   disabled,
-  contextLength,
+  modelConfig,
   submit,
   open,
   onOpenChange: setOpen,
 }: {
   save: Save;
   disabled: boolean;
-  contextLength: number;
+  modelConfig: ModelConfig;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   submit: (request: AdvanceRequest) => Promise<void>;
 }) {
+  const contextLength = modelConfig.context_length;
+  const [resumeThinking, setResumeThinking] = useState<ModelConfig["thinking"]>();
   const [request, setRequest] = useState<AdvanceRequest>({
     amount: 1,
     unit: "years",
     max_llm_calls: null,
     event_mode: "balanced",
     reason: "",
-    autonomy: "player_controlled", wishes: "", limits: "", forbidden: [],
+    autonomy: "player_controlled", wish_mode: "desired", wishes: "", limits: "", forbidden: [],
   });
   const continuation = save.state.last_long_term_advance?.continuation;
-  const [resume, setResume] = useState(!!save.state.last_long_term_advance?.decision_played && !!continuation);
+  const [resume, setResume] = useState(!!continuation && (!save.state.last_long_term_advance?.interruption || !!save.state.last_long_term_advance?.decision_played));
   const continuing = resume && !!continuation;
   const [resumeBudget, setResumeBudget] = useState<number | null>();
   const effective = continuing ? {
-    ...request, ...continuation, autonomy: continuation.autonomy ?? "player_controlled",
-    wishes: continuation.wishes ?? "", limits: continuation.limits ?? "", forbidden: continuation.forbidden ?? [],
-    max_llm_calls: resumeBudget === undefined ? continuation.max_llm_calls : resumeBudget,
+    ...request, ...continuation, thinking: resumeThinking ?? continuation.thinking, autonomy: continuation.autonomy ?? "player_controlled",
+    wish_mode: continuation.wish_mode ?? "desired", wishes: continuation.wishes ?? "", limits: continuation.limits ?? "", forbidden: continuation.forbidden ?? [],
+    max_llm_calls: resumeBudget ?? null,
   } : request;
   const [result, setResult] = useState<{ key: string; value: Preview } | null>(
     null,
@@ -111,7 +117,7 @@ export function LongTermAdvance({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const locked = useRef(false);
-  const key = JSON.stringify([save.id, save.revision, effective, contextLength, retry, open]);
+  const key = JSON.stringify([save.id, save.revision, effective, contextLength, modelConfig.provider, modelConfig.model, retry, open]);
   // These bounds mirror the existing API schema, not additional simulation limits.
   const valid =
     Number.isInteger(effective.amount) &&
@@ -123,26 +129,28 @@ export function LongTermAdvance({
   useEffect(() => {
     if (!open || !valid) return;
     const controller = new AbortController();
-    setResult(null);
-    setFailure(null);
-    api<Preview>(
-      `/saves/${save.id}/long-term/preview?context_length=${contextLength}`,
-      effective,
-      "POST",
-      controller.signal,
-    )
-      .then((value) => {
-        if (!controller.signal.aborted) setResult({ key, value });
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setFailure({ key, message: e.message });
-      });
-    return () => controller.abort();
+    const timer = window.setTimeout(() => {
+      api<Preview>(
+        `/saves/${save.id}/long-term/preview?context_length=${contextLength}&provider=${modelConfig.provider}&model=${encodeURIComponent(modelConfig.model)}`,
+        effective,
+        "POST",
+        controller.signal,
+      )
+        .then((value) => {
+          if (!controller.signal.aborted) { setFailure(null); setResult({ key, value }); }
+        })
+        .catch((e) => {
+          if (!controller.signal.aborted) setFailure({ key, message: e.message });
+        });
+    }, 300);
+    return () => { window.clearTimeout(timer); controller.abort(); };
   }, [key, valid]);
   useEffect(() => {
     setSubmitError("");
   }, [open, request]);
-  const preview = result?.key === key ? result.value : null;
+  const preview = result?.value;
+  const supportsThinking = modelConfig.provider === "deepseek" && preview?.thinking_supported;
+  const currentPreview = failure?.key !== key && valid && result?.key === key && result.value.revision === save.revision;
   const error = failure?.key === key ? failure.message : null;
   return (
     <Dialog
@@ -183,15 +191,14 @@ export function LongTermAdvance({
               locked.current ||
               disabled ||
               !valid ||
-              !preview ||
-              preview.revision !== save.revision
+              !currentPreview
             )
               return;
             locked.current = true;
             setSubmitting(true);
             setSubmitError("");
             try {
-              await submit(effective);
+              await submit({...effective, thinking: supportsThinking ? effective.thinking ?? "off" : "off"});
               setOpen(false);
             } catch (e) {
               setSubmitError((e as Error).message);
@@ -251,14 +258,26 @@ export function LongTermAdvance({
                 {Object.entries(autonomyModes).map(([value, label]) =>
                   <option key={value} value={value} disabled={value !== "player_controlled" && !save.state.controlled_actor_id}>{label}</option>)}
               </Choice>
-              <span className="muted">{boundaries[effective.autonomy]}</span>
+              <span className="muted">{continuing && effective.autonomy==='natural' && !save.state.last_long_term_advance?.scene_calls
+                ? 'Для этого сохранённого перехода переезд, семья, смена ценностей и крупные перемены карьеры требуют твоего решения.'
+                : boundaries[effective.autonomy]}</span>
+            </label>
+            <label className="management-field">
+              Режим пожеланий
+              <Choice aria-label="Режим пожеланий" value={effective.wish_mode ?? "desired"} disabled={continuing}
+                onValueChange={value => setRequest({...request, wish_mode: value as AdvanceRequest["wish_mode"]})}>
+                <option value="desired">Желаемое развитие</option>
+                <option value="authored">Заданный сюжет</option>
+              </Choice>
             </label>
             <label className="management-field">
               Пожелания на период
               <textarea rows={2} disabled={continuing} maxLength={1000} value={effective.wishes}
                 placeholder="Например, уделять больше времени учёбе и близким"
                 onChange={e => setRequest({...request, wishes: e.target.value})} />
-              <span className="muted">Пожелания задают направление. Исход и взаимность зависят от обстоятельств.</span>
+              <span className="muted">{effective.wish_mode === "authored"
+                ? "Ты задаёшь ключевые события. Ведущий раскрывает их причины и последствия. За пределами выбранной автономии игра остановится для твоего решения. Запреты и согласие участников сохраняются."
+                : "Пожелания задают направление. Исход и взаимность зависят от обстоятельств."}</span>
             </label>
             <details className="advance-details">
               <summary>Ограничения героя{effective.forbidden.length ? ` · ${effective.forbidden.length}` : ""}</summary>
@@ -303,9 +322,23 @@ export function LongTermAdvance({
                 }
               />
             </label>
+            {supportsThinking && <label className="management-field">
+              Thinking длительного перехода
+              <Choice aria-label="Thinking длительного перехода" value={effective.thinking ?? "off"}
+                onValueChange={value => {
+                  const level = value as ModelConfig["thinking"];
+                  if (continuing) setResumeThinking(level);
+                  else setRequest({...request, thinking: level});
+                }}>
+                <option value="off">Off · выключен</option>
+                <option value="low">Low</option><option value="high">High</option>
+              </Choice>
+              <span className="muted">Действует только на этот переход. Размышления и видимый ответ делят один лимит токенов.</span>
+            </label>}
+            {effective.max_llm_calls == null && preview && <p className="muted">Автоматический бюджет · оценка {preview.estimated_calls}, предел {preview.automatic_limit} обращений за запуск.</p>}
             <details className="advance-details">
               <summary>
-                Подробности симуляции · лимит {effective.max_llm_calls ?? preview?.estimated_calls ?? "авто"}
+                Подробности симуляции · {effective.max_llm_calls == null ? "автоматически" : `лимит ${effective.max_llm_calls}`}
               </summary>
               <label className="management-field">
                 Лимит обращений к модели
@@ -325,7 +358,6 @@ export function LongTermAdvance({
                 />
               </label>
               <p className="muted">
-                Автооценка для интервала и модели — {preview?.estimated_calls ?? "…"} обращений.
                 Укажи свой потолок или оставь поле пустым. При нулевом лимите
                 продвигаются календарь и объективные процессы, остальные причины
                 остаются нерешёнными.
@@ -340,7 +372,7 @@ export function LongTermAdvance({
           <div
             className="advance-destination"
             aria-live="polite"
-            aria-busy={valid && !preview && !error}
+            aria-busy={valid && !currentPreview && !error}
           >
             <div>
               <span className="management-kicker">Сейчас</span>
@@ -359,7 +391,7 @@ export function LongTermAdvance({
                   : error
                     ? "Дата недоступна"
                     : preview
-                      ? formatDateLabel(preview.label)
+                      ? preview.label.replace(/\b\d{4}-\d{2}-\d{2}\b/g, date=>profileDate(date,save.state.world_clock?.calendar?.profile))
                       : "Рассчитываем дату…"}
               </strong>
             </div>
@@ -384,7 +416,7 @@ export function LongTermAdvance({
           )}
           <footer className="advance-confirmation">
             <p>
-              {autonomyModes[effective.autonomy]} · {directions[effective.event_mode]}.
+              {autonomyModes[effective.autonomy]} · {directions[effective.event_mode]} · {effective.wish_mode === "authored" ? "Заданный сюжет" : "Желаемое развитие"}.
               {" "}После перехода ты снова управляешь героем.
               {effective.forbidden.length > 0 && <span className="advance-review">Запрещены решения: {effective.forbidden.map(key => restrictions[key]).join(", ")}.</span>}
               {effective.limits && <span className="advance-review">Другие запреты: {effective.limits}</span>}
@@ -406,8 +438,7 @@ export function LongTermAdvance({
                   disabled ||
                   submitting ||
                   !valid ||
-                  !preview ||
-                  preview.revision !== save.revision
+                  !currentPreview
                 }
               >
                 Подтвердить длительный переход

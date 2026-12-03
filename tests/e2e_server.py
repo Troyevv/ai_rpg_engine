@@ -20,6 +20,7 @@ import llm
 import backend.runtime_v3.player_actions as extraction_versions
 CURRENT_SCENE_VERSION = extraction_versions.EXTRACTION_VERSION
 extraction_versions.EXTRACTION_VERSION = 5  # Historical browser replies are v5.
+wish_gate = threading.Event()
 scene255_mode = False
 scene264_gate = None
 scene255_attempts = 0
@@ -122,10 +123,84 @@ def scripted_stream(**kwargs):
         else:
             yield berezovsk_followup['data']['narrative']
         return
-    if kwargs.get('model') == 'lta295-test':
+    if kwargs.get('model') == 'lta-review-test':
+        from backend.services.provider_attempt import identity
+        if identity()['stage'] == 'long_term_narrative':
+            yield json.dumps(dict(plan=['Общее дело'],episodes=[dict(offset_minutes=0,actor_ids=['ilya'],text='Герой обсуждает планы.')]))
+        else:
+            yield json.dumps(dict(coverage='interval',episodes=[dict(episode=1,delta=dict(scene=dict(elapsed_minutes=45)))]))
+        return
+    if kwargs.get('model') == 'lta-length-test':
+        yield '{"plan":[],"episodes":[{"actor_ids":["'
+        kwargs['on_finish']('length')
+        return
+    if kwargs.get('model') in ('wish-test','wish-recovery-test'):
+        if kwargs['model']=='wish-recovery-test' and not wish_gate.is_set():
+            wish_gate.wait(25)
+        from backend.services.provider_attempt import identity
+        from lta_wishes_fixture import reply
+        stage = identity()['stage']
+        if stage.startswith('long_term_'):
+            yield reply(stage, kwargs['messages'])
+        elif stage == 'narrative':
+            yield json.dumps(dict(scene='Соня ставит на стол третью чашку.',actions=[]))
+        else:
+            yield '{}'
+        return
+    if kwargs.get('model') in ('lta295-test','lta297-test','lta297-quiet'):
         from backend.services.provider_attempt import identity
         stage = identity()['stage']
-        if stage == 'long_term_extraction':
+        if kwargs['model'] == 'lta297-quiet':
+            usage = dict(prompt_tokens=310, completion_tokens=80, prompt_cache_hit_tokens=16)
+            if stage == 'long_term_arrival_check':
+                usage['completion_tokens_details'] = {'reasoning_tokens': 32}
+            kwargs['on_usage'](usage)
+        if stage == 'long_term_arrival_check':
+            text = json.loads(kwargs['messages'][-1]['content'])['text']
+            assert 'Тимур с папкой' in text
+            yield json.dumps(dict(location_id=None,present_ids=['qa_timur'],time_consistent=True,contradiction=False))
+            return
+        current_interval = any('Рабочая память ведущего' in m['content'] or 'пронумерованного эпизода' in m['content'] for m in kwargs['messages'])
+        if current_interval and stage == 'long_term_narrative':
+            state_message = next(m['content'] for m in kwargs['messages'] if m['content'].startswith('Текущее состояние / GM-only\n'))
+            state = json.loads(state_message.split('\n', 1)[1])
+            enrolled = any(role['actor_id'] == 'qa_kirill' and role['status'] == 'active'
+                           and role['title'] == 'Долгая стажировка' for role in state.get('roles', []))
+            if enrolled or kwargs['model'] == 'lta297-quiet':
+                reason = ('Кирилл продолжал учиться в мастерской по прежней программе.' if enrolled
+                          else 'Работа мастерской продолжалась в привычном составе.')
+                yield json.dumps(dict(plan=[dict(line='Работа мастерской')], episodes=[], quiet_reason=reason))
+            else:
+                yield json.dumps(dict(plan=[dict(line='Стажировка реставратора')], episodes=[dict(day=0,
+                    actor_ids=['qa_kirill'], text='Кирилл согласился на длительную стажировку и приступил к учёбе.')]))
+            return
+        if current_interval and stage == 'long_term_extraction':
+            completed = next(m['content'] for m in kwargs['messages'] if m['content'].startswith('completed_narrative\n'))
+            source = json.loads(json.loads(completed.split('\n', 1)[1]))
+            if not source['episodes']:
+                yield json.dumps(dict(coverage='quiet', episodes=[]))
+            else:
+                delta = dict(hero_agency=dict(domains=['career'], choice='irreversible', conflicts_with_limits=False),
+                    role_changes=[dict(actor_id='qa_kirill', kind='education', title='Долгая стажировка',
+                                       significance='major', perceived_by=['qa_kirill'])])
+                yield json.dumps(dict(coverage='interval', episodes=[dict(episode=1, delta=delta)]))
+            return
+        if kwargs.get('model') != 'lta295-test' and stage == 'long_term_arrival':
+            instruction = json.loads(kwargs['messages'][-1]['content'].split('\n', 1)[1])['chapter_opening']
+            title = ('Письма, которые всю долгую зиму ждали возвращения хозяина в дом над рекой'
+                     if '-13-' in instruction['arrival'] else 'Свет в окнах мастерской')
+            yield json.dumps(dict(scene='Под лампой на столе сохнет последний оттиск. На его полях проступает '
+                'план старого двора. В дверях останавливается Тимур с папкой под мышкой. '
+                '«Узнаёшь? Я думал, ты захочешь увидеть оригинал». Он кладёт папку рядом с оттиском.',
+                chapter_title=title,
+                actions=[dict(text=text, speech=speech) for text, speech in [
+                    ('Рассмотреть план двора', None), ('Раскрыть папку', None),
+                    ('Спросить об оригинале', 'Где ты его нашёл?'), ('Придвинуть лампу', None),
+                    ('Пригласить Тимура к столу', 'Садись, покажешь поближе?'), ('Сравнить края оттиска', None)]]),
+                ensure_ascii=False)
+        elif kwargs.get('model') == 'lta297-quiet' and stage == 'long_term_extraction':
+            yield json.dumps(dict(hero_agency=dict(domains=[], choice='routine', conflicts_with_limits=False)))
+        elif stage == 'long_term_extraction':
             yield json.dumps(dict(hero_agency=dict(domains=['career'], choice='irreversible',
                 conflicts_with_limits=False), role_changes=[dict(actor_id='qa_kirill', kind='education',
                 title='Долгая стажировка', significance='major', perceived_by=['qa_kirill'])]), ensure_ascii=False)
@@ -907,7 +982,7 @@ fixture_windows = {
     'local-model': 32768, 'test': 32768, 'test-model': 32768,
     'handoff-test': 131072, 'provenance-test': 40960, 'integrated-test': 49152,
     'agency249-test': 49152, 'berezovsk-followup-test': 131072, 'scene255-test': 65536,
-    'lta295-test': 65536, 'lta250-test': 49152, 'policy252-test': 65536, 'scene263-test': 65536,
+    'lta-review-test': 65536, 'lta-length-test': 65536, 'wish-recovery-test': 65536, 'wish-test': 65536, 'lta295-test': 65536, 'lta297-test': 65536, 'lta297-quiet': 65536, 'lta250-test': 49152, 'policy252-test': 65536, 'scene263-test': 65536,
     'frame263-test': 65536, 'blank263-test': 65536,
     'chat-fixture': 65536, 'chat-summary-fixture': 65536, 'chat-small-fixture': 8192,
     'chat-markdown-fixture': 65536, 'chat-mobile-fixture': 65536,
@@ -1110,8 +1185,13 @@ if __name__ == '__main__':
         result=load_fixture(app.state.repository,'appearance')
         return {'world':result['world'],'save':result['save']}
 
+    @app.post('/test/lta-provider-gate')
+    def lta_provider_gate(release: bool):
+        (wish_gate.set if release else wish_gate.clear)()
+        return {'released':release}
+
     @app.post('/test/long-term-seed')
-    def long_term_seed(pregnancy: bool = False, sequential: bool = False):
+    def long_term_seed(pregnancy: bool = False, sequential: bool = False, custom: bool = False, wishes: bool = False):
         from devtools.narrative_test_world import load_fixture
         extraction_versions.EXTRACTION_VERSION = 5
         result=load_fixture(app.state.repository,'pregnancy' if pregnancy else 'long-term')
@@ -1121,6 +1201,17 @@ if __name__ == '__main__':
             repo = app.state.repository
             snapshot = repo.get_snapshot(result['save'])
             world = snapshot['world_state']
+            if wishes:
+                from lta_wishes_fixture import household
+                household(snapshot)
+                minute = world['meta']['world_time']//1440*1440+21*60+6
+                world['meta']['world_time'] = minute
+                world['meta']['calendar'].update(start_date='2026-07-10', start_minute=minute)
+            if custom:
+                cal = world['meta']['calendar']
+                cal['start_date'] = '2026-13-03'
+                cal['profile'].update(system='custom', month_lengths=[35]*13, month_names=[str(i+1) for i in range(12)]+['Инея'],
+                                      weekday_names=['Первый','Второй','Третий'], observances=[], seasons=[], regional=None)
             cid = 'qa_timur'
             year = int(current_time(world)['date'][:4])
             actor = world['characters'][cid]
