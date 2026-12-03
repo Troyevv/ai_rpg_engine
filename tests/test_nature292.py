@@ -429,3 +429,26 @@ def test_grouped_extraction_state_preserves_each_actors_canonical_fields():
     assert compressed == extraction_state(source, 11)
     assert world == source
     assert world['characters']['b'] == before['characters']['b']
+
+
+def test_lta4_first_manifestation_can_create_a_new_being_without_a_social_role():
+    from test_long_term_advance import fixture as initial
+    from test_lta_intervals import run_interval
+    before = initial()
+    text = 'На ладони возникло живое эхо и заговорило.'
+    def provide(stage, messages):
+        if stage == 'long_term_narrative':
+            return dict(plan=[], episodes=[dict(offset_minutes=3, actor_ids=['b', 'echo'], text=text)])
+        delta = dict(scene_steps=[dict(kind='occurrence', actor_ids=['b', 'echo'], text=text)],
+            promotions=[dict(id='echo', name='Живое эхо', evidence=text, fields={},
+                             character=dict(nature=nature(creator_id='b')))])
+        return dict(coverage='interval', episodes=[dict(episode=1, delta=delta)])
+    result, history, report = run_interval(before, dict(amount=2, unit='weeks', max_llm_calls=2), provide)
+    world = result['world_state']
+    added = world['characters'].keys() - before['world_state']['characters'].keys()
+    assert len(added) == 1, report['diagnostics']
+    cid = added.pop()
+    assert world['characters'][cid]['nature']['creator_id'] == 'b'
+    assert any(cid in event['participants'] for event in history['events'])
+    assert world['knowledge'] == before['world_state']['knowledge']
+    assert world['objective_relations'] == before['world_state']['objective_relations']
