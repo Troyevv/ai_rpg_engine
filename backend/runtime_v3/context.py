@@ -130,7 +130,7 @@ def visible_views(snapshot, turns, kind):
 
 
 def canonical_slice(state, scope, extraction=False, query=""):
-    from backend.runtime_v3.space_time import experienced_age, space_of, projected_minute
+    from backend.runtime_v3.space_time import experienced_age, local_clock
     current = dict(meta={k:v for k,v in state['meta'].items() if k not in ('clocks','visual_field_facts','narrative_detail','genre','weather','calendar','current_protagonist_id','protagonist_required','protagonist_periods','narrative_pacing','narrative_risk','outcome_preference','pacing_recent','communication','interaction_focus')},
         weather=weather_at(state),
         current_time=current_time(state), calendar_context=nearby_calendar(state, scope.relevant_actor_ids), camera=deepcopy(state['camera']),
@@ -141,9 +141,8 @@ def canonical_slice(state, scope, extraction=False, query=""):
         relationships=[state['relationships'][key] for key in scope.relationship_pairs],
         threads=[state['threads'][tid] for tid in scope.thread_ids],
         scheduled_events=[commitment_view(state,state['scheduled_events'][eid]) for eid in scope.scheduled_event_ids])
-    space = space_of(state, state['camera'].get('location_id'))
-    if space:
-        current['local_time'] = dict(space_id=space, **current_time(state, int(projected_minute(state,'spaces',space))))
+    if clock := local_clock(state, state['camera'].get('location_id')):
+        current['local_time'] = clock
     if (state['meta'].get('clocks') or {}).get('stopped'):
         current['global_time_stopped'] = True
     for field in ('subject_id','pov_actor_id'):
@@ -657,6 +656,38 @@ def extraction_state(current, version):
     return result
 
 
+def grouped_extraction_state(current, version):
+    """Factor repeated actor fields on the wire without mutating the snapshot."""
+    from context_builder import encoded
+
+    def group_size(ids, fields):
+        return len(encoded(dict(character_ids=ids, fields=fields)).encode())
+
+    wire = extraction_state(current, version)
+    shared = {}
+    for field in ('capability_projection', 'situation', 'developmental_stage', 'location_id',
+                  'life_status', 'birth_date', 'age', 'identity_components'):
+        groups = {}
+        for cid, actor in wire['characters'].items():
+            if field in actor:
+                groups.setdefault(encoded(actor[field]), []).append(cid)
+        for value, ids in groups.items():
+            if len(ids) < 2:
+                continue
+            ids = tuple(ids)
+            fields = shared.get(ids, {})
+            candidate = {**fields, field: json.loads(value)}
+            initial_size = group_size(ids, fields) if fields else 0
+            inline_size = len(ids) * (len(field) + len(value.encode()) + 4)
+            if group_size(ids, candidate) - initial_size < inline_size:
+                shared[ids] = candidate
+                for cid in ids:
+                    del wire['characters'][cid][field]
+    if shared:
+        wire['shared_character_fields'] = [dict(character_ids=ids, fields=fields) for ids, fields in shared.items()]
+    return wire
+
+
 def choice_context(snapshot, scope, current, views, kind):
     """Read-only projection inside the existing builder, never a personality store.
 
@@ -957,17 +988,17 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         for message in messages:
             if message['content'].startswith('JSON Schema\n'):
                 schema = json.loads(message['content'].split('\n', 1)[1])
+                from backend.services.draft_initial import runtime_schema
                 if wish_tracking:
                     from backend.runtime_v3.advance_wishes import EXTRACTION, Outcome
-                    outcome_schema = Outcome.model_json_schema()
-                    # References are relative to the complete Extraction schema.
+                    outcome_schema = runtime_schema(Outcome, inline_refs=False)
                     schema.setdefault('$defs', {}).update(outcome_schema.pop('$defs', {}))
                     schema['properties']['wish_outcomes'] = dict(type='array', items=outcome_schema)
                     schema.setdefault('required', []).append('wish_outcomes')
                     rules += '\n' + EXTRACTION
                 if period_authority:
                     from backend.runtime_v3.long_term_agency import Assessment, EXTRACTION_INSTRUCTION
-                    schema['properties']['hero_agency'] = Assessment.model_json_schema()
+                    schema['properties']['hero_agency'] = runtime_schema(Assessment)
                     schema.setdefault('required', []).append('hero_agency')
                     placement = 'внутри каждой episodes[i].delta' if period_authority.interval else 'верхнего уровня'
                     rules += '\n' + EXTRACTION_INSTRUCTION.replace('{placement}', placement)
@@ -1421,6 +1452,8 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     if estimate(messages) > hard_context_limit and current.get('relationship_evidence'):
         current.pop('relationship_evidence')
         replace_block('Текущее состояние / GM-only', extraction_state(current, extraction_contract) if builder.extraction else dict(current, knowledge=[]))
+    if builder.extraction and extraction_contract >= 10 and estimate(messages) > hard_context_limit:
+        replace_block('Текущее состояние / GM-only', grouped_extraction_state(current, extraction_contract))
     if estimate(messages) > hard_context_limit:
         raise ContextWindowError(f'Контекст v3 не помещается в выбранную модель ({estimate(messages)} / {hard_context_limit}). Увеличь контекст или уменьши лимит ответа. Критические данные сцены и последние narrative сохранены.')
     classifier = CharacterContextClassifier()

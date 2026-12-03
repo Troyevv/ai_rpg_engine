@@ -19,6 +19,16 @@ def space_of(state, location):
     return None
 
 
+def local_clock(state, location):
+    from backend.runtime_v3.calendar import current_time
+    space = space_of(state, location)
+    if space is None:
+        return None
+    minute = projected_minute(state, 'spaces', space)
+    return dict(space_id=space, rate=state['locations'][space]['space'].get('rate', '1'),
+                **current_time(state, int(minute)))
+
+
 def actor_rate(state, actor):
     override = (actor.get('nature') or {}).get('personal_rate')
     if override is not None:

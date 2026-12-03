@@ -127,9 +127,21 @@ def test_relationship_inertia_directed_dynamics_manual_baseline():
 
 @pytest.mark.parametrize('agency', [False, True])
 @pytest.mark.parametrize('audit', [False, True])
-def test_compact_schema_has_identical_validation_rules(agency, audit):
-    schema=prompt_schema(player_agency_required=agency, agency_audit_required=audit)
+@pytest.mark.parametrize('version', [6, 10])
+def test_compact_schema_has_identical_validation_rules(agency, audit, version):
+    schema=prompt_schema(player_agency_required=agency, agency_audit_required=audit, spatial_version=version)
     full=extraction_schema()
+    if version < 10:
+        props = full['properties']
+        props.pop('clock_changes')
+        life = props['life_changes']['items']['properties']
+        promotion = props['promotions']['items']['properties']
+        for field in ('nature', 'forms', 'public_identities', 'true_name_fact_id', 'manifestation', 'involuntary', 'nature_transformed'):
+            life.pop(field)
+            promotion['character']['properties'].pop(field, None)
+        for field in ('decision_actor_id', 'player_evidence', 'player_assertion', 'involuntary'):
+            promotion.pop(field)
+        props['locations']['items']['properties'].pop('space')
     # This comparison explicitly requests the legacy producer projection.
     full['properties'].pop('information_events')
     full['properties'].pop('chronology_claims')

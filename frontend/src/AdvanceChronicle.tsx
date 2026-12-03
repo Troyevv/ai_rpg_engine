@@ -11,7 +11,7 @@ import type {Save, Turn} from './types';
 import {ChapterTransition, type Chapter} from './ChapterTransition';
 import './styles/advance-chronicle.css';
 
-type Side = Omit<PortraitSubject,'id'> & {age:number|null};
+type Side = Omit<PortraitSubject,'id'> & {age:number|string|null};
 type Change = {category:string;label:string;before:string|number|null;after:string|number|null};
 type Person = {id:string;name:string;hero:boolean;before:Side|null;after:Side;changes:Change[]};
 type Entry = Change & {minute:number|null;date:string|null;actors:string[];basis?:string};
@@ -47,7 +47,7 @@ function PortraitPair({person,saveId,path}:{person:Person;saveId:number;path:str
         ? <ViewablePortrait subject={{...value,id:person.id}} saveId={saveId} framing="plate"
             imageUrl={asset ? '/api'+path+'/'+encodeURIComponent(person.id)+'/'+side+'/'+encodeURIComponent(asset) : undefined}/>
         : <div className="chronicle-missing">{value?'Портрет не сохранён':'Нет карточки'}</div>}
-      <figcaption>{side==='before'?'До перехода':'После перехода'}{value?.age!=null&&<b>{ageLabel(value.age)}</b>}</figcaption>
+      <figcaption>{side==='before'?'До перехода':'После перехода'}{value?.age!=null&&<b>{typeof value.age==='number' ? ageLabel(value.age) : value.age}</b>}</figcaption>
     </figure>;
   })}</div>;
 }

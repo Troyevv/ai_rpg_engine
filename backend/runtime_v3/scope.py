@@ -20,8 +20,10 @@ def words(text):
     return set(re.findall(r'\w{4,}', str(text).casefold())) - STOP_WORDS
 
 
-def actor_aliases(card):
-    names = [card['id'], card['name'], *card.get('aliases', [])]
+def actor_aliases(card, *, include_id=True):
+    names = [card['name'], *card.get('aliases', [])]
+    if include_id:
+        names.append(card['id'])
     # Surface name forms only; no semantic classification of emotion/motivation.
     for name in list(names):
         if ' ' in name: names.extend(part for part in name.split() if len(part) > 2)

@@ -95,7 +95,8 @@ def extraction_envelope(messages):
                                  depends_on=dict(type='array', items=dict(type='integer',minimum=1)), delta=delta))
     schema = dict(type='object', required=['episodes','coverage'], additionalProperties=False,
                   properties=dict(coverage=dict(enum=['interval','quiet','isolated_scene']), episodes=dict(type='array', items=entry)))
-    target_schema = advance_wishes.Target.model_json_schema()
+    from backend.services.draft_initial import runtime_schema
+    target_schema = runtime_schema(advance_wishes.Target, inline_refs=False)
     definitions.update(target_schema.pop('$defs', {}))
     schema['properties']['wish_targets'] = dict(type='array', items=target_schema)
     schema['$defs'] = definitions
@@ -414,6 +415,8 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             if type(offset) is not int or not cursor <= start + offset <= end:
                 raise ValueError('episode_outside_window')
             minute = start + offset
+            if (result['world_state']['meta'].get('clocks') or {}).get('stopped') and minute > cursor:
+                break
             if due and due['minute'] < minute:
                 report['interruption'] = due
                 end = due['minute']
@@ -533,12 +536,17 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
                 history[section] = [*history.get(section, []), *rows]
         for section in ('accepted', 'quiet', 'decisions'):
             report[section].extend(part[section])
-        if part['interruption']:
+        # A world pause prevents a later date, but other already authored
+        # episodes at this instant may still act, including resuming the clock.
+        if part['interruption'] and part['interruption']['kind'] != 'time_stopped':
             report['interruption'] = part['interruption']
             end = part['actual_target']
             break
         if not rejected and part['accepted']:
             accepted.add(n)
+    if not report['interruption'] and (result['world_state']['meta'].get('clocks') or {}).get('stopped'):
+        end = result['world_state']['meta']['world_time']
+        report['interruption'] = dict(kind='time_stopped', minute=end)
     if not report['interruption']:
         due = player_interruption(temporal_boundaries(result['world_state']), state['camera']['controlled_actor_id'],
                                   result['world_state']['meta']['world_time'], config['_extraction_contract'])

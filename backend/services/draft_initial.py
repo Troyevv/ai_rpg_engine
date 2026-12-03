@@ -93,12 +93,13 @@ def normalize_motivations(state):
     return state
 
 
-def runtime_schema(model):
-    schema = model.model_json_schema(); definitions = schema.pop('$defs',{})
+def runtime_schema(model, *, inline_refs=True):
+    schema = model.model_json_schema()
+    definitions = schema.pop('$defs', {}) if inline_refs else {}
     def inline(v):
         if isinstance(v,list): return [inline(x) for x in v]
         if not isinstance(v,dict): return v
-        if '$ref' in v: return inline(definitions[v['$ref'].split('/')[-1]])
+        if inline_refs and '$ref' in v: return inline(definitions[v['$ref'].split('/')[-1]])
         return {k:({name:inline(part) for name,part in x.items()} if k=='properties' else inline(x)) for k,x in v.items() if k not in ('title','default')}
     return inline(schema)
 

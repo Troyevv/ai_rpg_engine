@@ -985,7 +985,9 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                                 cid in (r["source_id"], r["target_id"])
                                 for r in resolved.state["objective_relations"].values()
                             )
-                            if cid not in resolved.state["characters"] or not continued:
+                            created = resolved.state['characters'].get(cid, {})
+                            creator = (created.get('nature') or {}).get('creator_id')
+                            if not created or not (continued or creator in resolved.state['characters']):
                                 raise ValueError(
                                     "Создание персонажа не подтверждено принятой ролью или связью."
                                 )

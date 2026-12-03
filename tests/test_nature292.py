@@ -291,3 +291,141 @@ def test_local_time_and_history_for_ordinary_skip_and_calendar_only_lta():
     frozen,_,report=run(snap(world),request,config={'_extraction_contract':11,'_lta_contract':3})
     assert frozen['world_state']['meta']['world_time']==report['actual_target']==0
     assert report['requested_target']==20160 and report['interruption']['kind']=='time_stopped'
+
+
+@pytest.mark.parametrize('resume', [False, True])
+def test_lta4_dated_episodes_charge_old_space_and_accept_actions_during_world_pause(resume):
+    from test_lta_intervals import run_interval
+    from test_long_term_advance import fixture as initial
+    from backend.runtime_v3.models import Location
+    before = initial()
+    state = before['world_state']
+    state['locations']['home']['space'] = {'rate':'1/3'}
+    state['locations']['beyond'] = Location(id='beyond', name='Этерия', space={'rate':'0'}).model_dump()
+    original = deepcopy(before)
+    moments = [3, 6, 6, 6, 9]
+    lines = ['Переход в Этерию.', 'Ход времени замер.', 'Осталась видна улыбка.',
+             'Появилась вторая тень.', 'Появился третий отблеск.']
+    def occurrence(line):
+        return dict(kind='occurrence',actor_ids=['b'],text=line)
+    deltas = [
+        dict(scene_steps=[dict(kind='movement',actor_ids=['b'],endpoint='beyond',text=lines[0])]),
+        dict(scene_steps=[occurrence(lines[1])],clock_changes=[dict(stopped=True)]),
+        dict(scene_steps=[occurrence(lines[2])],life_changes=[dict(id='b',manifestation=dict(visibility='partial',visible_part='улыбка'))]),
+        dict(scene_steps=[occurrence(lines[3])],clock_changes=[dict(stopped=False)] if resume else []),
+        dict(scene_steps=[occurrence(lines[4])])]
+    stages = []
+    def provide(stage, messages):
+        stages.append(stage)
+        if stage == 'long_term_narrative':
+            return dict(plan=[],episodes=[dict(offset_minutes=t,actor_ids=['b'],text=s) for t,s in zip(moments,lines)])
+        return dict(coverage='interval',episodes=[dict(episode=i,delta=d) for i,d in enumerate(deltas,1)])
+    after, history, report = run_interval(before, dict(amount=2,unit='weeks',max_llm_calls=2),provide)
+    assert before==original
+    world=after['world_state']
+    assert stages==['long_term_narrative','long_term_extraction'],report['diagnostics']
+    assert world['characters']['b']['location_id']=='beyond',report['diagnostics']
+    assert world['characters']['b']['manifestation']['visible_part']=='улыбка'
+    assert world['knowledge']==state['knowledge']
+    assert projected_minute(world,'actors','b')==1
+    assert projected_minute(world,'spaces','beyond')==0
+    end=report['actual_target']
+    assert world['meta']['world_time']==end
+    assert projected_minute(world,'actors','a')==Fraction(end,3)
+    assert [r['minute'] for r in history['events'] if r['text'] in lines[1:]]==(
+        [6,6,6,9] if resume else [6,6,6])
+    if resume:
+        assert end>=9 and not world['meta']['clocks']['stopped']
+    else:
+        assert end==6 and report['interruption']==dict(kind='time_stopped',minute=6)
+    assert len(history['movements'])==1
+
+
+def test_lta4_wishes_chronicle_and_chapter_grounding_share_the_observer_identity():
+    from test_long_term_advance import fixture as initial
+    from backend.runtime_v3.advance_wishes import threads
+    from backend.runtime_v3.advance_chronicle import character_side
+    from backend.runtime_v3.chapter_grounding import verify
+    before=initial()
+    s=before['world_state']
+    s['locations']['home']['space']=dict(rate='1/3')
+    s['characters']['b'].update(display_name='Элиария', true_name_fact_id='secret',
+        public_identities={'earth':dict(display_name='Алиса',space_id='home')},
+        forms={'veil':dict(name='Облик',apparent_age='На вид сорок лет')},manifestation=dict(form_id='veil'))
+    s['camera']['present_character_ids']=['a','b']
+    advance(s,9)
+    assert threads(before,'Поговорить с Алисой.')[0]['actors']==['b']
+    assert threads(before,'Поговорить с Элиарией.')[0]['actors']==[]
+    card=next(c for c in before['character_cards'] if c['id']=='b')
+    side,_=character_side(s,card,'a')
+    assert (side['name'],side['age'])==('Алиса','На вид сорок лет')
+    def verify_call(stage, messages, *args, **kwargs):
+        source=json.loads(messages[-1]['content'])
+        assert source['characters']['b']=='Алиса' and 'Элиария' not in str(source)
+        assert source['canon']['local_time']['time']=='00:03' and source['canon']['time']['time']=='00:09'
+        return [json.dumps(dict(location_id='home',present_ids=['a','b'],time_consistent=True,contradiction=False))]
+    verify(verify_call,s,'Алиса вошла в комнату.')
+    s['knowledge']['a:secret']=dict(actor_id='a',fact_id='secret',status='known')
+    assert threads(before,'Поговорить с Элиарией.')[0]['actors']==['b']
+
+
+def test_lta4_extraction_checkpoint_and_resume_preserve_fractional_clocks_and_canon():
+    from backend.runtime_v3.long_term import run
+    from backend.runtime_v3.long_term_agency import continuation_id
+    from test_lta_output_budget import INTERVAL, NARRATIVE, EXTRACT, QUIET, QUIET_DELTA
+    from test_long_term_advance import fixture as initial
+    before = initial()
+    state = before['world_state']
+    state['locations']['home']['space'] = {'rate': '2/7'}
+    state['characters']['b']['nature'] = nature(personal_rate='1/3')
+    advance(state, 1)
+    request = dict(amount=2, unit='weeks', max_llm_calls=2)
+    def provide(stage, *args, **kwargs):
+        return [QUIET if stage == NARRATIVE else QUIET_DELTA]
+    expected, history, report = run(before, request, generate=provide, config=INTERVAL)
+    assert report['actual_target'] == report['requested_target']
+    checkpoints = []
+    def checkpoint(snapshot, report):
+        checkpoints.append(json.dumps(dict(snapshot=snapshot, report=report)))
+    def timeout(stage, *args, **kwargs):
+        if stage == EXTRACT:
+            raise TimeoutError()
+        return [QUIET]
+    interrupted, _, partial = run(before, request, generate=timeout, config=INTERVAL, stage_checkpoint=checkpoint)
+    assert partial['failure'] == dict(stage=EXTRACT, code='timeout')
+    assert interrupted['world_state']['meta']['clocks'] == state['meta']['clocks']
+    def extract(stage, *args, **kwargs):
+        assert stage == EXTRACT
+        return [QUIET_DELTA]
+    restarted, recovered_history, _ = run(before, request, generate=extract, config=INTERVAL,
+        recovered=json.loads(checkpoints[-1]), spent=1)
+    resumed, resumed_history, _ = run(json.loads(json.dumps(interrupted)),
+        dict(request, resume_id=continuation_id(interrupted, partial), max_llm_calls=1),
+        generate=extract, config=INTERVAL)
+    for result in (restarted, resumed):
+        world = result['world_state']
+        assert world['meta']['clocks'] == expected['world_state']['meta']['clocks']
+        assert projected_minute(world, 'spaces', 'home') == Fraction(report['actual_target'] * 2, 7)
+        assert world['characters'] == expected['world_state']['characters']
+        assert world['knowledge'] == state['knowledge']
+    for batch in (recovered_history, resumed_history):
+        assert batch['events'] == history['events']
+        assert batch['movements'] == history['movements']
+
+
+def test_grouped_extraction_state_preserves_each_actors_canonical_fields():
+    from backend.runtime_v3.context import extraction_state, grouped_extraction_state
+    world = state()
+    before = deepcopy(world)
+    for i in range(12):
+        world['characters'][str(i)] = dict(world['characters']['b'], id=str(i),
+            situation='Одна и та же долгая ситуация.', capability_projection=dict(can_act=bool(i % 2)))
+    source = deepcopy(world)
+    compressed = grouped_extraction_state(world, 11)
+    for group in compressed.pop('shared_character_fields'):
+        for cid in group['character_ids']:
+            assert not (compressed['characters'][cid].keys() & group['fields'].keys())
+            compressed['characters'][cid].update(group['fields'])
+    assert compressed == extraction_state(source, 11)
+    assert world == source
+    assert world['characters']['b'] == before['characters']['b']

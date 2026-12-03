@@ -454,7 +454,7 @@ def extraction_schema():
     from backend.runtime_v3.models import Character, SpaceRules
     profile_fields = runtime_schema(Character)['properties']
     nature = next(v for v in profile_fields['nature']['anyOf'] if v.get('type')=='object')
-    nature.pop('required', None)  # Partial updates inherit established nature/provenance.
+    nature_required = nature.pop('required', [])  # Partial updates inherit established nature/provenance.
     definitions['life_changes']['properties'].update(nature=nature, nature_transformed={'type':'boolean'},
         involuntary={'type':'boolean'}, **{key:profile_fields[key] for key in ('forms','public_identities','true_name_fact_id','manifestation')})
     definitions['clock_changes'] = record(dict(space_id=string, rate=string, stopped={'type':'boolean'},
@@ -487,7 +487,13 @@ def extraction_schema():
     from backend.services.world import CARD_FIELDS
     definitions['promotions']['properties']['fields']=obj({key:string for key in CARD_FIELDS},CARD_FIELDS)
     from backend.runtime_v3.npc_identity import initial_schema
-    definitions['promotions']['properties']['character'] = initial_schema()
+    character = initial_schema()
+    options = character['properties']['nature']['anyOf']
+    for i, option in enumerate(options):
+        if option == dict(nature, required=nature_required):
+            # Share the partial profile shape, keeping creation's required provenance.
+            options[i] = dict(allOf=[nature], required=nature_required)
+    definitions['promotions']['properties']['character'] = character
     definitions['promotions']['properties'].update(involuntary={'type':'boolean'}, decision_actor_id=string, player_evidence=string, player_assertion={'enum':['explicit_choice']})
     definitions['promotions']['required'].append('character')
     from backend.services.player_agency import PLAYER_SOURCE_DESCRIPTION
