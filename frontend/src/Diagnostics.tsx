@@ -10,12 +10,30 @@ import {Button} from "./components/ui/button";
 import {Dialog,DialogContent,DialogHeader,DialogTitle,DialogDescription} from "./components/ui/dialog";
 import {Markdown} from "./Markdown";
 import {Timing,stages} from './Timing';
+interface SelectionMetadata {
+ pacing?:Record<string,unknown>;
+}
+interface EntitySelection extends SelectionMetadata {
+ mode:string;
+ characters:Record<string,number>;
+ character_total:number;
+ character_included?:Record<string,number>;
+ knowledge?:Record<string,number>;
+ semantic?:Record<string,unknown>;
+ entities?:{entity_type:string;entity_id:string;semantic_similarity:number|null;selection_reasons:string[];selected:boolean;included:boolean}[];
+ sections:Record<string,{selected:number;included?:number;total:number}>;
+ narrative_continuity:number;
+ previous_player_inputs:number;
+ target_context_budget:number;
+ hard_context_limit:number;
+ target_exceeded:boolean;
+}
 export interface RequestRecord {
  id:string; job_id:string; stage:string; provider:string; model:string; thinking:string; status:string; created_at:string;
  input_tokens:number|null; output_tokens:number|null; reasoning_tokens?:number|null; cached_input_tokens:number|null; cost_usd:string|null;
  response_text?:string|null; duration?:number|null; finish_reason?:string|null; max_tokens?:number|null;
  pricing:{version:string;period?:string}|null;
- diagnostics:{provider_attempt?:Record<string,unknown>;budget_plan?:{reasoning_reserve:number;requested_detail:string|null;effective_detail:string|null;reasons:string[];input_target:number;budget_mode:string;visible_target:number|null;output_allowance:number;safety_margin:number;capabilities:{source?:string};estimate_method:string;policy_version:number};provider_error?:Record<string,unknown>;selection?:{pacing?:Record<string,unknown>;mode:string;characters:Record<string,number>;character_total:number;character_included?:Record<string,number>;knowledge?:Record<string,number>;semantic?:Record<string,unknown>;entities?:{entity_type:string;entity_id:string;semantic_similarity:number|null;selection_reasons:string[];selected:boolean;included:boolean}[];sections:Record<string,{selected:number;included?:number;total:number}>;narrative_continuity:number;previous_player_inputs:number;target_context_budget:number;hard_context_limit:number;target_exceeded:boolean}|null;estimated_tokens:number;overhead_tokens?:number;token_method?:string;parts:{name:string;role:string;estimated_tokens:number;content:string}[]};
+ diagnostics:{provider_attempt?:Record<string,unknown>;budget_plan?:{reasoning_reserve:number;requested_detail:string|null;effective_detail:string|null;reasons:string[];input_target:number;budget_mode:string;visible_target:number|null;output_allowance:number;safety_margin:number;capabilities:{source?:string};estimate_method:string;policy_version:number};provider_error?:Record<string,unknown>;selection?:SelectionMetadata|EntitySelection|null;estimated_tokens:number;overhead_tokens?:number;token_method?:string;parts:{name:string;role:string;estimated_tokens:number;content:string}[]};
  messages:{role:string;content:string}[];
 }
 interface Total {cost_usd:string;unknown_requests:number;input_tokens:number;output_tokens:number;cached_input_tokens:number}
@@ -67,6 +85,8 @@ export function Diagnostics({saveId,workspaceId,jobId,open,onOpenChange,historyT
  const warnings=turn?.warnings||(!turnId?jobDetails?.warnings:[])||[];
  const repairs=turn?.repairs||(!turnId?jobDetails?.repairs:[])||[];
  const request=filtered.find(r=>r.id===selected)||filtered[0];
+ const selection=request?.diagnostics.selection;
+ const entitySelection=selection && 'characters' in selection && 'sections' in selection ? selection : null;
  const attemptId=request?.job_id || turn?.job_id || jobId;
  const attemptTurn=attemptId ? turns.find(t=>t.job_id===attemptId) : undefined;
  const isLta=saveId && attemptId && (attemptTurn?.kind==='long_term' || (jobId===attemptId && jobDetails?.kind==='long_term') ||
@@ -151,18 +171,18 @@ export function Diagnostics({saveId,workspaceId,jobId,open,onOpenChange,historyT
     <p>{stages[request.stage]||request.stage} · {request.provider} / {request.model} · {request.status}</p>
     <RequestTotals rows={[request]}/>
     {request.diagnostics.budget_plan && <p className="muted small">Бюджет · {request.diagnostics.budget_plan.budget_mode==='auto'?'автоматический':'ручной'} · {request.diagnostics.budget_plan.capabilities.source} · {request.diagnostics.budget_plan.estimate_method} · резерв {request.diagnostics.budget_plan.safety_margin} · Thinking {request.diagnostics.budget_plan.reasoning_reserve}{request.diagnostics.budget_plan.visible_target ? ` · ориентир прозы ≈${request.diagnostics.budget_plan.visible_target}` : ''} · {request.diagnostics.budget_plan.reasons.join(', ')}</p>}
-    <p className="muted small">Контекст: ≈{request.diagnostics.estimated_tokens} токенов · max_tokens: {request.max_tokens??'—'} · Finish: {request.finish_reason??'—'} · Время: {request.duration==null?'—':request.duration.toFixed(1)+' с'} · Thinking: {request.thinking}{request.thinking !== 'off' && <> · Из выходных токенов на размышления: {request.reasoning_tokens ?? 'нет данных'}</>}</p>
+    <p className="muted small">Контекст: ≈{request.diagnostics.estimated_tokens} токенов · max_tokens: {request.max_tokens??'—'} · Finish: {request.finish_reason??'—'} · Время: {request.duration==null?'—':request.duration.toFixed(1)+' с'} · Thinking: {request.thinking}{(request.reasoning_tokens != null || request.thinking !== 'off') && <> · Из выходных токенов на размышления: {request.reasoning_tokens ?? 'нет данных'}</>}</p>
     <p className="muted small">Тариф: {request.pricing?.version||'неизвестен'} {request.pricing?.period||''}. {request.diagnostics.token_method||'Размер контекста оценочный; usage API выше — фактический.'}</p>
-    {request.diagnostics.selection&&<section aria-label="Context Selection"><h4>Context Selection · {request.diagnostics.selection.mode}</h4>
-     <p className="small">Персонажи: выбрано / включено / всего</p><div className="usage-grid">{Object.entries(request.diagnostics.selection.characters).map(([mode,count])=><section key={mode}><span>{mode}</span><strong>{count} / {request.diagnostics.selection!.character_included?.[mode]??count} / {request.diagnostics.selection!.character_total}</strong></section>)}</div>
-     <table><thead><tr><th>Данные</th><th>Выбрано / включено / всего</th></tr></thead><tbody>{Object.entries(request.diagnostics.selection.sections).map(([name,v])=><tr key={name}><td>{name}</td><td>{v.selected} / {v.included??v.selected} / {v.total}</td></tr>)}</tbody></table>
-     {request.diagnostics.selection.knowledge&&<p>Knowledge: {Object.entries(request.diagnostics.selection.knowledge).map(([k,v])=>`${k}: ${v}`).join(' · ')}</p>}
-     {request.diagnostics.selection.semantic&&<details><summary>Semantic retrieval · производительность</summary><pre className="context-content">{JSON.stringify(request.diagnostics.selection.semantic,null,2)}</pre></details>}
-     {request.diagnostics.selection.entities&&<details><summary>Причины выбора сущностей</summary><table><thead><tr><th>Сущность</th><th>Similarity / reasons</th><th>Выбрано / включено</th></tr></thead><tbody>{request.diagnostics.selection.entities.map(e=><tr key={`${e.entity_type}:${e.entity_id}`}><td>{e.entity_type}: {e.entity_id}</td><td>{e.semantic_similarity?.toFixed(3)??'—'} · {e.selection_reasons.join(', ')}</td><td>{e.selected?'да':'нет'} / {e.included?'да':'нет'}</td></tr>)}</tbody></table></details>}
-     <p>Narrative continuity: {request.diagnostics.selection.narrative_continuity} · Previous player inputs: {request.diagnostics.selection.previous_player_inputs}</p>
-     <p>Мягкая цель: {request.diagnostics.selection.target_context_budget} · Предел входа: {request.diagnostics.selection.hard_context_limit}{request.diagnostics.selection.target_exceeded?' · Цель превышена для сохранения сцены':''}</p>
+    {entitySelection&&<section aria-label="Context Selection"><h4>Context Selection · {entitySelection.mode}</h4>
+     <p className="small">Персонажи: выбрано / включено / всего</p><div className="usage-grid">{Object.entries(entitySelection.characters).map(([mode,count])=><section key={mode}><span>{mode}</span><strong>{count} / {entitySelection.character_included?.[mode]??count} / {entitySelection.character_total}</strong></section>)}</div>
+     <table><thead><tr><th>Данные</th><th>Выбрано / включено / всего</th></tr></thead><tbody>{Object.entries(entitySelection.sections).map(([name,v])=><tr key={name}><td>{name}</td><td>{v.selected} / {v.included??v.selected} / {v.total}</td></tr>)}</tbody></table>
+     {entitySelection.knowledge&&<p>Knowledge: {Object.entries(entitySelection.knowledge).map(([k,v])=>`${k}: ${v}`).join(' · ')}</p>}
+     {entitySelection.semantic&&<details><summary>Semantic retrieval · производительность</summary><pre className="context-content">{JSON.stringify(entitySelection.semantic,null,2)}</pre></details>}
+     {entitySelection.entities&&<details><summary>Причины выбора сущностей</summary><table><thead><tr><th>Сущность</th><th>Similarity / reasons</th><th>Выбрано / включено</th></tr></thead><tbody>{entitySelection.entities.map(e=><tr key={`${e.entity_type}:${e.entity_id}`}><td>{e.entity_type}: {e.entity_id}</td><td>{e.semantic_similarity?.toFixed(3)??'—'} · {e.selection_reasons.join(', ')}</td><td>{e.selected?'да':'нет'} / {e.included?'да':'нет'}</td></tr>)}</tbody></table></details>}
+     <p>Narrative continuity: {entitySelection.narrative_continuity} · Previous player inputs: {entitySelection.previous_player_inputs}</p>
+     <p>Мягкая цель: {entitySelection.target_context_budget} · Предел входа: {entitySelection.hard_context_limit}{entitySelection.target_exceeded?' · Цель превышена для сохранения сцены':''}</p>
     </section>}
-    {request.diagnostics.selection?.pacing&&<details><summary>Решения политики истории</summary><pre className="context-content">{JSON.stringify(request.diagnostics.selection.pacing,null,2)}</pre></details>}
+    {selection?.pacing&&<details><summary>Решения политики истории</summary><pre className="context-content">{JSON.stringify(selection.pacing,null,2)}</pre></details>}
     {request.diagnostics.provider_attempt&&request.stage.startsWith('long_term_')&&<details><summary>Диагностика запроса к модели</summary><pre className="context-content">{JSON.stringify({
       stage:request.stage, model:request.model, max_tokens:request.max_tokens, finish_reason:request.finish_reason,
       input_tokens:request.input_tokens, output_tokens:request.output_tokens, budget_plan:request.diagnostics.budget_plan,

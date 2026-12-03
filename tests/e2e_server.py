@@ -150,6 +150,11 @@ def scripted_stream(**kwargs):
     if kwargs.get('model') in ('lta295-test','lta297-test','lta297-quiet'):
         from backend.services.provider_attempt import identity
         stage = identity()['stage']
+        if kwargs['model'] == 'lta297-quiet':
+            usage = dict(prompt_tokens=310, completion_tokens=80, prompt_cache_hit_tokens=16)
+            if stage == 'long_term_arrival_check':
+                usage['completion_tokens_details'] = {'reasoning_tokens': 32}
+            kwargs['on_usage'](usage)
         if stage == 'long_term_arrival_check':
             text = json.loads(kwargs['messages'][-1]['content'])['text']
             assert 'Тимур с папкой' in text
