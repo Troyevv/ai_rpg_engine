@@ -193,9 +193,10 @@ def diagnostic_report(repo, sid, jid, *, full=False):
             for change in packet['state_changes']:
                 if change.get('kind') == 'long_term_advance':
                     change.pop('report', None)  # The report is already included above.
-        return redact_credentials(dict(version=1, save_id=sid, **audit, chapter_retry_of=row['retry_of'],
-                                       attempt_epoch=row['attempt_epoch'], parameters=json.loads(row['parameters'] or 'null'),
-                                       warnings=json.loads(row['warnings_json'] or '[]'),
-                                       repairs=json.loads(row['repair_diagnostics_json'] or '[]'),
-                                       final_warnings=json.loads(row['final_warnings'] or '[]'),
-                                       requests=attempt_requests(db, sid, jid), history=packets, history_partial=partial))
+        bundle = dict(version=1, save_id=sid, **audit, chapter_retry_of=row['retry_of'],
+                      attempt_epoch=row['attempt_epoch'], parameters=json.loads(row['parameters'] or 'null'),
+                      warnings=json.loads(row['warnings_json'] or '[]'),
+                      repairs=json.loads(row['repair_diagnostics_json'] or '[]'),
+                      final_warnings=json.loads(row['final_warnings'] or '[]'),
+                      requests=attempt_requests(db, sid, jid), history=packets, history_partial=partial)
+    return redact_credentials(bundle)
