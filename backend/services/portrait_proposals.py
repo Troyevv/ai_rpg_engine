@@ -63,12 +63,15 @@ def sources(repo, db, scope, owner, ids, revision, *, selection=False):
     cards = {card['id']:card for card in cards}
     records, references = {}, {}
     for cid in ids:
-        if cid not in cards or not saves.procedural_access(runtime,cid):
+        if cid not in cards:
             raise ValueError('Портрет недоступен.')
         actor = runtime['characters'][cid]
-        if not automatic_portrait(actor):
+        from backend.runtime_v3.nature import known
+        if not automatic_portrait(actor) or not known(runtime,cid,runtime['camera']['controlled_actor_id'],(actor.get('nature') or {}).get('fact_id')):
             if selection: continue
             raise ValueError('Иллюстрация недоступна.')
+        if not saves.procedural_access(runtime,cid):
+            raise ValueError('Портрет недоступен.')
         if draft and not drafts.appearance_disclosed(draft,cards[cid]):
             raise ValueError('Внешность персонажа пока закрыта.')
         observer = runtime['camera']['controlled_actor_id']

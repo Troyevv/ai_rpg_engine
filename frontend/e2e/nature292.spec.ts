@@ -26,9 +26,9 @@ test('author edits nature and player sees the public identity after reload', asy
   await workshopNav(page, 'Персонажи');
   await page.getByRole('button', {name: 'Досье ' + card.name, exact: true}).click();
   const dossier = page.getByRole('dialog', {name: 'Досье персонажа', exact: true});
-  await dossier.getByRole('button', {name: 'Изменить Природа', exact: true}).click();
+  await dossier.getByRole('button', {name: 'Изменить Профиль природы', exact: true}).click();
   const field = page.locator('.ww-field-dialog');
-  await field.getByRole('button', {name: 'Задать природа'}).click();
+  await field.getByRole('button', {name: 'Задать профиль природы'}).click();
   await chooseOption(field.getByLabel('Тип', {exact: true}), 'nonhuman');
   await field.getByLabel('Источник', {exact: true}).fill('Замысел автора');
   await field.getByRole('button', {name: 'Сохранить поле'}).click();
@@ -37,6 +37,13 @@ test('author edits nature and player sees the public identity after reload', asy
   expect(saved.state.world.characters[card.id].nature.kind).toBe('nonhuman');
   expect(saved.portraits[card.id].procedural_portrait).toBeNull();
   await dossier.getByRole('button', {name: 'Готово'}).click();
+  await workshopNav(page, 'Сцена и правила');
+  await page.getByRole('button', {name: 'Календарь и связь', exact: true}).click();
+  await page.getByRole('button', {name: 'Изменить Время мира остановлено', exact: true}).click();
+  await field.getByRole('checkbox', {name: 'Да', exact: true}).check();
+  await field.getByRole('button', {name: 'Сохранить поле'}).click();
+  await expect(field).toHaveCount(0);
+  expect((await (await request.get(url + '?author=true')).json()).state.world_clock.clocks.stopped).toBe(true);
   await page.getByRole('button', {name: 'Игрок', exact: true}).click();
   await page.reload();
   await workshopNav(page, 'Персонажи');

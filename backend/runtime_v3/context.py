@@ -10,7 +10,7 @@ from backend.runtime_v3.scope import RelevanceResolver, CharacterContextClassifi
 from backend.runtime_v3.context_contract import EXTRACTION_CONTRACT, NARRATIVE_CONTRACT, TIME_CONTRACT, REMOTE_EXTRACTION_CONTRACT, REMOTE_NARRATIVE_CONTRACT
 from backend.runtime_v3.raw import prompt_schema
 from backend.runtime_v3.player_actions import EXTRACTION_VERSION
-from backend.runtime_v3.calendar import current_time, nearby_calendar, age_on, profile_of, scheduled_time, commitment_view
+from backend.runtime_v3.calendar import current_time, nearby_calendar, profile_of, scheduled_time, commitment_view
 
 PROMPTS = Path(__file__).resolve().parents[2] / 'prompts'
 
@@ -160,7 +160,7 @@ def canonical_slice(state, scope, extraction=False, query=""):
         from backend.runtime_v3.appearance import context_profile as appearance_context
         character['appearance']=appearance_context(state,character['id'],observer=scope.pov_actor_id or scope.controlled_actor_id,omniscient=extraction,known_actor_ids=scope.relevant_actor_ids)
         if character['appearance'] is None: character.pop('appearance')
-        character['age'] = age_on(character.get('birth_date'),character.get('death_date'),profile_of(state)) if character.get('life_status')=='dead' else experienced_age(state,character)
+        character['age'] = experienced_age(state,character)
         from backend.runtime_v3.personality import context_profile
         profile = context_profile(character, evaluation=extraction)
         character.pop('personality', None)
@@ -424,8 +424,8 @@ class NarrativeContextBuilder:
             if mode in (FULL_PRESENT, FULL_OBSERVED, FULL_REMOTE):
                 card = deepcopy(card)
                 actor = state['characters'][card['id']]
-                from backend.runtime_v3.space_time import experienced_age
-                age = experienced_age(state,actor)
+                from backend.runtime_v3.nature import displayed_age
+                age = displayed_age(state,actor,scope.pov_actor_id or scope.controlled_actor_id)
                 if age is not None: card['fields']['Возраст'] = str(age)
                 # These fields are supplied once by the bounded canonical slice.
                 for field in ('Чего хочет','Намерения','Обязательства','Ценности','Приоритеты'):

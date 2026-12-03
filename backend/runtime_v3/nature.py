@@ -42,6 +42,8 @@ def projected_actor(state, actor, observer):
             result['nature'] = {k: v for k, v in nature.items() if k != 'fact_id'}
         else:
             result.pop('nature')
+            for field in ('birth_date', 'birth_provenance', 'birth_date_provenance', 'age'):
+                result.pop(field, None)
     for field in ('true_name_fact_id', 'public_identities', 'forms'):
         result.pop(field, None)
     if canonical.get('public_identities') or canonical.get('true_name_fact_id'):
@@ -77,6 +79,12 @@ def project_card(state, card, observer):
         if row and row.get('legend'):
             card['fields']['Биография'] = row['legend']
     return card
+
+
+def displayed_age(state, actor, observer):
+    from backend.runtime_v3.space_time import experienced_age
+    projected = projected_actor(state, actor, observer)
+    return (projected.get('manifestation') or {}).get('apparent_age') or experienced_age(state, projected)
 
 
 def validate_links(state, cid, actor):
@@ -119,7 +127,7 @@ def apply_profile(actor, item):
             raise ValueError('Для природы нужен профиль.')
         if prior.get('kind') not in (None, 'unknown', patch.get('kind', prior.get('kind'))) and not item.get('nature_transformed'):
             raise ValueError('Изменение установленной природы требует состоявшегося превращения.')
-        next_nature = {**prior, **patch}
+        next_nature = {'kind':'unknown', 'source':item.get('evidence') or 'Extraction', **prior, **patch}
         for key in ('abilities', 'needs'):
             if key in patch:
                 next_nature[key] = {**prior.get(key, {}), **patch[key]}

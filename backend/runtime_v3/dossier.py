@@ -21,9 +21,10 @@ def details(state, cid):
     restrictions = [k for k, v in actor.get('capabilities', {}).items() if v is False] if cid == observer else []
     life_status = actor['life_status'] if (cid == observer or
         knows_life_status(state, observer, cid)) else None
-    from backend.runtime_v3.calendar import age_on, profile_of
+    from backend.runtime_v3.space_time import experienced_age
+    from backend.runtime_v3.nature import projected_actor
     date = actor.get('death_date') if life_status == 'dead' else None
-    return dict(death_date=date, age_at_death=age_on(actor.get('birth_date'), date, profile_of(state)) if date else None, sex=silhouette(state, cid), conditions=rows, restrictions=restrictions, life_status=life_status)
+    return dict(death_date=date, age_at_death=experienced_age(state, projected_actor(state, actor, observer)) if date else None, sex=silhouette(state, cid), conditions=rows, restrictions=restrictions, life_status=life_status)
 
 
 def personal_relations(state):

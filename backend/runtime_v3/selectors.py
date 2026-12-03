@@ -156,7 +156,8 @@ def ui_view(snapshot, history=None):
             scene_meta=t.get('scene_meta',dict(time=label(t.get('world_time',now)),location=place(t.get('camera',{}).get('location_id')),present_ids=t.get('camera',{}).get('present_character_ids',[]))))
     for card in cards:
         c=state['characters'][card['id']]
-        age = experienced_age(state,c)
+        from backend.runtime_v3.nature import displayed_age
+        age = displayed_age(state, c, camera['controlled_actor_id'])
         if age is not None: card['fields']['Возраст'] = str(age)
         card['fields'].update({'Сейчас':c['situation'],'Чего хочет':'\n'.join(active_texts(c['goals'])),'Намерения':'\n'.join(world['characters'][card['id']]['intentions'])})
     from backend.runtime_v3.weather import weather_at

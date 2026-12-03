@@ -7,6 +7,9 @@ def space_of(state, location):
     places = state.get('locations', {})
     if not isinstance(places, dict):
         places = {p['id']: p for p in places}
+        if location and location not in places:
+            matches = [key for key, place in places.items() if location == place.get('name') or location in place.get('aliases', [])]
+            location = matches[0] if len(matches) == 1 else None
     while location in places and location not in seen:
         seen.add(location)
         place = places[location]

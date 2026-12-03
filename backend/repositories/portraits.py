@@ -65,7 +65,9 @@ def world_asset(db, world_id, aid):
 
 def procedural_access(state,cid):
     from backend.runtime_v3.birth_identity import is_game_birth
-    return authorized(state,cid) and (not is_game_birth(state,cid) or state['camera']['controlled_actor_id']==cid)
+    from backend.runtime_v3.nature import known
+    fact = (state['characters'].get(cid, {}).get('nature') or {}).get('fact_id')
+    return known(state,cid,state['camera']['controlled_actor_id'],fact) and authorized(state,cid) and (not is_game_birth(state,cid) or state['camera']['controlled_actor_id']==cid)
 
 
 def edit(repo,sid,cid,revision,*,image=None,portrait_id=None,changes=None,remove=False,descriptor=None,mode=None,descriptors=None,preserve_mode=False):

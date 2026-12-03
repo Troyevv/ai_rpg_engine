@@ -488,7 +488,7 @@ def extraction_schema():
     definitions['promotions']['properties']['fields']=obj({key:string for key in CARD_FIELDS},CARD_FIELDS)
     from backend.runtime_v3.npc_identity import initial_schema
     definitions['promotions']['properties']['character'] = initial_schema()
-    definitions['promotions']['properties'].update(decision_actor_id=string, player_evidence=string, player_assertion={'enum':['explicit_choice']})
+    definitions['promotions']['properties'].update(involuntary={'type':'boolean'}, decision_actor_id=string, player_evidence=string, player_assertion={'enum':['explicit_choice']})
     definitions['promotions']['required'].append('character')
     from backend.services.player_agency import PLAYER_SOURCE_DESCRIPTION
     for field in ('emotion','goals','intentions','obligations'):
@@ -572,7 +572,7 @@ def prompt_schema(*, social=False, relationship_evidence=True, reproduction=True
         for key in ('nature','forms','public_identities','true_name_fact_id','manifestation','involuntary','nature_transformed'):
             schema['properties']['life_changes']['items']['properties'].pop(key,None)
             schema['properties']['promotions']['items']['properties']['character']['properties'].pop(key,None)
-        for key in ('decision_actor_id', 'player_evidence', 'player_assertion'):
+        for key in ('decision_actor_id', 'player_evidence', 'player_assertion','involuntary'):
             schema['properties']['promotions']['items']['properties'].pop(key, None)
         schema['properties']['locations']['items']['properties'].pop('space',None)
     if not semantic_slice:

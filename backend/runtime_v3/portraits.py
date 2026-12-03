@@ -1,7 +1,6 @@
 """Shared portrait selection for cards, genealogy and future phone consumers."""
 from backend.runtime_v3.birth_identity import is_game_birth, birth_sex_disclosed
-from backend.runtime_v3.calendar import age_on, current_time, profile_of
-
+from backend.runtime_v3.calendar import current_time
 
 from backend.runtime_v3.nature import automatic_portrait, human_development, known
 from backend.runtime_v3.space_time import experienced_age

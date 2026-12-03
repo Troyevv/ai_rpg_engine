@@ -24,7 +24,6 @@ def capabilities(state, actor_id):
             for key, value in condition['effects'].items():
                 if value is False: result[key] = False
     stage = actor.get('developmental_stage', 'unknown')
-    from backend.runtime_v3.calendar import age_on, profile_of
     from backend.runtime_v3.nature import human_development
     from backend.runtime_v3.space_time import experienced_age
     age = experienced_age(state, actor) if actor and human_development(actor) else None
@@ -179,7 +178,6 @@ def apply_life(resolver, raw):
                             else: actor[field] = item[field]
                     from backend.runtime_v3.nature import human_development
                     if 'developmental_stage' in item and human_development(actor) and actor.get('birth_date'):
-                        from backend.runtime_v3.calendar import age_on, profile_of
                         from backend.runtime_v3.space_time import experienced_age
                         years=experienced_age(s,actor)
                         if years is not None and ((years<1 and actor['developmental_stage']!='infant') or

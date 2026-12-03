@@ -35,7 +35,7 @@ FIELDS['actor'].update(ACTOR_FIELDS)
 FIELDS['location'].update({'parent_id','kind','aliases','space'})
 FIELDS['fact'].add('claim')
 FIELDS['knowledge'].update({'evidence','replaced_by','source_turn','revision'})
-FIELDS['clock']={'minute','calendar'}
+FIELDS['clock']={'minute','calendar','stopped'}
 from backend.runtime_v3.models import ScheduledEvent, Knowledge, Character
 GROUPS['scheduled_events']='scheduled_events'
 FIELDS['scheduled_events']=set(ScheduledEvent.model_fields)-{'id','time_semantics'}
@@ -397,6 +397,11 @@ def patch(state,kind,eid,field,value,*,synchronize=True):
         if not key or '.' in key or len(key)>100:raise ValueError('Некорректное поле карточки.')
         if not isinstance(value,str):raise ValueError(f'Поле «{key}» должно быть текстом. Получено значение другого типа; прежнее значение сохранено.')
         target['fields'][key]=value
+    elif kind == 'clock' and field == 'stopped':
+        if type(value) is not bool:
+            raise ValueError('Остановка времени задаётся переключателем.')
+        from backend.runtime_v3.models import ClockOffsets
+        target['clocks'] = {**ClockOffsets.model_validate(target.get('clocks') or {}).model_dump(), 'stopped':value}
     elif field in FIELDS[kind]:
         if kind=='location' and field=='space' and value is not None:
             from backend.runtime_v3.models import SpaceRules

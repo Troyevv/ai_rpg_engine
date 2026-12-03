@@ -298,7 +298,8 @@ class StateResolver:
             if decision_actor and decision_actor not in s['characters']:
                 self.warn('promotions', i, 'Неизвестный автор решения.', code='creation_actor_invalid')
                 continue
-            if self.protected_actor_id and self.protected_actor_id in (creator, decision_actor) and not _proof(self, item):
+            decision = decision_actor or (creator if item.get('involuntary') is not True else None)
+            if self.protected_actor_id and self.protected_actor_id == decision and not _proof(self, item):
                 self.warn('promotions', i, 'Создание по решению героя требует ввода игрока.', code='creation_agency_missing')
                 continue
             card = promotion_card(item)

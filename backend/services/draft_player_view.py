@@ -102,6 +102,10 @@ def player_view(state):
         # V2 allows both location IDs and legacy display names.
         return value not in hidden_locations
     public=pick(state,'protagonist_id','controlled_actor_id','world_clock')
+    # Offset maps index the entire cast and all spaces. Readers only need
+    # their clock projection, including whether the shared timeline is paused.
+    if clocks := public.get('world_clock',{}).pop('clocks', None):
+        public['world_clock']['stopped'] = bool(clocks.get('stopped'))
     cp=(public.get('world_clock',{}).get('calendar') or {}).get('profile') or {}
     if cp.get('observances'):
         cp['observances']=[o for o in cp['observances'] if set(o.get('character_ids',[]))<=people]
@@ -215,7 +219,7 @@ def player_view(state):
         from backend.runtime_v3.nature import project_card, projected_actor
         identity_state = dict(world, locations=state['locations'])
         public['characters'].append(project_card(identity_state,public_card,actor))
-        row.update(projected_actor(identity_state, pick(a,'id','nature','manifestation'),actor))
+        row = projected_actor(identity_state, {**row, **pick(a,'id','nature','manifestation')},actor)
         app=a.get('appearance') or {}
         features={i:pick(f,'category','kind','text') for i,f in app.get('items',{}).items() if sourced(f) and (not f.get('condition_id') or f['condition_id'] in out['conditions'])}
         if features and readable('Внешность'):row['appearance']={'items':features}

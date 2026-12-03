@@ -151,7 +151,8 @@ def hero_changes(raw, state, actor):
     """Typed minimum significance, even when Extraction understates its assessment."""
     # The existing delegation policy owns voluntary decisions in these domains.
     for row in raw.records.get('promotions', ()):
-        if actor in (row.get('decision_actor_id'), ((row.get('character') or {}).get('nature') or {}).get('creator_id')):
+        creator = ((row.get('character') or {}).get('nature') or {}).get('creator_id')
+        if row.get('decision_actor_id') == actor or creator == actor and row.get('involuntary') is not True:
             yield 'commitments', 3, None
     for row in raw.records.get('clock_changes', ()):
         if row.get('actor_id') == actor:

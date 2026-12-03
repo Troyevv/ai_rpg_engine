@@ -11,7 +11,7 @@ TECHNICAL = {'death_date','death_minute','birth_provenance','birth_date_provenan
 PROFILE_FIELDS = {'appearance','personality','values'}
 INITIAL_FIELDS = tuple(f for f in ACTOR_FIELDS if f not in TECHNICAL) + ('situation','goals','intentions','obligations','emotion')
 EDITABLE_FIELDS = tuple(f for f in INITIAL_FIELDS if f not in PROFILE_FIELDS)
-LABELS = dict(nature='Природа',public_identities='Публичные имена',true_name_fact_id='Раскрытие истинного имени',forms='Облики',manifestation='Проявление',biological_sex='Биологический пол',birth_date='Дата рождения',life_status='Жизненный статус',
+LABELS = dict(nature='Профиль природы',public_identities='Публичные имена',true_name_fact_id='Раскрытие истинного имени',forms='Облики',manifestation='Проявление',biological_sex='Биологический пол',birth_date='Дата рождения',life_status='Жизненный статус',
     developmental_stage='Стадия развития',reproductive_capability='Репродуктивная способность',capabilities='Способности',
     identity_components='Состав имени',physical_state='Физическое состояние',situation='Текущая ситуация',
     goals='Цели',intentions='Намерения',obligations='Обязательства',emotion='Эмоции')

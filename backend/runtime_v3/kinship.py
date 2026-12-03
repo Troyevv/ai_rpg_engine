@@ -65,6 +65,14 @@ def visible_name(state, cid, observer, fallback):
     return name
 
 
+def directory_name(state, cid, observer, fallback):
+    actor = state['characters'][cid]
+    if actor.get('public_identities') or actor.get('true_name_fact_id'):
+        return visible_name(state, cid, observer, fallback)
+    # Historical worlds explicitly expose established family directory names.
+    return actor.get('display_name') or fallback
+
+
 def genealogy(snapshot, root_id=None, *, depth=3, limit=100):
     if type(depth) is not int or not 0 <= depth <= 8 or type(limit) is not int or not 1 <= limit <= 200:
         raise ValueError('Глубина родословной: 0–8, число персонажей: 1–200.')
@@ -96,7 +104,7 @@ def genealogy(snapshot, root_id=None, *, depth=3, limit=100):
         c=s['characters'][cid]
         from backend.runtime_v3.portraits import projection
         nodes.append(dict(birth_date=c.get('birth_date'), **projection(s,cid), id=cid,
-            name=visible_name(s,cid,observer,cards.get(cid,cid)), life_status=c.get('life_status','unknown')))
+            name=directory_name(s,cid,observer,cards.get(cid,cid)), life_status=c.get('life_status','unknown')))
     # Derive from canonical parentage, never from character rumors.
     parents={}
     for r in edges:
@@ -131,4 +139,4 @@ def genealogy(snapshot, root_id=None, *, depth=3, limit=100):
 def genealogy_roots(snapshot):
     s=snapshot['world_state']
     cards={c['id']:c['name'] for c in snapshot.get('character_cards',[])}
-    return [dict(id=cid,name=visible_name(s,cid,s['camera']['controlled_actor_id'],cards.get(cid,cid))) for cid,c in sorted(s['characters'].items())]
+    return [dict(id=cid,name=directory_name(s,cid,s['camera']['controlled_actor_id'],cards.get(cid,cid))) for cid,c in sorted(s['characters'].items())]

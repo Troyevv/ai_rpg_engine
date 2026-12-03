@@ -226,3 +226,68 @@ def test_zero_elapsed_changes_survive_restart_regeneration_and_rollback(game):
     for _ in range(3):
         fresh.rollback_last(sid)
     assert fresh.get_snapshot(sid)['world_state']==before
+
+
+def test_form_assets_and_clocks_survive_portable_import_and_confirm(api):
+    from test_workshop_portraits import image
+    client, app = api
+    draft = fixture()
+    cid = draft['characters'][0]['id']
+    actor = draft['world']['characters'][cid]
+    actor.update(nature=nature(personal_rate='1/3'), forms={
+        'earth':dict(name='Земной облик'), 'other':dict(name='Иной облик')},
+        manifestation=dict(form_id='earth'))
+    draft['world_clock']['clocks']=dict(stopped=True, actors={cid:'2/3'}, spaces={})
+    url, saved = create(client, draft)
+    path = url + f'/characters/{cid}/portraits'
+    revision = saved['revision']
+    assets = {}
+    for form in ('earth','other'):
+        uploaded = client.post(path, params=dict(revision=revision, settings=json.dumps(dict(form_id=form))),
+                               content=image(), headers={'content-type':'image/png'})
+        assert uploaded.status_code==200, uploaded.text
+        revision = uploaded.json()['revision']
+        listing = client.get(path+'?author=true').json()
+        assets[form] = next(p['asset_id'] for p in listing['portraits'] if p['form_id']==form)
+    assert client.get(path+'?author=false').json()['portrait']['asset_id']==assets['earth']
+    assert client.get(path+'/assets/'+assets['other']).status_code==404
+    assert client.get(path+'/assets/'+assets['other']+'?author=true').status_code==200
+    saved = client.get(url+'?author=true').json()
+    body=client.get(url+f"/export?version_id={saved['version_id']}&format=json").text
+    wid=client.post('/api/workspaces',json={'name':'Перенос обликов'}).json()['id']
+    clone_url=f'/api/workspaces/{wid}/draft'
+    imported=client.post(clone_url+'/import',json=dict(revision=0,format='json',text=body))
+    assert imported.status_code==200,imported.text
+    clone=client.get(clone_url+'?author=true').json()
+    reply=client.post(clone_url+'/confirm',json=dict(revision=clone['revision'],version_id=clone['version_id'],accept_warnings=True))
+    assert reply.status_code==200, reply.text
+    sid=reply.json()['save']
+    world=app.state.repository.get_snapshot(sid)['world_state']
+    assert world['meta']['clocks']==draft['world_clock']['clocks']
+    assert world['characters'][cid]['nature']['personal_rate']=='1/3'
+    path=f'/api/saves/{sid}/characters/{cid}/portraits'
+    entries=world['characters'][cid]['portraits']
+    assert {p['form_id'] for p in entries}==set(assets)
+    for entry in entries:
+        expected=200 if entry['form_id']=='earth' else 404
+        assert client.get(path+'/assets/'+entry['asset_id']).status_code==expected
+
+
+def test_local_time_and_history_for_ordinary_skip_and_calendar_only_lta():
+    from backend.runtime_v3.time_skip import TimeSkipRequest, plan_skip
+    from backend.runtime_v3.long_term import AdvanceRequest, run
+    from test_reproduction import snap
+    world=state()
+    world['locations']['home']['space']=dict(rate='1/3')
+    skipped=plan_skip(world,TimeSkipRequest(0,10080,'Неделя','manual'))
+    ordinary=turn(world,dict(scene=dict(elapsed_minutes=skipped['elapsed_minutes']))).state
+    ordinary=turn(ordinary,dict(scene=dict(elapsed_minutes=skipped['elapsed_minutes']))).state
+    request=AdvanceRequest(amount=2,unit='weeks',max_llm_calls=0)
+    advanced,batch,report=run(snap(world),request,config={'_extraction_contract':11,'_lta_contract':3})
+    assert report['actual_target']==ordinary['meta']['world_time']==20160
+    assert advanced['world_state']['meta']['clocks']==ordinary['meta']['clocks']
+    assert projected_minute(ordinary,'actors','b')==6720
+    world['meta']['clocks']=dict(spaces={},actors={},stopped=True)
+    frozen,_,report=run(snap(world),request,config={'_extraction_contract':11,'_lta_contract':3})
+    assert frozen['world_state']['meta']['world_time']==report['actual_target']==0
+    assert report['requested_target']==20160 and report['interruption']['kind']=='time_stopped'

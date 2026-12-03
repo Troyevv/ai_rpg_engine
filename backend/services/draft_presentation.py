@@ -65,6 +65,7 @@ def editor_contract():
             enum=schema.get('enum') or next((part['enum'] for part in schema.get('anyOf',[]) if 'enum' in part),None)
             if enum:enums[kind][key]=enum
     from backend.services.draft_player_view import RESERVED_FIELDS
+    schemas['clock'] = {'stopped': {'type':'boolean'}}
     return dict(fields={k:sorted(v) for k,v in FIELDS.items()},enums=enums,schemas=schemas,definitions=definitions,
                 field_visibility_excluded=sorted(RESERVED_FIELDS))
 
