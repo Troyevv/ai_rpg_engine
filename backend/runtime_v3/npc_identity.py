@@ -11,7 +11,7 @@ TECHNICAL = {'death_date','death_minute','birth_provenance','birth_date_provenan
 PROFILE_FIELDS = {'appearance','personality','values'}
 INITIAL_FIELDS = tuple(f for f in ACTOR_FIELDS if f not in TECHNICAL) + ('situation','goals','intentions','obligations','emotion')
 EDITABLE_FIELDS = tuple(f for f in INITIAL_FIELDS if f not in PROFILE_FIELDS)
-LABELS = dict(biological_sex='Биологический пол',birth_date='Дата рождения',life_status='Жизненный статус',
+LABELS = dict(nature='Профиль природы',public_identities='Публичные имена',true_name_fact_id='Раскрытие истинного имени',forms='Облики',manifestation='Проявление',biological_sex='Биологический пол',birth_date='Дата рождения',life_status='Жизненный статус',
     developmental_stage='Стадия развития',reproductive_capability='Репродуктивная способность',capabilities='Способности',
     identity_components='Состав имени',physical_state='Физическое состояние',situation='Текущая ситуация',
     goals='Цели',intentions='Намерения',obligations='Обязательства',emotion='Эмоции')
@@ -73,14 +73,16 @@ def validate_dates(state,cid):
     actor=state['characters'][cid];date=actor['birth_date']
     if date is None:return
     profile=profile_of(state);date_parts(date,profile)
-    age=age_on(date,current_time(state)['date'],profile)
+    from backend.runtime_v3.nature import human_development
+    from backend.runtime_v3.space_time import experienced_age
+    age = experienced_age(state, actor) if human_development(actor) else None
     if age is not None and (age<0 or age<1 and actor['developmental_stage'] not in ('unknown','infant') or age<18 and actor['developmental_stage']=='adult'):
         raise ValueError('Дата рождения противоречит времени мира или стадии развития.')
 
 
 def editable_values(actor):
     from backend.runtime_v3.lifecycle import active_texts
-    return {k:active_texts(actor[k]) if k in ('goals','intentions','obligations') else deepcopy(actor[k]) for k in EDITABLE_FIELDS}
+    return {k:active_texts(actor[k]) if k in ('goals','intentions','obligations') else deepcopy(actor.get(k)) for k in EDITABLE_FIELDS}
 
 
 def editor_schema():
@@ -104,11 +106,11 @@ def apply_review(state,cid,patch,baseline):
     """Field-level CAS, lifecycle-preserving changes and full world validation."""
     patch=validate_patch(cid,patch)
     actor=state['characters'][cid];current=editable_values(actor)
-    requested={k:v for k,v in patch.items() if v!=baseline[k]}
+    requested={k:v for k,v in patch.items() if v!=baseline.get(k)}
     changed={k:v for k,v in requested.items() if v!=current[k]}
     if changed and state['camera']['controlled_actor_id']==cid:
         raise ValueError('Этот NPC сейчас управляется игроком. Верни исходного героя перед проверкой карточки.')
-    conflicts=[LABELS[k] for k,v in changed.items() if current[k]!=baseline[k] and current[k]!=v]
+    conflicts=[LABELS[k] for k,v in changed.items() if current[k]!=baseline.get(k) and current[k]!=v]
     if conflicts:raise ValueError('После создания изменились: '+', '.join(conflicts)+'. Прими актуальные значения в разделе «Состояние» и повтори подтверждение.')
     if actor['life_status']=='dead' and changed.get('life_status','dead')!='dead':raise ValueError('Смерть нельзя отменить карточкой. Используй откат хода.')
     if 'birth_date' in changed and (actor['birth_provenance'] or actor['birth_date_provenance']):

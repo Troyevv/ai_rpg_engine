@@ -91,7 +91,8 @@ def prepare(snapshot, payload, operation_id, history=None):
         if any(item.get(key) for key in ('condition_id','source_event_id','fact_id')):
             raise ValueError('character.appearance: нельзя заимствовать чужое происхождение внешности.')
     age=age_on(actor['birth_date'],current_time(s)['date'],profile_of(s))
-    if age is not None and ((age<1 and actor['developmental_stage'] not in ('unknown','infant')) or (age<18 and actor['developmental_stage']=='adult')): raise ValueError('character.developmental_stage: противоречит дате рождения.')
+    from backend.runtime_v3.nature import human_development
+    if human_development(actor) and age is not None and ((age<1 and actor['developmental_stage'] not in ('unknown','infant')) or (age<18 and actor['developmental_stage']=='adult')): raise ValueError('character.developmental_stage: противоречит дате рождения.')
     if age is not None and age<0: raise ValueError('character.birth_date: дата рождения в будущем.')
     models={'location':('locations',Location),'organization':('organizations',Organization),
         'objective_relation':('objective_relations',ObjectiveRelation),'relationship':('relationships',Relationship),

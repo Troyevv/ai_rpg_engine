@@ -52,11 +52,11 @@ def migrate_v2(original):
     # their historical deterministic identity mapping, without residence inference.
     declared = old.get('locations', [])
     structured_places = (any(k in world for k in ('residences','roles','organizations')) or
-        any(isinstance(loc,dict) and any(k in loc for k in ('parent_id','kind','aliases')) for loc in declared))
+        any(isinstance(loc,dict) and any(k in loc for k in ('parent_id','kind','aliases','space')) for loc in declared))
     if structured_places:
         for loc in declared:
             record = dict(id=loc['id'],name=loc['name'],description=loc.get('description',loc.get('text','')),
-                          **{k:deepcopy(loc[k]) for k in ('parent_id','kind','aliases') if k in loc})
+                          **{k:deepcopy(loc[k]) for k in ('parent_id','kind','aliases','space') if k in loc})
             locations[loc['id']] = Location.model_validate(record).model_dump()
 
 
@@ -99,7 +99,7 @@ def migrate_v2(original):
         actors[cid] = Character(id=cid, location_id=lid,
             **{key:deepcopy(entry[key]) for key in ('situation','emotion','goals','intentions','obligations') if key in entry}).model_dump()
         actors[cid]['birth_date'] = deepcopy(entry.get('birth_date'))
-        for field in ('birth_provenance','birth_date_provenance','life_status','life_fact_id','capabilities','developmental_stage','name_history','display_name','parentage_complete_fact_id','reproductive_capability','identity_components','biological_sex','appearance','personality','values','physical_state','portraits','procedural_portrait','portrait_mode'):
+        for field in ('nature','public_identities','true_name_fact_id','forms','manifestation','birth_provenance','birth_date_provenance','life_status','life_fact_id','capabilities','developmental_stage','name_history','display_name','parentage_complete_fact_id','reproductive_capability','identity_components','biological_sex','appearance','personality','values','physical_state','portraits','procedural_portrait','portrait_mode'):
             if field in entry: actors[cid][field] = deepcopy(entry[field])
         actors[cid]['display_name'] = actors[cid].get('display_name') or next((c['name'] for c in old['characters'] if c['id']==cid), None)
     actor = old.get('controlled_actor_id')
@@ -181,6 +181,9 @@ def migrate_v2(original):
     if world.get('communication'):
         from backend.runtime_v3.remote_models import CommunicationCapabilities
         state['meta']['communication'] = CommunicationCapabilities.model_validate(world['communication']).model_dump()
+    if clocks := old.get('world_clock', {}).get('clocks'):
+        from backend.runtime_v3.models import ClockOffsets
+        state['meta']['clocks'] = ClockOffsets.model_validate(clocks).model_dump()
     configured = old.get('world_clock', {}).get('calendar')
     if configured:
         from backend.runtime_v3.models import Calendar

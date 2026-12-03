@@ -48,9 +48,13 @@ def same_extraction_context(recorded, current, *, response_only=False):
     """
     if recorded == current:
         return True
-    if not response_only or not current:
+    if not current or not recorded:
         return False
     data = json.loads(current[1]['content'])
+    if recorded == [current[0], dict(current[1], content=json.dumps(data, ensure_ascii=False))]:
+        return True
+    if not response_only:
+        return False
     data.pop('example_json_output', None)
     legacy = [dict(current[0], content=current[0]['content'].replace(RESPONSE_JSON_INSTRUCTION, '', 1)),
               dict(current[1], content=json.dumps(data, ensure_ascii=False))]
@@ -174,7 +178,7 @@ def messages(snapshot, source_id, *, response_only=False):
         accepted_messages=[{k:e[k] for k in ('id','ordinal','sender_id','recipient_ids','conversation_id','world_time','content','read_by','delivered_to')} for e in rows],
         characters={cid:dict(id=cid, intentions=state['characters'][cid]['intentions']) for cid in sorted(ids)},
         existing_plans=[commitment_view(state,e) for e in state['scheduled_events'].values() if ids.intersection(e['character_ids'])],
-        schema=schema), ensure_ascii=False))]
+        schema=schema), ensure_ascii=False, separators=(',', ':')))]
 
 
 def resolve(snapshot, source_id, response, diagnostics=None, *, relationship_query=None, relationship_receipts=None):

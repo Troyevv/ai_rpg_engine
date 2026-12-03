@@ -24,20 +24,26 @@ def capabilities(state, actor_id):
             for key, value in condition['effects'].items():
                 if value is False: result[key] = False
     stage = actor.get('developmental_stage', 'unknown')
-    from backend.runtime_v3.calendar import age_on, profile_of
-    age = age_on(actor.get('birth_date'), current_time(state)['date'], profile_of(state))
+    from backend.runtime_v3.nature import human_development
+    from backend.runtime_v3.space_time import experienced_age
+    age = experienced_age(state, actor) if actor and human_development(actor) else None
+    nature = actor.get('nature') or {}
     # Dates can restrict a contradictory stage; aging never invents life events.
     if age is not None and age < 1: stage = 'infant'
     elif age is not None and age < 18 and stage == 'adult': stage = 'child'
     if stage == 'infant':
         result.update(can_act=False, can_speak=False, can_move=False)
+    if nature.get('acts_in_stopped_time') is False:
+        from backend.runtime_v3.space_time import actor_rate
+        if (state['meta'].get('clocks') or {}).get('stopped') or not actor_rate(state,actor):
+            result.update(can_act=False, can_perceive=False, can_move=False, can_speak=False)
     if actor.get('life_status') == 'dead':
         result = dict.fromkeys(result, False)
     if not result['conscious']:
         result.update(can_perceive=False, can_act=False, can_speak=False, can_move=False)
     result.update(adult_eligible=stage == 'adult' and result['can_act'],
-                  independent_work=stage == 'adult' and result['can_act'],
-                  independent_remote=stage in ('adolescent', 'adult') and result['can_act'])
+                  independent_work=(stage == 'adult' or nature.get('independent') is True) and result['can_act'],
+                  independent_remote=(stage in ('adolescent', 'adult') or nature.get('independent') is True) and result['can_act'])
     return result
 
 
@@ -81,7 +87,9 @@ def validate_life_state(state):
         if c['until'] is not None and (c['status'] in ('active','unknown_outcome') or c['since'] is not None and c['until'] < c['since']):
             raise ValueError('invalid condition chronology')
         reference(c['fact_id'], (c['actor_id'],))
+    from backend.runtime_v3.nature import validate_links
     for cid, c in actors.items():
+        validate_links(state, cid, c)
         for f in ('life_fact_id','parentage_complete_fact_id'): reference(c.get(f), (cid,))
         previous = None
         for n in c.get('name_history', []):
@@ -155,15 +163,23 @@ def apply_life(resolver, raw):
                         # Already accepted system truth bypasses extraction, never this check.
                         if not _proof(resolver,item): raise ValueError('Autonomous protagonist death is disabled by risk policy')
                     old = deepcopy(s['characters'][key]); actor = s['characters'][key]
+                    from backend.runtime_v3.nature import apply_profile
+                    if key == controlled and any(k in item for k in ('public_identities','manifestation','nature_transformed')) and item.get('involuntary') is not True and not _proof(resolver,item):
+                        raise ValueError('Для выбранного героем изменения нужен ввод игрока.')
+                    apply_profile(actor, item)
                     for field in ('life_status','capabilities','developmental_stage','parentage_complete_fact_id','reproductive_capability','identity_components'):
                         if field in item:
                             if field == 'capabilities':
                                 value = Capabilities.model_validate(item[field]).model_dump(exclude_unset=True)
                                 actor[field].update(value)
+                            elif field == 'identity_components':
+                                actor[field].update(item[field])
+                                actor[field] = {k:v for k,v in actor[field].items() if v}
                             else: actor[field] = item[field]
-                    if 'developmental_stage' in item and actor.get('birth_date'):
-                        from backend.runtime_v3.calendar import age_on, profile_of
-                        years=age_on(actor['birth_date'],date,profile_of(s))
+                    from backend.runtime_v3.nature import human_development
+                    if 'developmental_stage' in item and human_development(actor) and actor.get('birth_date'):
+                        from backend.runtime_v3.space_time import experienced_age
+                        years=experienced_age(s,actor)
                         if years is not None and ((years<1 and actor['developmental_stage']!='infant') or
                                 (years<18 and actor['developmental_stage']=='adult')):
                             raise ValueError('developmental stage contradicts established birth date')

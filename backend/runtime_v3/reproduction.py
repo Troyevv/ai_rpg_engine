@@ -11,6 +11,7 @@ from pydantic import Field
 from backend.runtime_v3.models import (StrictModel, ReproductiveEvent, Pregnancy,
     NamingDecision, Character, Fact, ObjectiveRelation, PersonalityProfile,
     PersonalityItem, identity, fatal)
+from backend.runtime_v3.space_time import pregnancy_deadline, projected_minute, actor_rate
 from backend.runtime_v3.calendar import current_time, age_on, profile_of
 from backend.runtime_v3.life import capabilities, _proof, _transition, validate_life_state
 from backend.services.world_delta_errors import StructuralDeltaError
@@ -133,7 +134,11 @@ def intercourse(r, c, event):
     policy=s['reproduction_policy']
     for cid in pair:
         actor=s['characters'][cid]
-        age=age_on(actor.get('birth_date'),current_time(s)['date'],profile_of(s))
+        from backend.runtime_v3.space_time import experienced_age
+        nature = actor.get('nature') or {}
+        if nature and nature.get('reproduction') != 'applicable':
+            raise ValueError('Применимость репродукции не установлена.')
+        age = experienced_age(s, actor)
         if (actor['life_status']!='alive' or not capabilities(s,cid)['adult_eligible'] or
                 age is not None and age < policy['adult_age']): raise ValueError('adult eligibility not established')
     if set(c['consent_actor_ids']) != set(pair): raise ValueError('consent required from each participant')
@@ -169,6 +174,12 @@ def intercourse(r, c, event):
         parent_ids=list(dict.fromkeys(c['parent_ids'])),earliest_minute=lo,latest_minute=hi,
         conception_minute=exact,due_minute=(exact if exact is not None else hi)+policy['gestation_days']*1440,
         children=children,fact_id=pf,count_fact_id=cf,sex_fact_ids=sexfacts).model_dump()
+    if s['meta'].get('clocks') or actor_rate(s, s['characters'][a]) != 1:
+        # Conception can precede the turn boundary. Charge that part at its origin.
+        local_at_start = projected_minute(r.before, 'actors', a)
+        conception = exact if exact is not None else hi
+        rate = actor_rate(r.before, r.before['characters'][a])
+        s['pregnancies'][pid]['local_due'] = str(local_at_start + (conception-lo)*rate + policy['gestation_days']*1440)
     # Objective assertions only. No Knowledge acquisition is inferred here.
     fact(s,pf,[a],'pregnancy',pid,'pregnancy:'+pid)
     fact(s,cf,[a],'child_count',count,'child_count:'+str(count))
@@ -285,7 +296,8 @@ def birth(r,c,event):
     if s['characters'][mother]['life_status']!='alive': raise ValueError('birth outcome needs a living gestational participant')
     now=event.get('minute',s['meta']['world_time'])
     if not r.before['meta']['world_time']<=now<=s['meta']['world_time']: raise ValueError('birth minute outside accepted interval')
-    if now<p['due_minute']: raise ValueError('pregnancy is not due under configured game policy')
+    due = pregnancy_deadline(r.before, r.before['pregnancies'][p['id']]) if p['id'] in r.before['pregnancies'] else pregnancy_deadline(s,p)
+    if due is None or now<due: raise ValueError('pregnancy is not due under configured game policy')
     if c['location_id'] is not None and c['location_id'] not in s['locations']: raise ValueError('unknown birth location')
     parents=p['parent_ids']
     if r.scene_version >= 10 and not parents:
@@ -496,7 +508,8 @@ def advance_due(state):
     """Certain process transition shared by ordinary and long-term progression."""
     changed = []
     for process in state['pregnancies'].values():
-        if process['status'] == 'active' and state['meta']['world_time'] >= process['due_minute']:
+        deadline = pregnancy_deadline(state, process)
+        if process['status'] == 'active' and deadline is not None and state['meta']['world_time'] >= deadline:
             process['status'] = 'due'
             changed.append(process)
     return changed
@@ -519,7 +532,8 @@ def context_projection(state, relevant, observer, extraction=False):
         if extraction: pregnancies.append(deepcopy(p));continue
         if not knows(p['fact_id']): continue
         row={k:p[k] for k in ('id','gestational_actor_id')}
-        row['due']=p['status']!='born' and state['meta']['world_time']>=p['due_minute']
+        due = pregnancy_deadline(state,p)
+        row['due']=p['status']!='born' and due is not None and state['meta']['world_time']>=due
         if knows(p['count_fact_id']): row['child_count']=len(p['children'])
         slots=[dict(id=ch['id'],sex=ch['sex']) for ch in p['children'] if knows(p['sex_fact_ids'][ch['id']])]
         if slots: row['known_children']=slots
@@ -549,7 +563,7 @@ def birth_authoring_context(state, scope):
     return [dict(pregnancy_id=p['id'], gestational_actor_id=p['gestational_actor_id'],
                  children=deepcopy(p['children']))
             for p in state['pregnancies'].values()
-            if p['status'] != 'born' and p['due_minute'] <= state['meta']['world_time']
+            if p['status'] != 'born' and (due := pregnancy_deadline(state,p)) is not None and due <= state['meta']['world_time']
             and p['gestational_actor_id'] in visible]
 
 

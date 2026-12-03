@@ -16,6 +16,7 @@ class PortraitEdit(BaseModel):
     stage: Literal['unknown','infant','child','adolescent','adult'] | None = None
     min_age: int | None = Field(default=None,ge=0,le=10000)
     max_age: int | None = Field(default=None,ge=0,le=10000)
+    form_id: str | None = None
     make_current: bool = False
 
 

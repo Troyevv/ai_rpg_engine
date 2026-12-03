@@ -45,5 +45,6 @@ def player_calendar(state, start_date, end_date, names=None, history=None, *, di
     for event in result['events']:
         if event['kind']=='birthday':
             cid=event['character_ids'][0]
-            event['name']=state['characters'][cid].get('display_name') or (names or {}).get(cid) or cid
+            from backend.runtime_v3.kinship import visible_name
+            event['name']=visible_name(state,cid,state['camera']['controlled_actor_id'],(names or {}).get(cid) or cid)
     return result

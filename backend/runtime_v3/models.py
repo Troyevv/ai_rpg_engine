@@ -3,7 +3,8 @@ import json
 from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import sha256
-from typing import Literal
+from typing import Annotated, Literal
+from pydantic import AfterValidator
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator, model_serializer
 from backend.services.relation_dimensions import RELATION_DIMENSIONS
 from backend.services.world_delta_errors import StructuralDeltaError
@@ -201,7 +202,37 @@ from backend.runtime_v3.genre import GenreConfig
 VisualField = Literal['Внешность', 'Пол', 'Возраст']
 
 
+def valid_rate(value):
+    from fractions import Fraction
+    import re
+    if not re.fullmatch(r'(?:[0-9]+(?:\.[0-9]+)?|[0-9]+/[1-9][0-9]*)', value) or len(value) > 48:
+        raise ValueError('Коэффициент времени задаётся неотрицательным числом или дробью.')
+    return str(Fraction(value))
+
+
+ClockRate = Annotated[str, AfterValidator(valid_rate)]
+
+
+def exact_offset(value):
+    from fractions import Fraction
+    try:
+        return str(Fraction(value))
+    except (ValueError, ZeroDivisionError) as exc:
+        raise ValueError('Некорректная дробная минута.') from exc
+
+
+ClockOffset = Annotated[str, AfterValidator(exact_offset)]
+
+
+class ClockOffsets(StrictModel):
+    # Exact offsets from world_time, keyed by canonical location/character IDs.
+    spaces: dict[str, ClockOffset] = Field(default_factory=dict)
+    actors: dict[str, ClockOffset] = Field(default_factory=dict)
+    stopped: bool = False
+
+
 class Meta(StrictModel):
+    clocks: ClockOffsets | None = None
     # Author-bound appearance can only be projected when its facts are known.
     visual_field_facts: dict[str, dict[VisualField, list[str]]] = Field(default_factory=dict)
     genre: GenreConfig | None = None
@@ -225,6 +256,8 @@ class Meta(StrictModel):
     @model_serializer(mode='wrap')
     def sparse_appearance_bindings(self, handler):
         result = handler(self)
+        if self.clocks is None:
+            result.pop('clocks', None)
         if not self.visual_field_facts:
             result.pop('visual_field_facts', None)
         return result
@@ -379,6 +412,15 @@ class ChildOutcome(StrictModel):
 
 
 class Pregnancy(StrictModel):
+    local_due: ClockOffset | None = None
+
+    @model_serializer(mode="wrap")
+    def optional_local_deadline(self, handler):
+        record = handler(self)
+        if self.local_due is None:
+            record.pop("local_due", None)
+        return record
+
     id: str
     event_id: str
     gestational_actor_id: str
@@ -564,6 +606,7 @@ PortraitDescriptor = ProceduralPortrait | ProceduralPortraitV2 | ProceduralPortr
 
 
 class PortraitReference(StrictModel):
+    form_id: str | None = None
     id: str = Field(pattern=r'^[a-f0-9]{32}$')
     asset_id: str = Field(pattern=r'^[a-f0-9]{32}$')
     width: int = Field(ge=256, le=4096)
@@ -583,7 +626,77 @@ class PortraitReference(StrictModel):
         return self
 
 
+    @model_serializer(mode="wrap")
+    def optional_form(self, handler):
+        record = handler(self)
+        if self.form_id is None:
+            record.pop("form_id", None)
+        return record
+
+
+class Ability(StrictModel):
+    description: str = Field(min_length=1)
+    source: str = Field(min_length=1)
+    limits: str = ''
+
+
+class Nature(StrictModel):
+    kind: Literal['human', 'nonhuman', 'unknown']
+    source: str = Field(min_length=1)
+    species: str = ''
+    traits: str = ''
+    development: Literal['human', 'inapplicable', 'unknown'] = 'unknown'
+    reproduction: Literal['applicable', 'inapplicable', 'unknown'] = 'unknown'
+    needs: dict[str, str] = Field(default_factory=dict)
+    abilities: dict[str, Ability] = Field(default_factory=dict)
+    created_date: str | None = None
+    creator_id: str | None = None
+    # Only for a distinct entity derived from an established person. Continuing
+    # as the same person changes their existing form and retains their ID.
+    origin_actor_id: str | None = None
+    native_space_id: str | None = None
+    fact_id: str | None = None
+    independent: bool | None = None
+    # A clock exception is an explicit rule, independent of appearance/maturity.
+    personal_rate: ClockRate | None = None
+    acts_in_stopped_time: bool | None = None
+
+
+class PublicIdentity(StrictModel):
+    display_name: str = Field(min_length=1)
+    identity_components: dict[str, str] = Field(default_factory=dict)
+    context: str = ''
+    legend: str = ''
+    form_id: str | None = None
+    space_id: str | None = None
+    fact_id: str | None = None
+
+
+class CharacterForm(StrictModel):
+    name: str = Field(min_length=1)
+    appearance: str = ''
+    apparent_age: str = ''
+    fact_id: str | None = None
+
+
+class Manifestation(StrictModel):
+    form_id: str | None = None
+    visibility: Literal['visible', 'partial', 'invisible'] = 'visible'
+    visible_part: str = ''
+
+    @model_validator(mode='after')
+    def partial_description(self):
+        if bool(self.visible_part.strip()) != (self.visibility == 'partial'):
+            raise ValueError('Укажите видимую часть только при частичном проявлении.')
+        return self
+
+
 class Character(StrictModel):
+    nature: Nature | None = None
+    true_name_fact_id: str | None = None
+    public_identities: dict[str, PublicIdentity] = Field(default_factory=dict)
+    forms: dict[str, CharacterForm] = Field(default_factory=dict)
+    manifestation: Manifestation | None = None
     id: str
     location_id: str | None = None
     situation: str = ''
@@ -629,19 +742,36 @@ class Character(StrictModel):
     @model_serializer(mode='wrap')
     def _recorded_death_time(self, handler):
         result = handler(self)
-        for key in ('death_date','death_minute'):
+        for key in ('nature','true_name_fact_id','manifestation','death_date','death_minute'):
             if result.get(key) is None:
                 result.pop(key,None)
+        for key in ('forms', 'public_identities'):
+            if not result.get(key): result.pop(key, None)
         return result
 
 
+class SpaceRules(StrictModel):
+    rate: ClockRate = '1'
+    travel: str = ''
+    communication: list[str] | None = None
+
+
 class Location(StrictModel):
+    space: SpaceRules | None = None
     id: str
     name: str
     description: str = ''
     parent_id: str | None = None
     kind: str = Field(default='unknown', min_length=1)
     aliases: list[str] = Field(default_factory=list)
+
+
+    @model_serializer(mode='wrap')
+    def optional_space(self, handler):
+        value = handler(self)
+        if self.space is None:
+            value.pop('space', None)
+        return value
 
 
 class SocialPhase(StrictModel):
@@ -847,6 +977,11 @@ def assert_world_state_v3_invariants(state, before=None):
         fatal('Некорректная схема WorldState: ' + json.dumps(details, ensure_ascii=False), 'current_state_schema_invalid')
     actors, locations = value['characters'], value['locations']
     meta = value['meta']
+    if clocks := meta.get('clocks'):
+        from fractions import Fraction
+        for key, records in [('spaces', {lid for lid, place in locations.items() if place.get('space') is not None}), ('actors', actors.keys())]:
+            if any(cid not in records or Fraction(offset) + meta['world_time'] < 0 for cid, offset in clocks[key].items()):
+                fatal('Недопустимая ссылка или отрицательная минута локальных часов.', 'clock_reference_invalid')
     if 'narrative_detail' not in state.get('meta', {}):
         # Legacy immutable snapshots retain their shape. Readers resolve balanced.
         meta.pop('narrative_detail', None)

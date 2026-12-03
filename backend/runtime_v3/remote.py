@@ -37,6 +37,7 @@ def recipient_eligible(state, sender, target, channel):
     unknown identity from an undisclosed birth is protected on every route.
     """
     from backend.runtime_v3.reproduction import known_birth
+    from backend.runtime_v3.space_time import channel_available
     key = "courier" if channel == "COURIER_LETTER" else channel.lower()
     return (
         key in CHANNELS
@@ -46,6 +47,7 @@ def recipient_eligible(state, sender, target, channel):
         and target != sender
         and state["characters"][target].get("life_status") != "dead"
         and known_birth(state, target, sender)
+        and channel_available(state,sender,target,key)
     )
 
 

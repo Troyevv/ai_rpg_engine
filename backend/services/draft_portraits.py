@@ -7,6 +7,7 @@ from pydantic import TypeAdapter
 from backend.runtime_v3.models import PortraitDescriptor, ProceduralPortrait, ProceduralPortraitV2, ProceduralPortraitV3, ProceduralPortraitV4
 from backend.runtime_v3.portraits import life_period, projection, visual_age
 from backend.repositories.portraits import mutate
+from backend.runtime_v3.nature import automatic_portrait
 
 
 from backend.runtime_v3.portrait_catalog import ILLUSTRATION, ILLUSTRATION_STYLES
@@ -26,10 +27,10 @@ def authoring_context(state):
 
 def portrait_state(state):
     # Minimal adapter to the existing portrait selector, no second calendar/POV rules.
-    return dict(characters=state['world']['characters'], knowledge=state['world'].get('knowledge',{}),
+    return dict(locations=state.get('locations', []), characters=state['world']['characters'], knowledge=state['world'].get('knowledge',{}),
         facts=state['world'].get('facts', {}),
         pregnancies=state['world'].get('pregnancies',{}), camera={'controlled_actor_id':state.get('controlled_actor_id')},
-        meta={'world_time':state['world_clock']['minute'],'calendar':state['world_clock'].get('calendar')})
+        meta={'world_time':state['world_clock']['minute'],'calendar':state['world_clock'].get('calendar'), 'clocks':state['world_clock'].get('clocks')})
 
 
 def body_frame(actor):
@@ -42,6 +43,8 @@ def beard_eligible(actor, stage):
 
 
 def default_descriptor(cid,stage,actor=None,hints=None,age_style=None, *, version=2, world_id="", profile="neutral", art_style="legacy", warnings=None):
+    if not automatic_portrait(actor or {}):
+        raise ValueError('Иллюстрация недоступна.')
     from backend.services.portrait_traits import FACIAL_HAIR, graphic_choices
     identity = json.dumps([world_id, cid], ensure_ascii=False) if version >= 3 else 'workshop-portrait-v1:'+cid
     seed=hashlib.sha256(identity.encode()).hexdigest()[:32]
@@ -153,6 +156,10 @@ def consume_authored_traits(state, warnings=None, *, version=3):
     for card in state['characters']:
         hints=card.pop('portrait_traits',None)
         cid=card['id'];actor=runtime['characters'].get(cid)
+        if actor is not None and not automatic_portrait(actor):
+            if hints is not None and warnings is not None:
+                warnings.append('Необязательные параметры иллюстрации пропущены.')
+            continue
         if hints is not None and actor is not None and not actor.get('procedural_portrait'):
             actor['procedural_portrait']=default_descriptor(cid,life_period(runtime,cid)[1],actor,hints,visual_age(runtime,cid),version=version, warnings=warnings, **world_art(state))
 
@@ -161,6 +168,7 @@ def refine_automatic(state, cid, hints, warnings=None):
     if state.get('authoring', {}).get('manual_portraits', {}).get(cid): return
     runtime = portrait_state(state)
     actor = runtime['characters'][cid]
+    if not automatic_portrait(actor): return
     old = actor.get('procedural_portrait') or {}
     generated = default_descriptor(cid, life_period(runtime,cid)[1], actor, hints, visual_age(runtime,cid),
                                    version=4 if old.get('version')==4 else 3, **{**world_art(state),'art_style':old.get('art_style','legacy')})
@@ -208,7 +216,7 @@ def initialize(state, *, version=1, character_ids=None):
     runtime=portrait_state(state)
     for cid in runtime['characters'] if character_ids is None else character_ids:
         actor = runtime['characters'][cid]
-        if not actor.get('procedural_portrait'):
+        if automatic_portrait(actor) and not actor.get('procedural_portrait'):
             actor['procedural_portrait']=default_descriptor(cid,life_period(runtime,cid)[1],actor,age_style=visual_age(runtime,cid),version=version,**world_art(state))
     return state
 
@@ -235,7 +243,7 @@ def reader_card(state,cid):
 
 def can_update_figure_layer(actor, field):
     art = actor.get('procedural_portrait') or {}
-    return (art.get('version') == 3 and art.get('face_revision') in (3, 4)
+    return (automatic_portrait(actor) and art.get('version') == 3 and art.get('face_revision') in (3, 4)
             and (art.get(field) is None or (field == 'body_revision' and art[field] == 2))
             and art.get('form') == 'human'
             and not any(not image.get('deleted') for image in actor.get('portraits', [])))
@@ -248,7 +256,8 @@ def presentation_for(state,runtime,card,author):
     result=projection(runtime,cid)
     if author:
         actor = runtime['characters'][cid]
-        result['procedural_portrait'] = actor['procedural_portrait']
+        result['portrait_generation'] = automatic_portrait(actor)
+        result['procedural_portrait'] = actor.get('procedural_portrait') if automatic_portrait(actor) else None
         for layer, field in (('eyes','eye_revision'), ('body','body_revision')):
             if can_update_figure_layer(actor, field):
                 result['can_update_'+layer] = True
@@ -281,12 +290,13 @@ def listing(repo,wid,cid,author=False):
             card=reader_card(state,cid)
             return dict(revision=w['revision'],portraits=[],**presentation_for(state,portrait_state(state),card,False))
         runtime=portrait_state(state)
-        return dict(revision=w['revision'], portraits=[p for p in runtime['characters'][cid].get('portraits',[]) if not p['deleted']],
+        return dict(revision=w['revision'], forms={k:v['name'] for k,v in runtime['characters'][cid].get('forms',{}).items()}, active_form=(runtime['characters'][cid].get('manifestation') or {}).get('form_id'), portraits=[p for p in runtime['characters'][cid].get('portraits',[]) if not p['deleted']],
                     **projection(runtime,cid), **editor_metadata(runtime,cid,wid))
 
 
 def editor_metadata(runtime,cid,world_id):
     actor=runtime['characters'][cid]
+    if not automatic_portrait(actor): return {}
     age,stage=life_period(runtime,cid)
     descriptor=actor.get('procedural_portrait')
     return dict(descriptor=descriptor or default_descriptor(cid,stage,actor,age_style=visual_age(runtime,cid),
@@ -312,6 +322,7 @@ def asset(repo,wid,cid,aid,author=False):
 
 def apply_descriptor(runtime,cid,descriptor,mode,*,preserve_mode=False):
     actor=runtime['characters'][cid]
+    if not automatic_portrait(actor): raise ValueError('Иллюстрация недоступна.')
     art=DESCRIPTORS.validate_python(descriptor)
     old=actor.get('procedural_portrait') or {}
     same_basis=(old.get('version')==4 and isinstance(art,ProceduralPortraitV4) and
@@ -342,10 +353,12 @@ def edit(repo,wid,cid,revision,*,image=None,portrait_id=None,changes=None,remove
                 apply_descriptor(runtime,target,art,mode,preserve_mode=preserve_mode)
                 if state.get('portrait_world_id'):
                     state.setdefault('authoring',{}).setdefault('manual_portraits',{})[target]=True
-        elif mode is not None: actor['portrait_mode']=mode
+        elif mode is not None:
+            if mode == 'procedural' and not automatic_portrait(actor): raise ValueError('Иллюстрация недоступна.')
+            actor['portrait_mode']=mode
         else:
             aid=uuid.uuid4().hex if image is not None else None
-            mutate(actor,runtime,cid,image=image,asset_id=aid,portrait_id=portrait_id,changes=changes,remove=remove)
+            mutate(actor,runtime,cid,author=True,image=image,asset_id=aid,portrait_id=portrait_id,changes=changes,remove=remove)
             if image is not None:
                 content,w,h=image
                 db.execute('INSERT INTO portrait_assets(id,world_id,content,width,height) VALUES(?,0,?,?,?)',(aid,content,w,h))

@@ -6,6 +6,11 @@
 - Follow the GitHub issue/PR acceptance criteria. If they conflict with these instructions, explain the conflict rather than silently overriding either.
 - Keep changes focused; do not opportunistically rewrite unrelated modules.
 
+## Automation and background runs
+
+- Create automations, schedule tasks, set up periodic checks, or start background runs only with the user's explicit permission for that action.
+- When the user asks for work after a future event, obtain separate explicit permission before setting up an automation or background check for that event.
+
 ## Incidental defects discovered during a task
 - Stay alert for defects, architectural violations, and regression risks discovered while implementing the assigned task, including in adjacent services and modules.
 - Fix defects directly related to the requested behavior or necessary for a correct implementation within the same PR. Small, obvious defects in code already being changed may also be fixed when the change is localized, low-risk, and does not expand the architectural scope.

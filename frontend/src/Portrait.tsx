@@ -1,3 +1,4 @@
+import {Choice} from './components/ui/choice';
 import {DraftDialog} from './components/ui/draft-dialog';
 import {ZoomView} from './components/ui/zoom-view';
 import {PortraitCommission} from './workshop/PortraitCommission';
@@ -12,10 +13,10 @@ import {ProceduralPortraitEditor,type AnatomyReference} from './workshop/Procedu
 
 export interface PortraitRef {
  id:string;asset_id:string;width:number;height:number;crop:{x:number;y:number;zoom:number};
- label:string;stage?:string;min_age?:number|null;max_age?:number|null;order?:number;
+ label:string;form_id?:string|null;stage?:string;min_age?:number|null;max_age?:number|null;order?:number;
 }
-export type PortraitSubject={id:string;name:string;fields?:Record<string,string>;portrait?:PortraitRef|null;silhouette?:string;procedural_portrait?:ProceduralPortrait|null};
-type Listing={procedural_portrait?:ProceduralPortrait|null;revision:number;portraits:PortraitRef[];portrait:PortraitRef|null;descriptor?:ProceduralPortrait;portrait_mode?:'auto'|'procedural';anatomy_reference?:AnatomyReference;age_reference?:{age?:number|null;stage:string;visual_age?:ProceduralPortrait['visual_age']|null}};
+export type PortraitSubject={portrait_generation?:boolean;id:string;name:string;fields?:Record<string,string>;portrait?:PortraitRef|null;silhouette?:string;procedural_portrait?:ProceduralPortrait|null};
+type Listing={forms?:Record<string,string>;active_form?:string|null;procedural_portrait?:ProceduralPortrait|null;revision:number;portraits:PortraitRef[];portrait:PortraitRef|null;descriptor?:ProceduralPortrait;portrait_mode?:'auto'|'procedural';anatomy_reference?:AnatomyReference;age_reference?:{age?:number|null;stage:string;visual_age?:ProceduralPortrait['visual_age']|null}};
 const cropDefault={x:0.5,y:0.5,zoom:1};
 const path=(sid:number|undefined,cid:string,wid?:string)=>wid?`/workspaces/${encodeURIComponent(wid)}/draft/characters/${encodeURIComponent(cid)}/portraits`:`/saves/${sid}/characters/${encodeURIComponent(cid)}/portraits`;
 export const portraitUrl=(sid:number|undefined,cid:string,p:PortraitRef,wid?:string,author=false)=>'/api'+path(sid,cid,wid)+'/assets/'+p.asset_id+(wid?'?author='+author:'');
@@ -77,18 +78,19 @@ export function PortraitControl({card,save,workspaceId,refresh,disabled=false,co
  const [mode,setMode]=useState<'edit'|'view'|null>(null);const [data,setData]=useState<Listing|null>(null);
  const [selected,setSelected]=useState<PortraitRef|null>(null);const [file,setFile]=useState<File|null>(null);const [preview,setPreview]=useState('');
  const [crop,setCrop]=useState(cropDefault);const [dims,setDims]=useState({width:768,height:1024});const [label,setLabel]=useState('');
+ const [formId,setFormId]=useState('');
  const [stage,setStage]=useState('');const [minAge,setMinAge]=useState('');const [maxAge,setMaxAge]=useState('');
  const editor=useRef<HTMLDivElement>(null);
  const fileInput=useRef<HTMLInputElement>(null);const [showHistory,setShowHistory]=useState(false);
  const [error,setError]=useState('');const [busy,setBusy]=useState(false);const [confirmDelete,setConfirmDelete]=useState(false);
- const choose=(p:PortraitRef|null)=>{setSelected(p);setFile(null);setCrop(p?.crop||cropDefault);setLabel(p?.label||'');setStage(p?.stage||'');setMinAge(p?.min_age==null?'':String(p.min_age));setMaxAge(p?.max_age==null?'':String(p.max_age));setDims(p||{width:768,height:1024});setConfirmDelete(false);setError('')};
+ const choose=(p:PortraitRef|null,activeForm=data?.active_form)=>{setSelected(p);setFormId(p ? p.form_id || '' : activeForm || '');setFile(null);setCrop(p?.crop||cropDefault);setLabel(p?.label||'');setStage(p?.stage||'');setMinAge(p?.min_age==null?'':String(p.min_age));setMaxAge(p?.max_age==null?'':String(p.max_age));setDims(p||{width:768,height:1024});setConfirmDelete(false);setError('')};
  useEffect(()=>{setMode(null);setData(null)},[card.id,sid,workspaceId]);
  useEffect(()=>{if(!file){setPreview('');return}const url=URL.createObjectURL(file);setPreview(url);return()=>URL.revokeObjectURL(url)},[file]);
- const open=async()=>{setStudio(false);setMode('edit');setError('');setData(null);try{const d=await api<Listing>(path(sid,card.id,workspaceId)+(workspaceId?'?author=true':''));setData(d);choose(d.portraits.find(p=>p.id===d.portrait?.id)||d.portraits.at(-1)||null)}catch(e){setError(String(e))}};
+ const open=async()=>{setStudio(false);setMode('edit');setError('');setData(null);try{const d=await api<Listing>(path(sid,card.id,workspaceId)+(workspaceId?'?author=true':''));setData(d);choose(d.portraits.find(p=>p.id===d.portrait?.id)||d.portraits.at(-1)||null,d.active_form)}catch(e){setError(String(e))}};
  const upload=async()=>{
   if(!data)return;setBusy(true);setError('');
   try{
-   const settings={crop,label,...(stage?{stage}:{}),min_age:minAge===''?null:Number(minAge),max_age:maxAge===''?null:Number(maxAge),make_current:true};
+   const settings={crop,label,...(data.forms && Object.keys(data.forms).length ? {form_id:formId||null} : {}),...(stage?{stage}:{}),min_age:minAge===''?null:Number(minAge),max_age:maxAge===''?null:Number(maxAge),make_current:true};
    if(file){
     const params=new URLSearchParams({revision:String(data.revision),settings:JSON.stringify(settings)});if(selected)params.set('replace_id',selected.id);
     const res=await fetch('/api'+path(sid,card.id,workspaceId)+'?'+params,{method:'POST',headers:{'Content-Type':file.type},body:file});
@@ -101,7 +103,7 @@ export function PortraitControl({card,save,workspaceId,refresh,disabled=false,co
  const source=preview||(selected?portraitUrl(sid,card.id,selected,workspaceId,true):'');
  const loadFile=(f:File|undefined)=>{if(!f)return;setError('');if(f.size>10*1024*1024||!['image/png','image/jpeg','image/webp'].includes(f.type)){setError('Нужен PNG, JPEG или WebP до 10 MiB.');return}setFile(f);setCrop(cropDefault)};
  const savedCrop=selected?.crop||cropDefault;
- const uploadDirty=!!file||label!==(selected?.label||'')||stage!==(selected?.stage||'')||
+ const uploadDirty=!!file||formId!==(selected ? selected.form_id || '' : data?.active_form || '')||label!==(selected?.label||'')||stage!==(selected?.stage||'')||
    minAge!==String(selected?.min_age??'')||maxAge!==String(selected?.max_age??'')||
    crop.x!==savedCrop.x||crop.y!==savedCrop.y||crop.zoom!==savedCrop.zoom;
  const studioDirty=()=>!!editor.current?.querySelector('[data-portrait-dirty=true]');
@@ -124,7 +126,7 @@ export function PortraitControl({card,save,workspaceId,refresh,disabled=false,co
       throw new Error('Карточка изменилась. Сравните ваш выбор со свежим сохранённым вариантом и подтвердите его ещё раз.');
      }
      throw e;
-    }finally{setBusy(false)}}}/>}<div hidden={studio}><div className="portrait-actions">{collection&&<PortraitCommission cards={collection} saveId={sid} revision={data.revision} disabled={busy} refresh={async()=>{await refresh();setMode(null)}}/>}<button type="button" onClick={()=>{choose(null);fileInput.current?.click()}}>Загрузить новый портрет</button><button type="button" disabled={!selected} onClick={()=>document.querySelector<HTMLInputElement>('[aria-label="Масштаб кадрирования"]')?.focus()}>Изменить кадрирование</button><button type="button" onClick={()=>setShowHistory(!showHistory)}>История портретов</button></div><div hidden={!showHistory} className="portrait-history" aria-label="История портретов"><button type="button" onClick={()=>choose(null)}>Новый портрет</button>{data.portraits.map(p=><button type="button" key={p.id} aria-pressed={selected?.id===p.id} onClick={()=>choose(p)}><CharacterAvatar subject={{...card,portrait:p}} saveId={sid} workspaceId={workspaceId} author/><span>{p.label||'Портрет'}{p.id===data.portrait?.id?' · текущий':' · исторический'}</span></button>)}</div>
+    }finally{setBusy(false)}}}/>}<div hidden={studio}>{data.forms&&Object.keys(data.forms).length>0&&<label>Облик изображения<Choice aria-label="Облик изображения" value={formId} onValueChange={setFormId}><option value="">Без привязки</option>{Object.entries(data.forms).map(([id,name])=><option key={id} value={id}>{name}</option>)}</Choice></label>}<div className="portrait-actions">{collection&&<PortraitCommission cards={collection} saveId={sid} revision={data.revision} disabled={busy} refresh={async()=>{await refresh();setMode(null)}}/>}<button type="button" onClick={()=>{choose(null);fileInput.current?.click()}}>Загрузить новый портрет</button><button type="button" disabled={!selected} onClick={()=>document.querySelector<HTMLInputElement>('[aria-label="Масштаб кадрирования"]')?.focus()}>Изменить кадрирование</button><button type="button" onClick={()=>setShowHistory(!showHistory)}>История портретов</button></div><div hidden={!showHistory} className="portrait-history" aria-label="История портретов"><button type="button" onClick={()=>choose(null)}>Новый портрет</button>{data.portraits.map(p=><button type="button" key={p.id} aria-pressed={selected?.id===p.id} onClick={()=>choose(p)}><CharacterAvatar subject={{...card,portrait:p}} saveId={sid} workspaceId={workspaceId} author/><span>{p.label||'Портрет'}{p.id===data.portrait?.id?' · текущий':' · исторический'}</span></button>)}</div>
     {file&&Math.min(dims.width,dims.height)<256&&<p role="status">Маленькое изображение будет увеличено. Возможны размытость и ухудшение качества.</p>}
     {source&&<><div className="portrait-crop" aria-label="Квадратное кадрирование"><img src={source} alt="Предпросмотр кадрирования" style={cropStyle({...dims,crop} as PortraitRef)} onLoad={e=>setDims({width:e.currentTarget.naturalWidth,height:e.currentTarget.naturalHeight})}/><span className="portrait-crop-circle"/></div>
      {(['x','y','zoom'] as const).map(k=><label key={k}>{{x:'По горизонтали',y:'По вертикали',zoom:'Масштаб кадрирования'}[k]}<input aria-label={{x:'По горизонтали',y:'По вертикали',zoom:'Масштаб кадрирования'}[k]} type="range" min={k==='zoom'?1:0} max={k==='zoom'?4:1} step="0.01" value={crop[k]} onChange={e=>setCrop({...crop,[k]:+e.target.value})}/></label>)}</>}

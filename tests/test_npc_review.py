@@ -150,8 +150,9 @@ def test_initial_character_matches_startup_contract(db,sex):
     assert portrait['version']==3 and portrait['face_revision']==4 and portrait['form']=='human'
     assert portrait['body_frame']==(sex if sex in ('male','female') else 'neutral')
     expected=Character(id='new_npc',**dict(attrs,biological_sex=None if sex=='unknown' else sex)).model_dump()
-    # A living NPC has no recorded death. Old living snapshots retain their exact keys.
-    assert set(actual)==set(expected)==set(Character.model_fields)-{'death_date','death_minute'}
+    # Legacy living snapshots omit death and optional nature/identity records.
+    absent = {'death_date','death_minute','nature','true_name_fact_id','manifestation','forms','public_identities'}
+    assert set(actual)==set(expected)==set(Character.model_fields)-absent
     for key in attrs:assert actual[key]==expected[key]
     # Exercise the actual startup validation/migration boundary, not a second
     # hand-maintained list of defaults. Motivation IDs belong to each identity.

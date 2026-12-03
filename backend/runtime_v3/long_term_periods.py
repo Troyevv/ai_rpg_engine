@@ -107,6 +107,9 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             report['stop_reason'] = 'story_review'
             break
         start = report['actual_target']
+        if (result['world_state']['meta'].get('clocks') or {}).get('stopped'):
+            report['interruption'] = dict(kind='time_stopped', minute=start)
+            break
         end = target if limit == 0 else min(start + span, target)
         boundaries = [b['due_minute'] for b in temporal_boundaries(result['world_state'])] if limit else []
         end = min((minute for minute in boundaries if start < minute < end), default=end)

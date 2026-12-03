@@ -292,6 +292,16 @@ class StateResolver:
             if any(cid==ch['id'] for p in s['pregnancies'].values() for ch in p['children']):
                 self.warn('promotions',i,'Reserved birth identity is created only by Runtime.',code='birth_identity_reserved'); continue
             from backend.services.npc_review import promotion_card, identity_card, assign_new_portrait
+            from backend.runtime_v3.life import _proof
+            creator = ((item.get('character') or {}).get('nature') or {}).get('creator_id')
+            decision_actor = item.get('decision_actor_id')
+            if decision_actor and decision_actor not in s['characters']:
+                self.warn('promotions', i, 'Неизвестный автор решения.', code='creation_actor_invalid')
+                continue
+            decision = decision_actor or (creator if item.get('involuntary') is not True else None)
+            if self.protected_actor_id and self.protected_actor_id == decision and not _proof(self, item):
+                self.warn('promotions', i, 'Создание по решению героя требует ввода игрока.', code='creation_agency_missing')
+                continue
             card = promotion_card(item)
             if cid in s['characters']:
                 fatal('конфликт canonical character ID', 'canonical_id_conflict', repairable=True)
@@ -364,6 +374,8 @@ class StateResolver:
                       'elapsed_minutes', code='background_elapsed_ignored')
             self.warnings[-1].update(proposed_minutes=elapsed, applied_minutes=0)
             elapsed = 0
+        if (self.before['meta'].get('clocks') or {}).get('stopped'):
+            elapsed = 0
         from backend.runtime_v3.continuity import validate_compression, validate_temporal_boundaries
         if self.scene_version < 10:
             validate_compression(self, scene, elapsed)
@@ -396,8 +408,10 @@ class StateResolver:
         camera['remote_interactions'] = remote
         camera.update(location_id=lid,present_character_ids=present,observed_character_ids=observed,situation=situation)
         s['camera'] = camera
-        s['meta'].update(turn_id=self.turn_id,world_time=s['meta']['world_time']+elapsed)
-        if self.scene_version >= 10 and s['meta']['world_time']//1440 != self.before['meta']['world_time']//1440:
+        from backend.runtime_v3.space_time import advance
+        advance(s, s['meta']['world_time'] + elapsed, origin=self.before)
+        s['meta']['turn_id'] = self.turn_id
+        if self.scene_version >= 10 and (s['meta'].get('clocks') or s['meta']['world_time']//1440 != self.before['meta']['world_time']//1440):
             from backend.runtime_v3.calendar import update_developmental_stages
             update_developmental_stages(s, self.history.state_changes)
         moves = {}
@@ -722,6 +736,8 @@ class StateResolver:
         apply_lifecycle(self, raw, remote_history)
         from backend.runtime_v3.life import apply_life
         apply_life(self,raw)
+        from backend.runtime_v3.space_time import apply_clock_changes
+        apply_clock_changes(self,raw)
         from backend.runtime_v3.initiative import validate_actions
         validate_actions(self, raw, events)
         from backend.runtime_v3.residence import apply_residence

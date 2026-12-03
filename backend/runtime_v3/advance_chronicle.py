@@ -35,13 +35,15 @@ def character_side(state, card, actor):
     cid = card['id']
     person = state['characters'][cid]
     profile = appearance.project_card(personality.project_card(card, person, state=state, observer=actor), state, actor)
+    from backend.runtime_v3.nature import project_card, displayed_age
+    profile = project_card(state,profile,actor)
     fields = {k: profile['fields'][k] for k in FIELDS if profile['fields'].get(k)}
     if not fields.get('Внешность') and profile['fields'].get('Исходное описание внешности'):
         fields['Внешность'] = profile['fields']['Исходное описание внешности']
     detail = dossier.details(state, cid)
     age = None
     if appearance.visual_fields_disclosed(state, cid, actor, ('Возраст',)):
-        age = detail['age_at_death'] if detail['life_status'] == 'dead' else portraits.life_period(state, cid)[0]
+        age = detail['age_at_death'] if detail['life_status'] == 'dead' else displayed_age(state, person, actor)
     if cid == actor:
         goals = [r for r in person['goals'] if authored_record_visible(state, r, actor)]
         fields.update({'Цели': '\n'.join(active_texts(goals)), 'Самочувствие': person['physical_state']})

@@ -57,6 +57,8 @@ def assign_new_portrait(state, cid):
     from backend.runtime_v3.portraits import life_period, visual_age
     from backend.services.draft_portraits import default_descriptor
     actor = state['characters'][cid]
+    from backend.runtime_v3.nature import automatic_portrait
+    if not automatic_portrait(actor): return
     stage = life_period(state, cid)[1]
     if stage == 'unknown' or actor.get('procedural_portrait'):
         return
@@ -73,13 +75,31 @@ def review_projection(snapshot):
         if cid not in snapshot['world_state']['characters'] or actor not in record['audience_ids']:
             continue
         from backend.runtime_v3.npc_identity import editable_values
-        from backend.runtime_v3.calendar import age_on, current_time, profile_of
+        from backend.runtime_v3.space_time import experienced_age
         state=snapshot['world_state']
         from backend.services.npc_review_context import profile_state
-        records.append(dict(id=cid, profiles=profile_state(snapshot,cid), profile_acknowledgements=deepcopy(record.get('profile_acknowledgements',{})), age=age_on(state['characters'][cid]['birth_date'], current_time(state)['date'], profile_of(state)), character=deepcopy(record.get('character_edits', {})),
+        view = dict(id=cid, profiles=profile_state(snapshot,cid), profile_acknowledgements=deepcopy(record.get('profile_acknowledgements',{})), age=experienced_age(state, state['characters'][cid]), character=deepcopy(record.get('character_edits', {})),
             baseline=deepcopy(record['character_baseline']), current=editable_values(snapshot['world_state']['characters'][cid]),
             **{key: deepcopy(record[key]) for key in
-            ('card', 'status', 'revision', 'created_turn', 'creation_id', 'proposals', 'extracted_fields')}))
+            ('card', 'status', 'revision', 'created_turn', 'creation_id', 'proposals', 'extracted_fields')})
+        from backend.runtime_v3.nature import known, project_card, projected_actor
+        person = state['characters'][cid]
+        if person.get('public_identities') or person.get('forms') or person.get('true_name_fact_id') or (person.get('nature') or {}).get('fact_id'):
+            visible = projected_actor(state, person, actor)
+            view['card'] = project_card(state, view['card'], actor)
+            view['age'] = experienced_age(state, visible)
+            for key in ('baseline','current','character'):
+                entries = view[key]
+                for field in ('forms','public_identities','true_name_fact_id','manifestation'):
+                    entries.pop(field, None)
+                for field in ('identity_components','nature','birth_date'):
+                    if field in entries:
+                        if field in visible: entries[field] = deepcopy(visible[field])
+                        else: entries.pop(field)
+            if not known(state, cid, actor, person.get('true_name_fact_id')):
+                view['proposals'] = {}
+                view['extracted_fields'] = [key for key in view['extracted_fields'] if key in view['card']['fields']]
+        records.append(view)
     from backend.runtime_v3.npc_identity import editor_schema
     return dict(fields=list(CARD_FIELDS), attributes=editor_schema(), records=records)
 

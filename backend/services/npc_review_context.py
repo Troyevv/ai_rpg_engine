@@ -18,7 +18,9 @@ from backend.runtime_v3.calendar import current_time
 def visible_card(snapshot, cid, observer):
     state = snapshot['world_state']
     card = next(c for c in snapshot['character_cards'] if c['id'] == cid)
-    return appearance_card(project_card(card, state['characters'][cid], state=state, observer=observer), state, observer)
+    from backend.runtime_v3.nature import project_card as identity_card
+    public = appearance_card(project_card(card, state['characters'][cid], state=state, observer=observer), state, observer)
+    return identity_card(state, public, observer)
 
 
 def context(snapshot, cid, record, turns, history):
@@ -66,6 +68,9 @@ def context(snapshot, cid, record, turns, history):
         return record['created_turn']-1 in owned_sequences and actor[key] == record.get('character_baseline',{}).get(key)
     attributes = {k: deepcopy(actor[k]) for k in ('biological_sex','birth_date','life_status',
         'developmental_stage','reproductive_capability','capabilities','identity_components') if attribute_visible(k)}
+    from backend.runtime_v3.nature import projected_actor
+    profile = projected_actor(state, actor, observer)
+    attributes.update({key: profile[key] for key in ('nature', 'manifestation', 'identity_components') if key in profile and (key != 'identity_components' or key in attributes)})
     if cid in state['camera']['present_character_ids']:
         attributes.update({k:actor[k] for k in ('physical_state','emotion','situation') if attribute_visible(k)})
     for key in ('goals','intentions','obligations'):

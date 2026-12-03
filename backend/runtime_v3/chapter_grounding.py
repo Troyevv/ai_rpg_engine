@@ -12,9 +12,15 @@ class ChapterContradiction(ValueError):
 
 def anchor(state):
     camera = state['camera']
-    return dict(location_id=camera['location_id'], present_ids=camera['present_character_ids'],
+    from backend.runtime_v3.space_time import local_clock
+    source = dict(location_id=camera['location_id'], present_ids=camera['present_character_ids'],
                 observed_ids=camera.get('observed_character_ids', []), controlled_actor_id=camera['controlled_actor_id'],
                 pov_actor_id=camera.get('pov_actor_id'), time=current_time(state))
+    if clock := local_clock(state, camera['location_id']):
+        source['local_time'] = clock
+    if (state['meta'].get('clocks') or {}).get('stopped'):
+        source['global_time_stopped'] = True
+    return source
 
 
 def verify(generate, state, prose, *, output_limit=512):
@@ -23,9 +29,11 @@ def verify(generate, state, prose, *, output_limit=512):
     location = state['locations'].get(location_id)
     cast = dict.fromkeys([*expected['present_ids'], *expected['observed_ids'],
                           expected['controlled_actor_id'], expected['pov_actor_id']])
+    from backend.runtime_v3.kinship import visible_name
+    observer = expected['pov_actor_id'] or expected['controlled_actor_id']
     source = dict(text=prose, canon=expected,
                   locations={location_id:location['name']} if location else {},
-                  characters={cid:state['characters'][cid].get('display_name') or cid
+                  characters={cid:visible_name(state, cid, observer, cid)
                               for cid in cast if cid in state['characters']})
     if location:
         source['place'] = dict(kind=location.get('kind'), aliases=location.get('aliases', []))

@@ -10,7 +10,7 @@ from backend.runtime_v3.scope import RelevanceResolver, CharacterContextClassifi
 from backend.runtime_v3.context_contract import EXTRACTION_CONTRACT, NARRATIVE_CONTRACT, TIME_CONTRACT, REMOTE_EXTRACTION_CONTRACT, REMOTE_NARRATIVE_CONTRACT
 from backend.runtime_v3.raw import prompt_schema
 from backend.runtime_v3.player_actions import EXTRACTION_VERSION
-from backend.runtime_v3.calendar import current_time, nearby_calendar, age_on, profile_of, scheduled_time, commitment_view
+from backend.runtime_v3.calendar import current_time, nearby_calendar, profile_of, scheduled_time, commitment_view
 
 PROMPTS = Path(__file__).resolve().parents[2] / 'prompts'
 
@@ -129,8 +129,9 @@ def visible_views(snapshot, turns, kind):
             if kind == 'background' and actor is None or visible(t, actor, main)]
 
 
-def canonical_slice(state, scope, extraction=False, query=""):
-    current = dict(meta={k:v for k,v in state['meta'].items() if k not in ('visual_field_facts','narrative_detail','genre','weather','calendar','current_protagonist_id','protagonist_required','protagonist_periods','narrative_pacing','narrative_risk','outcome_preference','pacing_recent','communication','interaction_focus')},
+def canonical_slice(state, scope, extraction=False, query="", *, event_scope=False):
+    from backend.runtime_v3.space_time import experienced_age, local_clock
+    current = dict(meta={k:v for k,v in state['meta'].items() if k not in ('clocks','visual_field_facts','narrative_detail','genre','weather','calendar','current_protagonist_id','protagonist_required','protagonist_periods','narrative_pacing','narrative_risk','outcome_preference','pacing_recent','communication','interaction_focus')},
         weather=weather_at(state),
         current_time=current_time(state), calendar_context=nearby_calendar(state, scope.relevant_actor_ids), camera=deepcopy(state['camera']),
         locations={lid: deepcopy(state['locations'][lid]) for lid in scope.location_ids},
@@ -140,6 +141,18 @@ def canonical_slice(state, scope, extraction=False, query=""):
         relationships=[state['relationships'][key] for key in scope.relationship_pairs],
         threads=[state['threads'][tid] for tid in scope.thread_ids],
         scheduled_events=[commitment_view(state,state['scheduled_events'][eid]) for eid in scope.scheduled_event_ids])
+    if clock := local_clock(state, state['camera'].get('location_id')):
+        current['local_time'] = clock
+    if extraction and state['meta'].get('clocks'):
+        # Off-camera participants can live in different dimensions. Send only
+        # their exact canonical offsets; a missing offset is zero.
+        clocks = state['meta']['clocks']
+        offsets = {domain: {key: clocks[domain][key] for key in sorted(keys) if key in clocks[domain]}
+                   for domain, keys in (('actors', scope.relevant_actor_ids), ('spaces', scope.location_ids))}
+        if any(offsets.values()):
+            current['clock_offsets'] = offsets
+    if (state['meta'].get('clocks') or {}).get('stopped'):
+        current['global_time_stopped'] = True
     for field in ('subject_id','pov_actor_id'):
         if current['camera'].get(field) in (None,scope.controlled_actor_id): current['camera'].pop(field,None)
     from backend.runtime_v3.pacing import NarrativeDeathPolicy
@@ -148,7 +161,7 @@ def canonical_slice(state, scope, extraction=False, query=""):
     from backend.runtime_v3.possessions import context_possessions
     possessions = context_possessions(state, scope, extraction=extraction, query=query)
     if possessions: current['possessions'] = possessions
-    development_ids = sorted(scope.relevant_actor_ids, key=lambda cid:(
+    development_ids = scope.relevant_actor_ids if event_scope else sorted(scope.relevant_actor_ids, key=lambda cid:(
         cid != scope.controlled_actor_id, cid not in scope.present_actor_ids,
         cid not in scope.remote_actor_ids, -scope.actor_scores.get(cid,0), cid))[:8]
     for character in current['characters'].values():
@@ -158,7 +171,7 @@ def canonical_slice(state, scope, extraction=False, query=""):
         from backend.runtime_v3.appearance import context_profile as appearance_context
         character['appearance']=appearance_context(state,character['id'],observer=scope.pov_actor_id or scope.controlled_actor_id,omniscient=extraction,known_actor_ids=scope.relevant_actor_ids)
         if character['appearance'] is None: character.pop('appearance')
-        character['age'] = age_on(character.get('birth_date'), character.get('death_date') if character.get('life_status')=='dead' else current['current_time']['date'], profile_of(state))
+        character['age'] = experienced_age(state,character)
         from backend.runtime_v3.personality import context_profile
         profile = context_profile(character, evaluation=extraction)
         character.pop('personality', None)
@@ -190,8 +203,8 @@ def canonical_slice(state, scope, extraction=False, query=""):
     relevant = scope.relevant_actor_ids
     relations = [r for r in state.get('objective_relations',{}).values()
         if {r['source_id'],r['target_id']} & relevant]
-    current['objective_relations'] = deepcopy(sorted(relations,
-        key=lambda r:(r['status'] != 'active', -(r.get('source_turn') or 0), r['id']))[:64])
+    relations.sort(key=lambda r:(r['status'] != 'active', -(r.get('source_turn') or 0), r['id']))
+    current['objective_relations'] = deepcopy(relations if event_scope else relations[:64])
     current['conditions'] = [deepcopy(c) for c in state.get('conditions',{}).values()
         if c['actor_id'] in relevant and c['status'] in ('active','unknown_outcome')]
     for cid, actor in current['characters'].items():
@@ -205,14 +218,19 @@ def canonical_slice(state, scope, extraction=False, query=""):
                 if actor.get(field) is None: actor.pop(field,None)
             for field in ('life_status','developmental_stage'):
                 if actor.get(field)=='unknown': actor.pop(field,None)
-        # Identity history belongs in targeted history queries, not every prompt.
-        actor.pop('name_history',None)
+        # Only the named historical phase is needed to interpret an old alias.
+        history = actor.pop('name_history', [])
+        if event_scope and history:
+            from backend.runtime_v3.scope import mentions
+            matched = [row for row in history if mentions(query, [row['previous'], row['current']])]
+            if matched:
+                actor['name_history'] = matched
     from backend.runtime_v3.kinship import visible_relations
     current['social_knowledge'] = {cid:visible_relations(state,cid) for cid in sorted(
         scope.present_actor_ids | scope.remote_actor_ids | scope.active_actor_ids)}
     for cid in current['social_knowledge']:
-        current['social_knowledge'][cid] = [r for r in current['social_knowledge'][cid]
-            if {r['source_id'],r['target_id']} & relevant][:64]
+        visible = [r for r in current['social_knowledge'][cid] if {r['source_id'],r['target_id']} & relevant]
+        current['social_knowledge'][cid] = visible if event_scope else visible[:64]
     from backend.runtime_v3.residence import visible_social_state
     social = {section:[{k:v for k,v in state[section][rid].items()
         if k not in ('evidence','source_turn','closure_fact_id','name_history')} for rid in ids]
@@ -298,7 +316,8 @@ def canonical_slice(state, scope, extraction=False, query=""):
         current['camera']['observed_character_ids']=[cid for cid in current['camera'].get('observed_character_ids',[]) if cid not in hidden_births]
 
         from backend.runtime_v3.possessions import private_fact_ids as possession_facts
-        protected = private_fact_ids(state) | possession_facts(state)
+        from backend.runtime_v3.nature import identity_facts
+        protected = private_fact_ids(state) | possession_facts(state) | identity_facts(state)
         allowed = {k['fact_id'] for k in state['knowledge'].values()
             if k['actor_id']==(scope.pov_actor_id or scope.controlled_actor_id) and k['status']=='known'}
         current['scheduled_events'] = [e for e in current['scheduled_events'] if e['id'] not in state.get('pregnancies',{}) or state['pregnancies'][e['id']]['fact_id'] in allowed]
@@ -306,6 +325,9 @@ def canonical_slice(state, scope, extraction=False, query=""):
             if k['actor_id']==(scope.pov_actor_id or scope.controlled_actor_id) and k['status']!='unknown'} & possession_facts(state)
         current['facts'] = {k:v for k,v in current['facts'].items() if k not in protected or k in allowed | possession_beliefs}
         current['knowledge'] = [k for k in current['knowledge'] if k['fact_id'] in current['facts']]
+    if not extraction:
+        from backend.runtime_v3.nature import projected_actor
+        current['characters'] = {cid:projected_actor(state,row,scope.pov_actor_id or scope.controlled_actor_id) for cid,row in current['characters'].items()}
     for actor in current['characters'].values():
         actor.pop('birth_date_provenance',None)
         if not extraction and state['characters'][actor['id']].get('name_history') and not is_game_birth(state,actor['id']):
@@ -371,6 +393,8 @@ class NarrativeContextBuilder:
             state=snapshot['world_state']; observer=state['camera'].get('pov_actor_id') or state['camera']['controlled_actor_id']
             snapshot['character_cards']=[c for c in snapshot['character_cards'] if known_birth(state,c['id'],observer)]
             from backend.runtime_v3.kinship import visible_name
+            from backend.runtime_v3.nature import project_card as identity_card
+            snapshot['character_cards'] = [identity_card(state,c,observer) for c in snapshot['character_cards']]
             for card in snapshot['character_cards']:
                 card['name']=visible_name(state,card['id'],observer,card['name'])
         from backend.runtime_v3.director import plan
@@ -416,7 +440,8 @@ class NarrativeContextBuilder:
             if mode in (FULL_PRESENT, FULL_OBSERVED, FULL_REMOTE):
                 card = deepcopy(card)
                 actor = state['characters'][card['id']]
-                age = age_on(actor.get('birth_date'),current_time(state)['date'],profile_of(state))
+                from backend.runtime_v3.nature import displayed_age
+                age = displayed_age(state,actor,scope.pov_actor_id or scope.controlled_actor_id)
                 if age is not None: card['fields']['Возраст'] = str(age)
                 # These fields are supplied once by the bounded canonical slice.
                 for field in ('Чего хочет','Намерения','Обязательства','Ценности','Приоритеты'):
@@ -624,7 +649,15 @@ class ExtractionContextBuilder:
         if self.contract_version >= 9:
             # IDs are already the keys in the canonical projection. Only card aliases
             # add information beyond the Character name and identity.
-            entities = [dict(id=card['id'], aliases=card['aliases']) for card in cards if card.get('aliases')]
+            entities = []
+            for card in cards:
+                actor = current['characters'][card['id']]
+                labels = {actor.get('display_name'), card['id']}
+                labels.update(i['display_name'] for i in actor.get('public_identities', {}).values())
+                aliases = list(dict.fromkeys(name for name in (card['name'], *card.get('aliases', []))
+                                             if name and name not in labels))
+                if aliases:
+                    entities.append(dict(id=card['id'], aliases=aliases))
         else:
             entities = [dict(id=card['id'], name=snapshot['world_state']['characters'][card['id']].get('display_name') or card['name'],
                              aliases=card.get('aliases', [])) for card in cards]
@@ -642,6 +675,38 @@ def extraction_state(current, version):
         result[domain] = {key: {k:v for k,v in row.items() if k != 'id' or v != key}
                           for key,row in current[domain].items()}
     return result
+
+
+def grouped_extraction_state(current, version):
+    """Factor repeated actor fields on the wire without mutating the snapshot."""
+    from context_builder import encoded
+
+    def group_size(ids, fields):
+        return len(encoded(dict(character_ids=ids, fields=fields)).encode())
+
+    wire = extraction_state(current, version)
+    shared = {}
+    for field in ('capability_projection', 'situation', 'developmental_stage', 'location_id',
+                  'life_status', 'birth_date', 'age', 'identity_components'):
+        groups = {}
+        for cid, actor in wire['characters'].items():
+            if field in actor:
+                groups.setdefault(encoded(actor[field]), []).append(cid)
+        for value, ids in groups.items():
+            if len(ids) < 2:
+                continue
+            ids = tuple(ids)
+            fields = shared.get(ids, {})
+            candidate = {**fields, field: json.loads(value)}
+            initial_size = group_size(ids, fields) if fields else 0
+            inline_size = len(ids) * (len(field) + len(value.encode()) + 4)
+            if group_size(ids, candidate) - initial_size < inline_size:
+                shared[ids] = candidate
+                for cid in ids:
+                    del wire['characters'][cid][field]
+    if shared:
+        wire['shared_character_fields'] = [dict(character_ids=ids, fields=fields) for ids, fields in shared.items()]
+    return wire
 
 
 def choice_context(snapshot, scope, current, views, kind):
@@ -741,7 +806,7 @@ from backend.services.token_budget import INPUT_TARGET
 
 def build_context(snapshot, turns, user_text, kind, context_length, reserve, extraction_text=None,
                   validation_feedback=None, recent_turns=6, prompts=None, world_history=None,
-                  target_context_budget=INPUT_TARGET, pacing_decision=None, initiative_decision=None, continuity_decision=None, extraction_contract=EXTRACTION_VERSION, suggestions=(), public_observation=False, max_input=None, period_authority=None, chapter_opening=None, wish_tracking=False, interval_author_rules=None):
+                  target_context_budget=INPUT_TARGET, pacing_decision=None, initiative_decision=None, continuity_decision=None, extraction_contract=EXTRACTION_VERSION, suggestions=(), public_observation=False, max_input=None, period_authority=None, chapter_opening=None, wish_tracking=False, interval_author_rules=None, relevance_input=None):
     from context_builder import estimate
     state = snapshot['world_state']; camera = state['camera']
     if extraction_text is None:
@@ -760,7 +825,10 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     if extraction_contract >= 10 and extraction_text is None:
         recent_turns = max(1, recent_turns)
     views = all_views[-min(20 if extraction_contract >= 9 else 6, max(0, recent_turns)):] if recent_turns else []
-    scope = RelevanceResolver().resolve(snapshot, user_text, all_views[-3:], world_history, extraction_text)
+    query_input = user_text if relevance_input is None else relevance_input
+    event_scope = extraction_text is not None and extraction_contract >= 11
+    scope = RelevanceResolver().resolve(snapshot, query_input, all_views[-3:], world_history, extraction_text,
+                                        event_scope=event_scope)
     observer = scope.pov_actor_id or scope.controlled_actor_id
     remote_private = {identity('communicated_text', e['id']) for e in state.get('remote_events', {}).values()
                       if e['channel']!='VOICE_CALL' and observer not in e['read_by'] and observer != e['sender_id']}
@@ -777,7 +845,8 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                      if k['actor_id'] in actors and (k['status'] in ('known', 'suspected')
                      or k['actor_id'] in scope.active_actor_ids)}
         private_context_facts = {fid for fid in scope.fact_ids
-                           if state['facts'][fid].get('visibility') == 'secret' and fid not in available}
+                           if state['facts'][fid].get('visibility') == 'secret' and fid not in available
+                           and not (event_scope and 'CANON_REFERENCE' in scope.selection_reasons.get(('facts', fid), ()))}
         remote_private |= private_context_facts
         scope.thread_ids = [tid for tid in scope.thread_ids
             if (state['threads'][tid].get('discovered_by') is not None and actors.intersection(state['threads'][tid].get('discovered_by')))
@@ -807,7 +876,7 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     scope.pacing_decision = deepcopy(pacing_decision) if pacing_decision is not None else evaluate(state, scope)
     from backend.runtime_v3.initiative import scene_plan
     scope.initiative_decision = deepcopy(initiative_decision) if initiative_decision is not None else scene_plan(state, scope)
-    current = canonical_slice(state, scope, extraction_text is not None, user_text+'\n'+(extraction_text or ''))
+    current = canonical_slice(state, scope, extraction_text is not None, query_input+'\n'+(extraction_text or ''), event_scope=event_scope)
     project_temporal_context(snapshot, turns, current)
     if extraction_text is not None and extraction_contract >= 3:
         from backend.runtime_v3.calendar import weekday_options
@@ -900,7 +969,8 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         for cid in current['characters'] if current['characters'][cid].get('values')}
     if value_access: current['values_known_by']=value_access
     access = {}
-    for cid in sorted(scope.relevant_actor_ids)[:8]:
+    profiles = sorted(scope.relevant_actor_ids)
+    for cid in profiles if event_scope else profiles[:8]:
         profile = state['characters'][cid].get('personality')
         if profile:
             rows = {key:[other for other in scope.relevant_actor_ids if visible_item(state,cid,item,other)]
@@ -944,17 +1014,17 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         for message in messages:
             if message['content'].startswith('JSON Schema\n'):
                 schema = json.loads(message['content'].split('\n', 1)[1])
+                from backend.services.draft_initial import runtime_schema
                 if wish_tracking:
                     from backend.runtime_v3.advance_wishes import EXTRACTION, Outcome
-                    outcome_schema = Outcome.model_json_schema()
-                    # References are relative to the complete Extraction schema.
+                    outcome_schema = runtime_schema(Outcome, inline_refs=False)
                     schema.setdefault('$defs', {}).update(outcome_schema.pop('$defs', {}))
                     schema['properties']['wish_outcomes'] = dict(type='array', items=outcome_schema)
                     schema.setdefault('required', []).append('wish_outcomes')
                     rules += '\n' + EXTRACTION
                 if period_authority:
                     from backend.runtime_v3.long_term_agency import Assessment, EXTRACTION_INSTRUCTION
-                    schema['properties']['hero_agency'] = Assessment.model_json_schema()
+                    schema['properties']['hero_agency'] = runtime_schema(Assessment)
                     schema.setdefault('required', []).append('hero_agency')
                     placement = 'внутри каждой episodes[i].delta' if period_authority.interval else 'верхнего уровня'
                     rules += '\n' + EXTRACTION_INSTRUCTION.replace('{placement}', placement)
@@ -1196,7 +1266,7 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                 appearance['unclassified_legacy_omitted']=True
         refresh_current()
     if builder.extraction and estimate(messages) > target:
-        # Development evaluation is optional and already limited to eight actors.
+        # Development evaluation is optional when the current request is under pressure.
         # Under pressure reduce that set; current appearance/scene are never dropped.
         candidates=sorted(current['characters'],key=lambda cid:(cid in scope.present_actor_ids,cid==scope.controlled_actor_id,cid))
         for cid in candidates:
@@ -1408,6 +1478,8 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     if estimate(messages) > hard_context_limit and current.get('relationship_evidence'):
         current.pop('relationship_evidence')
         replace_block('Текущее состояние / GM-only', extraction_state(current, extraction_contract) if builder.extraction else dict(current, knowledge=[]))
+    if builder.extraction and extraction_contract >= 10 and estimate(messages) > hard_context_limit:
+        replace_block('Текущее состояние / GM-only', grouped_extraction_state(current, extraction_contract))
     if estimate(messages) > hard_context_limit:
         raise ContextWindowError(f'Контекст v3 не помещается в выбранную модель ({estimate(messages)} / {hard_context_limit}). Увеличь контекст или уменьши лимит ответа. Критические данные сцены и последние narrative сохранены.')
     classifier = CharacterContextClassifier()

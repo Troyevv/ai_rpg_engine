@@ -57,14 +57,15 @@ def time_selection(clock, minute, selected_date=None):
 def editor_contract():
     from backend.services.draft_world import FIELDS
     from backend.services.draft_initial import EXTENSIONS
-    from backend.runtime_v3.models import Character,ScheduledEvent
+    from backend.runtime_v3.models import Character,ScheduledEvent,Location
     enums={};schemas={};definitions={}
-    for kind,model in dict(EXTENSIONS,actor=Character,scheduled_events=ScheduledEvent).items():
+    for kind,model in dict(EXTENSIONS,actor=Character,location=Location,scheduled_events=ScheduledEvent).items():
         enums[kind]={};schema=model.model_json_schema();schemas[kind]=schema['properties'];definitions.update(schema.get('$defs',{}))
         for key,schema in schemas[kind].items():
             enum=schema.get('enum') or next((part['enum'] for part in schema.get('anyOf',[]) if 'enum' in part),None)
             if enum:enums[kind][key]=enum
     from backend.services.draft_player_view import RESERVED_FIELDS
+    schemas['clock'] = {'stopped': {'type':'boolean'}}
     return dict(fields={k:sorted(v) for k,v in FIELDS.items()},enums=enums,schemas=schemas,definitions=definitions,
                 field_visibility_excluded=sorted(RESERVED_FIELDS))
 

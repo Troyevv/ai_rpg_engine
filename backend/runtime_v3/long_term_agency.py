@@ -164,6 +164,14 @@ EXTRACTION_INSTRUCTION = (
 
 def hero_changes(raw, state, actor, *, interval=False):
     """Typed minimum significance, even when Extraction understates its assessment."""
+    # The existing delegation policy owns voluntary decisions in these domains.
+    for row in raw.records.get('promotions', ()):
+        creator = ((row.get('character') or {}).get('nature') or {}).get('creator_id')
+        if row.get('decision_actor_id') == actor or creator == actor and row.get('involuntary') is not True:
+            yield 'commitments', 3, None
+    for row in raw.records.get('clock_changes', ()):
+        if row.get('actor_id') == actor:
+            yield 'commitments', 3, None
     sections = {
         'residence_changes': ('relocation', 2 if interval else 3, 'residences'),
         'role_changes': ('career', 2, 'roles'),
@@ -208,7 +216,11 @@ def hero_changes(raw, state, actor, *, interval=False):
             if section == 'appearance_deltas' and row.get('transition') == 'involuntary':
                 yield domain, 0, None
                 continue
-            if section == 'life_changes' and not {'display_name', 'identity_components'} & row.keys():
+            if section == 'life_changes' and 'manifestation' in item:
+                yield 'appearance', 0 if item.get('involuntary') is True else 2, None
+                if not {'display_name', 'identity_components', 'public_identities', 'nature_transformed'} & item.keys():
+                    continue
+            if section == 'life_changes' and not {'display_name', 'identity_components','public_identities','manifestation','nature_transformed'} & row.keys():
                 # Death, incapacity and maturation remain under their domain/risk policies.
                 continue
             if section == 'social_relation_changes' and row.get('kind') in FAMILY:

@@ -9,3 +9,6 @@ Extraction/11. Сцена уже произошла. Извлеки измене
 Подписанный сегодня приказ о переводе с завтрашнего дня — уже известный подписанту факт (information с датой вступления и perceived_by). До этой даты прежняя должность действует. Когда перевод вступил в силу, достаточно новой должности с replaces="current". При отдельном закрытии укажи id прежней фазы и status="closed". Должность описывает объективное состояние. Если описываешь ещё и личное решение героя, его источник — ввод игрока.
 Для встречи, о которой в законченной сцене ничего не выяснилось, сохрани прежний статус. Для missed нужно установленное в истории отсутствие участника на встрече.
 У повторяющегося опыта одного NPC сохраняй ту же тему (theme). Если в поведении проявляется устойчивая перемена, укажи develops с полем и новой формулировкой. Runtime накопит эпизоды разных ходов и обновит профиль. Предложение и ожидание ответа сами по себе не создают помолвку.
+
+
+Previously unknown powers may manifest. Record the Event and its effects. Invisibility changes manifestation in place; teleportation uses Movement. Reversible incapacity uses Condition. Use nature.creator_id for creation, retain the ID for continued identity. Respect Knowledge and agency. Apply clock_changes at the event; elapsed_minutes=0 while globally stopped.

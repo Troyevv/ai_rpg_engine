@@ -20,9 +20,15 @@ def threads(snapshot, text, *, ordered=False):
         cid = card['id']
         if cid not in state['characters']:
             continue
-        known = [card['name'], state['characters'][cid].get('display_name') or card['name'], *card.get('aliases', [])]
+        from backend.runtime_v3.nature import project_card
+        actor = state['characters'][cid]
+        contextual = bool(actor.get('true_name_fact_id') or actor.get('public_identities'))
+        card = project_card(state, card, state['camera']['controlled_actor_id'])
+        known = [card['name'], *card.get('aliases', [])]
+        if not contextual and actor.get('display_name'):
+            known.append(actor['display_name'])
         known.extend(short_names[word] for word in set(' '.join(known).split()) if word in short_names)
-        aliases[cid] = {form.casefold().replace('ё', 'е') for form in actor_aliases(dict(card, aliases=known))}
+        aliases[cid] = {form.casefold().replace('ё', 'е') for form in actor_aliases(dict(card, aliases=known), include_id=not contextual)}
         for form in aliases[cid]:
             owners.setdefault(form, set()).add(cid)
     lines = re.split(r'(?<=[.!?])\s+|[\r\n]+', text.strip())
