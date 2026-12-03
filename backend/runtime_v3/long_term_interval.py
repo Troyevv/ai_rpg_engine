@@ -205,10 +205,17 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
     focus = authority.actor if authority else selected_group[0].actor_ids[0]
     camera = observe(snapshot, focus, allow_protagonist=True)
     related = {cid for w in wishes for cid in w['actors']}
-    related.update(cid for row in state['threads'].values() if row.get('status') in ('active','developing')
-                   for cid in row['character_ids'])
     related.update(cid for c in selected_group for cid in c.actor_ids)
-    camera['_background_actor_ids'] = sorted(related)
+    related.add(focus)
+    cause_ids = {c.source_id for c in selected_group}
+    period_threads = [t for t in state['threads'].values() if t['status'] in ('active', 'developing')
+                      and (related.intersection(t['character_ids']) or t['id'] in cause_ids)]
+    camera['_background_actor_ids'] = sorted(related | {cid for t in period_threads for cid in t['character_ids']})
+    # This request-local camera frames a period, not a census of the focus location.
+    frame = camera['world_state']['camera']
+    established = set(state['camera']['present_character_ids']) if frame['location_id'] == state['camera']['location_id'] else set()
+    frame['present_character_ids'] = [cid for cid in frame['present_character_ids']
+                                      if cid in established or cid in related]
     context = dict(prompts=config.get('_prompts'), world_history=history,
                    max_input=config.get('_budget_caps', {}).get('max_input'),
                    extraction_contract=config['_extraction_contract'], pacing_decision=projection.policy)
@@ -227,7 +234,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
         memory['revisit_wishes'] = stalled_wishes
         direction += '\nПересмотри перечисленные в revisit_wishes линии по принятой истории. Раскрой доступный шаг или обусловленную обстоятельствами альтернативу.'
     direction += '\nРабочая память ведущего / GM-only\n' + encode(memory)
-    open_threads = sum(t['status'] in ('active', 'developing') for t in state['threads'].values())
+    open_threads = len(period_threads)
     narrative_limit = interval_output(config, end-start, open_threads, len(wishes))
     pending = interval_report.get('interval_draft') or {}
     if pending.get('period_id') != period_id:
@@ -246,7 +253,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
         report['llm_calls'] += 1
         return ''.join(generate(stage, messages, limit, temperature, context_key=key, response_format={'type':'json_object'}))
 
-    def extraction(text, reserve, feedback=None, *, resolver_feedback=False):
+    def extraction(text, reserve, feedback=None, *, resolver_feedback=False, actor_ids=()):
         nonlocal active_stage
         active_stage = 'long_term_repair' if feedback else 'long_term_extraction'
         instructions = (EXTRACT + RELATION_TARGETS + f'\nПериод {start}–{end}. Пожелания: ' + json.dumps(
@@ -258,7 +265,15 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
         if feedback:
             instructions += ('\nИсправь извлечение по диагностике Resolver: ' if resolver_feedback else
                              '\nИсправь структуру ответа Extraction: ') + feedback
-        return extraction_envelope(build_context(camera, [], instructions, 'background', length, reserve,
+        # The observer camera is synthetic here. A period can span many places:
+        # use the authored cast and dated causes, not every resident at its anchor.
+        cast = related | set(actor_ids)
+        scoped_camera = dict(camera['world_state']['camera'])
+        scoped_camera['present_character_ids'] = [cid for cid in scoped_camera['present_character_ids'] if cid in cast]
+        view = dict(camera, world_state=dict(camera['world_state'], camera=scoped_camera),
+                    _background_actor_ids=sorted(cast))
+        return extraction_envelope(build_context(view, [], instructions, 'background', length, reserve,
+            relevance_input='\n'.join([request.reason or '', *(w['text'] for w in wishes)]),
             extraction_text=text, period_authority=authority, wish_tracking=bool(wishes),
             **context))
 
@@ -288,24 +303,27 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             report['story_plan'] = [dict(line=w['text'], actor_ids=w['actors'], depends_on=w.get('follows', []))
                                     for w in wishes]
             report['story_plan'].extend(dict(line=t['description'], actor_ids=t['character_ids'])
-                                        for t in state['threads'].values() if t['status'] in ('active', 'developing'))
+                                        for t in period_threads)
         advance_wishes.bind_dependencies(wishes, preceding, draft.get('wish_dependencies'))
         advance_wishes.bind_targets(wishes, draft.get('wish_targets'), state)
         if cancelled and cancelled.is_set():
             return None
         source = encode(dict(quiet_reason=draft.get('quiet_reason'),
-                             episodes=[dict(episode=i, text=e.get('text'), day=e.get('day'), offset_minutes=e.get('offset_minutes'))
+                             episodes=[dict(episode=i, text=e.get('text'), day=e.get('day'), offset_minutes=e.get('offset_minutes'),
+                                            actor_ids=e.get('actor_ids', []), depends_on=e.get('depends_on', []))
                                        for i,e in enumerate(episodes, 1) if isinstance(e, dict)]))
         # Keep global episode numbers and the entire lived text for causality and
         # coverage. Retry smaller output ranges after length or JSON syntax failures.
         ranges = pending.setdefault('ranges', [[1, len(episodes)]])
         parts = pending.setdefault('parts', [])
+        authored = {cid for e in episodes if isinstance(e, dict) and isinstance(e.get('actor_ids'), list)
+                    for cid in e['actor_ids'] if isinstance(cid, str) and cid in state['characters']}
         while ranges:
             first, last = ranges[0]
             selected_text = encode(episodes[first-1:last])
             batch_limit = interval_extraction_output(config, estimate([{'content':selected_text}]), max(0, last-first+1))
             feedback = pending.get('feedback')
-            messages = extraction(source, extraction_reserve(config, batch_limit), feedback)
+            messages = extraction(source, extraction_reserve(config, batch_limit), feedback, actor_ids=authored)
             if first != 1 or last != len(episodes):
                 messages.append(dict(role='user', content=f'Оцени coverage всего текста. Верни delta только для эпизодов {first}–{last}. Сохрани исходную нумерацию и зависимости.'))
             try:
@@ -476,7 +494,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             repair_source = encode([dict(episode=n, text=ep['text'])])
             repair_limit = interval_extraction_output(config, estimate([{'content':repair_source}]), 1)
             repair = extraction(repair_source, extraction_reserve(config, repair_limit),
-                                encode(dict(episode=n, rejected=errors, previous=delta)), resolver_feedback=True)
+                                encode(dict(episode=n, rejected=errors, previous=delta)), resolver_feedback=True, actor_ids=actors)
             pending['repair_pending'] = n
             save_draft()
             fixed_reply = call('long_term_repair', repair, repair_limit, .1)

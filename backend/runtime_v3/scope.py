@@ -20,13 +20,14 @@ def words(text):
     return set(re.findall(r'\w{4,}', str(text).casefold())) - STOP_WORDS
 
 
-def actor_aliases(card, *, include_id=True):
+def actor_aliases(card, *, include_id=True, components=True):
     names = [card['name'], *card.get('aliases', [])]
     if include_id:
         names.append(card['id'])
     # Surface name forms only; no semantic classification of emotion/motivation.
-    for name in list(names):
-        if ' ' in name: names.extend(part for part in name.split() if len(part) > 2)
+    if components:
+        for name in list(names):
+            if ' ' in name: names.extend(part for part in name.split() if len(part) > 2)
     for name in list(names):
         if not re.fullmatch(r'[А-ЯЁ][а-яё]+', name): continue
         if name.endswith('а'): names.extend(name[:-1]+suffix for suffix in ('ы', 'е', 'у', 'ой', 'ою'))
@@ -114,13 +115,30 @@ class CharacterContextClassifier:
 
 class RelevanceResolver:
     """Linear scans + deterministic ranking; no graph closure through the protagonist."""
-    def resolve(self, snapshot, user_text, recent_views=(), world_history=None, completed_narrative=None, semantic_retriever=None):
+    def resolve(self, snapshot, user_text, recent_views=(), world_history=None, completed_narrative=None, semantic_retriever=None, *, event_scope=False):
         state = snapshot['world_state']
         camera = state['camera']
         cards = {c['id']: dict(c,name=state['characters'].get(c['id'],{}).get('display_name') or c['name']) for c in snapshot['character_cards']}
         from backend.runtime_v3.nature import project_card
         cards = {cid:project_card(state,c,camera.get('pov_actor_id') or camera['controlled_actor_id']) for cid,c in cards.items()}
         names = {cid: actor_aliases(c) for cid, c in cards.items()}
+        if event_scope:
+            # Explicitly named off-camera identities also participate in Extraction.
+            # A shared word in a compound name is not a reference to an entire cast.
+            from collections import Counter
+            literal = {}
+            for card in snapshot['character_cards']:
+                cid = card['id']
+                actor = state['characters'][cid]
+                labels = [card['name'], *card.get('aliases', []), actor.get('display_name'),
+                          *(i['display_name'] for i in actor.get('public_identities', {}).values())]
+                labels.extend(row[key] for row in actor.get('name_history', []) for key in ('previous', 'current'))
+                full = dict(id=cid, name=card['name'], aliases=[name for name in labels if name])
+                literal[cid] = set(actor_aliases(full, components=False))
+                names[cid] = set(actor_aliases(full))
+            counts = Counter(name for variants in names.values() for name in {n.casefold() for n in variants})
+            names = {cid: literal[cid] | {n for n in variants if counts[n.casefold()] == 1}
+                     for cid, variants in names.items()}
         scope = ContextScope(camera['controlled_actor_id'],pov_actor_id=camera.get('pov_actor_id') or camera['controlled_actor_id'])
         scope.present_actor_ids = set(camera['present_character_ids'])
         scope.observed_actor_ids = set(camera.get('observed_character_ids', []))
@@ -223,6 +241,8 @@ class RelevanceResolver:
                     scope.structural_actor_ids.add(cid)
         scope.actor_scores = scores
         scope.referenced_actor_ids = set(sorted((cid for cid, score in scores.items() if score >= 25 and cid not in core), key=lambda cid: (-scores[cid], cid))[:12])
+        if event_scope:
+            scope.referenced_actor_ids.update(mentioned - core)
         scope.relevant_actor_ids = core | scope.referenced_actor_ids
         now = state['meta']['world_time']
         ranked_scheduled = []
@@ -288,6 +308,20 @@ class RelevanceResolver:
         ranked = sorted(scope.fact_scores, key=lambda fid: (-scope.fact_scores[fid], fid))
         # High topical/causal facts are mandatory; bounded lower-relevance support.
         scope.fact_ids = ranked[:24]
+        if event_scope:
+            # Keep source assertions that identify the involved actors, their forms,
+            # genealogy and recent causes, even when their prose shares no words.
+            from backend.runtime_v3.nature import identity_facts
+            required = identity_facts(state, scope.relevant_actor_ids) | event_facts
+            required.update(fid for fid in state['facts'] if mentions(query, [fid]))
+            for edge in state['objective_relations'].values():
+                if {edge['source_id'], edge['target_id']} & scope.relevant_actor_ids:
+                    required.update([edge.get('fact_id'), edge.get('closure_fact_id')])
+            for fid in sorted(required.intersection(state['facts'])):
+                scope.reason('facts', fid, 'CANON_REFERENCE')
+                scope.fact_scores[fid] = max(100, scope.fact_scores.get(fid, 0))
+                if fid not in scope.fact_ids:
+                    scope.fact_ids.append(fid)
         # One hop: identify actors attached to retrieved facts, without expanding
         # back into their other facts, relationships or knowledge.
         neighbors = sorted({cid for fid in scope.fact_ids if semantic('facts', fid) for cid in state['facts'][fid]['character_ids']} - core)[:6]
@@ -307,17 +341,19 @@ class RelevanceResolver:
         candidates.sort(key=lambda pair: (pair[1]['status'] not in CURRENT,
             pair[1]['actor_id'] != scope.controlled_actor_id,
             -scope.fact_scores.get(pair[1]['fact_id'], 0), pair[0]))
-        scope.knowledge_ids = [key for key, _ in candidates[:48]]
+        if not event_scope:
+            candidates = candidates[:48]
+        scope.knowledge_ids = [key for key, _ in candidates]
         # Include the immutable content of an old belief even when retrieval
         # primarily selected the newer world assertion in the same slot.
-        for _, row in candidates[:48]:
+        for _, row in candidates:
             if row['fact_id'] not in facts:
                 scope.fact_ids.append(row['fact_id']); facts.add(row['fact_id'])
                 scope.fact_scores.setdefault(row['fact_id'], 100)
                 scope.reason('facts', row['fact_id'], 'KNOWLEDGE_BOUNDARY')
         scope.relationship_pairs = [key for key, r in state['relationships'].items()
                                     if r['source_id'] in scope.relevant_actor_ids and r['target_id'] in scope.relevant_actor_ids
-                                    and (r['source_id'] in core or r['target_id'] in core)]
+                                    and (event_scope or r['source_id'] in core or r['target_id'] in core)]
         from backend.runtime_v3.history_selector import HistorySelector
         scope.history_events = HistorySelector(state, world_history).select_scope(scope, 2400)
         scope.event_ids = [e['id'] for e in scope.history_events if isinstance(e.get('id'), str)]

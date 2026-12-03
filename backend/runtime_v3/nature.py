@@ -140,9 +140,11 @@ def apply_profile(actor, item):
             actor[key] = item[key]
 
 
-def identity_facts(state):
+def identity_facts(state, actor_ids=None):
     result = set()
-    for actor in state['characters'].values():
+    actors = state['characters']
+    for cid in actors if actor_ids is None else actor_ids:
+        actor = actors[cid]
         result.add(actor.get('true_name_fact_id'))
         result.add((actor.get('nature') or {}).get('fact_id'))
         for collection in ('forms', 'public_identities'):
