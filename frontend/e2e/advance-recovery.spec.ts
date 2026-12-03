@@ -3,6 +3,8 @@ import {diagnostics} from './navigation';
 import {chooseOption} from './choice-navigation';
 import {defaults} from '../src/types';
 
+test.afterEach(async ({request}) => { await request.post('/test/scene255-reset'); });
+
 for(const skin of ['graphite','parchment'])test('Восстановление трёхлетнего перехода · '+skin,async({page:initial,context,request},info)=>{
   let page=initial;
   test.setTimeout(120000);
@@ -95,7 +97,6 @@ for(const skin of ['graphite','parchment'])test('Восстановление т
   await expect.poll(async()=>(await saved()).turns.length).toBe(after.turns.length+1);
   await page.reload();
   await expect(page.locator('.turn').last()).toContainText('Соня ставит на стол третью чашку.');
-  await request.post('/test/scene255-reset');
 });
 
 test('Достигнут лимит ответа в первом периоде', async ({page,request})=>{
