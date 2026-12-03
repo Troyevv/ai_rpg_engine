@@ -89,3 +89,20 @@ for(const skin of ['graphite','parchment'])test('Восстановление т
   await expect(page.locator('.turn').last()).toContainText('Соня ставит на стол третью чашку.');
   await request.post('/test/scene255-reset');
 });
+
+test('Достигнут лимит ответа в первом периоде', async ({page,request})=>{
+  const selection=await (await request.post('/test/long-term-seed?sequential=true')).json();
+  const url='/api/saves/'+selection.save;
+  const config={...defaults.game, model:'lta-length-test'};
+  await page.addInitScript(value=>localStorage.setItem('selection',JSON.stringify(value)),selection);
+  const revision=(await (await request.get(url)).json()).revision;
+  const run=await request.post(url+'/long-term',{data:{request:{amount:3,unit:'years',max_llm_calls:2},config,revision}});
+  expect(run.ok()).toBeTruthy();
+  await page.goto('/');
+  const card=page.getByRole('region',{name:'Незавершённый длительный переход'});
+  await expect(card).toContainText('План и события периода. Исчерпан лимит выходных токенов ответа.');
+  await page.reload();
+  await expect(card.getByRole('button',{name:'Продолжить переход'})).toBeEnabled();
+  await card.getByRole('button',{name:'Открыть хронику перехода'}).click();
+  await expect(page.getByRole('dialog',{name:'Что изменилось за это время'})).toContainText('Исчерпан лимит выходных токенов ответа.');
+});

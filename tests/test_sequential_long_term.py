@@ -343,7 +343,8 @@ def test_fateful_cannot_authorize_death_and_keeps_independent_work():
 
 
 @pytest.mark.extraction_current
-def test_cancel_after_private_checkpoint_fences_stale_worker(tmp_path, monkeypatch):
+@pytest.mark.parametrize('after_period', [False, True])
+def test_cancel_after_private_checkpoint_fences_stale_worker(tmp_path, monkeypatch, after_period):
     import engine
     from backend.repositories.preparation import Repository
     from backend.repositories.runtime import RuntimeStorage
@@ -357,6 +358,8 @@ def test_cancel_after_private_checkpoint_fences_stale_worker(tmp_path, monkeypat
     persist = RuntimeStorage.save_lta_checkpoint
     def stop(self, job, snapshot, report, frames, **kwargs):
         persist(self, job, snapshot, report, frames, **kwargs)
+        if after_period and kwargs.get('period_changes') is None:
+            return
         handle.cancelled.set()
         self.job_progress(jid, 'stopped')
     monkeypatch.setattr(RuntimeStorage,'save_lta_checkpoint',stop)
@@ -364,7 +367,9 @@ def test_cancel_after_private_checkpoint_fences_stale_worker(tmp_path, monkeypat
     job = repo.get_job(jid)
     assert job['status']=='stopped' and repo.get_snapshot(sid)==before
     saved = json.loads(job['lta_checkpoint_json'])
-    assert len(saved['report']['periods'])==1
+    assert len(saved['report']['periods']) == int(after_period)
+    if not after_period:
+        assert saved['report']['interval_draft']['narrative']['quiet_reason']
     with repo.connect() as db:
         count = db.execute('SELECT COUNT(*) FROM world_history_v3').fetchone()[0]
         db.execute('UPDATE saves SET revision=revision+1 WHERE id=?',(sid,))

@@ -46,7 +46,12 @@ def optional_generate(generate):
         try:
             yield from generate(*args, **kwargs)
         except (RuntimeError, OSError, requests.RequestException, BudgetError) as exc:
-            raise BackgroundGenerationError(type(exc).__name__) from exc
+            from llm import failure_code
+            stage = args[0] if args else None
+            error = BackgroundGenerationError(type(exc).__name__, code=failure_code(exc)) if (
+                stage and stage.startswith('long_term_')) else BackgroundGenerationError(type(exc).__name__)
+            error.stage = stage
+            raise error from exc
     return wrapped
 
 

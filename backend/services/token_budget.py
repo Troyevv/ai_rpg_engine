@@ -87,7 +87,7 @@ def prepare(config, operation, *, loaded=None, detail='balanced', api_key=None):
             limits.append(config['update_tokens'])
         if max(limits) > maximum:
             raise BudgetError(f'Ручной лимит ответа превышает возможности модели ({maximum}).')
-        if operation in ('turn','start','background','pov','long_term'):
+        if operation in ('turn','start','background','pov') or operation == 'long_term' and not config.get('_lta_interval'):
             working['max_tokens'] = min(config['max_tokens'], detail_policy.visible + detail_policy.headroom + reasoning)
     # Preserve the old default aggregate envelope independently of the model window.
     if auto and config.get('_draft_task') in ('world', 'editor'):
@@ -144,6 +144,26 @@ def extraction_output(config, scene_size):
     return min(target, config['_budget_caps'].get('max_output') or target, config['context_length'] - MARGIN)
 
 
+def interval_output(config, minutes, threads, wishes):
+    """Budget JSON plan/targets separately from dated prose. Weights allocate space, never events."""
+    if config.get('budget_mode') != 'auto':
+        return config.get('max_tokens', 2000)
+    from math import ceil, log2
+    days = max(1, ceil(minutes / 1440))
+    plan = 512 + 192 * min(threads, 16) + 256 * min(wishes, 12)
+    prose = 1024 + 512 * ceil(log2(days + 1))
+    target = plan + prose + config['_reasoning_reserve']
+    return min(target, config['_budget_caps'].get('max_output') or target, config['context_length'] - MARGIN)
+
+
+def interval_extraction_output(config, source_size, episode_count):
+    if config.get('budget_mode') != 'auto':
+        return config.get('update_tokens', 4096)
+    # Each independent WorldDelta carries an episode reference, agency and evidence.
+    target = extraction_output(config, source_size) + 256 * episode_count
+    return min(target, config['_budget_caps'].get('max_output') or target, config['context_length'] - MARGIN)
+
+
 def extraction_reserve(config, requested):
     """Keep the structured baseline and reasoning; longer scenes need more room."""
     if config.get('budget_mode') != 'auto':
@@ -188,6 +208,8 @@ def plan_request(config, stage, messages, requested, *, response_format=None, st
     minimum = min(requested, 256)
     if stage in ('extraction', 'extraction_repair', 'world_simulation_delta', 'world_simulation_repair', 'long_term_extraction', 'long_term_repair'):
         minimum = extraction_reserve(config, requested) if config.get('budget_mode') == 'auto' else min(requested, 1024)
+    elif stage == 'long_term_narrative' and config.get('_lta_interval') and config.get('budget_mode') == 'auto':
+        minimum = min(requested, 1024 + config['_reasoning_reserve'])
     elif stage in ('narrative', 'world_simulation', 'long_term_narrative','long_term_arrival') and config.get('budget_mode') in ('auto', 'manual'):
         minimum = config['_visible_target'] + config['_reasoning_reserve']
         if output < minimum:
@@ -204,6 +226,10 @@ def plan_request(config, stage, messages, requested, *, response_format=None, st
     if detail and config.get('_output_target',0) > requested: reasons.append('stage_limit')
     visible_target=config.get('_visible_target', DETAILS[detail].visible) if detail else None
     reserve=config.get('_reasoning_reserve',0) if config.get('thinking') in ('low','high') else 0
+    if stage == 'long_term_narrative' and config.get('_lta_interval') and config.get('budget_mode') == 'auto':
+        detail = None
+        visible_target = max(0, output - config['_reasoning_reserve'])
+        reasons.append('interval_plan_and_episodes')
     if config.get('_world_budget_policy')==2:
         visible_target=output//(1+config['_world_reasoning_ratio'])
         reserve=output-visible_target
@@ -216,11 +242,11 @@ def plan_request(config, stage, messages, requested, *, response_format=None, st
                 reasons=reasons or ['stage_target'])
 
 
-def preflight_downstream(config, build_projection, stage='extraction'):
+def preflight_downstream(config, build_projection, stage='extraction', *, expected_visible=None):
     """Check the ordinary Extraction projection with room for expected visible prose."""
     if not config.get('budget_mode'):
         return
-    visible = min(config['_visible_target'], config['max_tokens'])
+    visible = expected_visible if expected_visible is not None else min(config['_visible_target'], config['max_tokens'])
     reserve = extraction_output(config, visible)
     # Let the existing selector trim optional material before accounting for
     # the future prose. Required scene facts and the completed text remain whole.

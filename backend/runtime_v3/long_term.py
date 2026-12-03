@@ -1200,7 +1200,7 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
 
 
 def run(snapshot, request, *, generate=None, config=None, history=None, cancelled=None,
-        recorded_groups=None, on_candidate=None, checkpoint=None, recovered=None, spent=0, progress=lambda stage, report=None: None):
+        recorded_groups=None, on_candidate=None, checkpoint=None, stage_checkpoint=None, recovered=None, spent=0, progress=lambda stage, report=None: None):
     request = AdvanceRequest.model_validate(request)
     config = config or {}
     if '_extraction_contract' not in config:
@@ -1221,4 +1221,4 @@ def run(snapshot, request, *, generate=None, config=None, history=None, cancelle
             request = request.model_copy(update={'max_llm_calls': 4})
         return _run_period(snapshot, request, recorded_groups=recorded_groups, **options)
     from backend.runtime_v3.long_term_periods import advance
-    return advance(snapshot, request, checkpoint=checkpoint, recovered=recovered, spent=spent, progress=progress, **options)
+    return advance(snapshot, request, checkpoint=checkpoint, stage_checkpoint=stage_checkpoint, recovered=recovered, spent=spent, progress=progress, **options)

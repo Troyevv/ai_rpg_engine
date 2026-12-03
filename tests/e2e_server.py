@@ -123,6 +123,10 @@ def scripted_stream(**kwargs):
         else:
             yield berezovsk_followup['data']['narrative']
         return
+    if kwargs.get('model') == 'lta-length-test':
+        yield '{"plan":[],"episodes":[{"actor_ids":["'
+        kwargs['on_finish']('length')
+        return
     if kwargs.get('model') in ('wish-test','wish-recovery-test'):
         if kwargs['model']=='wish-recovery-test' and not wish_gate.is_set():
             wish_gate.wait(25)
@@ -966,7 +970,7 @@ fixture_windows = {
     'local-model': 32768, 'test': 32768, 'test-model': 32768,
     'handoff-test': 131072, 'provenance-test': 40960, 'integrated-test': 49152,
     'agency249-test': 49152, 'berezovsk-followup-test': 131072, 'scene255-test': 65536,
-    'wish-recovery-test': 65536, 'wish-test': 65536, 'lta295-test': 65536, 'lta297-test': 65536, 'lta297-quiet': 65536, 'lta250-test': 49152, 'policy252-test': 65536, 'scene263-test': 65536,
+    'lta-length-test': 65536, 'wish-recovery-test': 65536, 'wish-test': 65536, 'lta295-test': 65536, 'lta297-test': 65536, 'lta297-quiet': 65536, 'lta250-test': 49152, 'policy252-test': 65536, 'scene263-test': 65536,
     'frame263-test': 65536, 'blank263-test': 65536,
     'chat-fixture': 65536, 'chat-summary-fixture': 65536, 'chat-small-fixture': 8192,
     'chat-markdown-fixture': 65536, 'chat-mobile-fixture': 65536,

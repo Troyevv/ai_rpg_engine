@@ -109,6 +109,10 @@ def project_temporal_context(snapshot, turns, current):
         return
 
 
+class ContextWindowError(ValueError):
+    code = 'budget_preflight'
+
+
 class ContextMessages(list):
     """Wire-compatible list; diagnostics do not consume LLM tokens."""
     def __init__(self, messages, selection):
@@ -1404,7 +1408,7 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         current.pop('relationship_evidence')
         replace_block('Текущее состояние / GM-only', extraction_state(current, extraction_contract) if builder.extraction else dict(current, knowledge=[]))
     if estimate(messages) > hard_context_limit:
-        raise ValueError(f'Контекст v3 не помещается в выбранную модель ({estimate(messages)} / {hard_context_limit}). Увеличь контекст или уменьши лимит ответа. Критические данные сцены и последние narrative сохранены.')
+        raise ContextWindowError(f'Контекст v3 не помещается в выбранную модель ({estimate(messages)} / {hard_context_limit}). Увеличь контекст или уменьши лимит ответа. Критические данные сцены и последние narrative сохранены.')
     classifier = CharacterContextClassifier()
     counts = {mode: 0 for mode in (FULL_PRESENT, FULL_OBSERVED, FULL_REMOTE, ACTIVE_REFERENCED, COMPACT_REFERENCED, INDEX)}
     for cid in state['characters']: counts[classifier.classify(cid, scope)] += 1

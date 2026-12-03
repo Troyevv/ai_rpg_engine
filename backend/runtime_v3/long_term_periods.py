@@ -31,7 +31,7 @@ def select_group(projection, visits, considered, *, hero_focus=None, wish_attemp
 
 
 def advance(snapshot, request, *, generate, config, history, cancelled, on_candidate,
-            checkpoint, recovered, spent, progress):
+            checkpoint, recovered, spent, progress, stage_checkpoint=None):
     state = snapshot['world_state']
     now = state['meta']['world_time']
     target = destination(snapshot, request, calendar_weeks=config.get('_lta_contract') == 4)
@@ -74,7 +74,7 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         report['story_plan'] = deepcopy(prior.get('story_plan', [])) if continuing else []
         report['accepted_memory'] = deepcopy(prior.get('accepted_memory', [])) if continuing else []
         if continuing:
-            for k in ('arrival_draft', 'arrival_feedback', 'interval_feedback'):
+            for k in ('arrival_draft', 'arrival_feedback', 'interval_feedback', 'interval_draft'):
                 if k in prior:
                     report[k] = prior[k]
     if not recovered:
@@ -85,7 +85,11 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
     if recovered:
         result, report = recovered['snapshot'], recovered['report']
         limit = report['max_llm_calls']
+        report.pop('failure', None)
+        report.pop('stop_reason', None)
     report['llm_calls'] = max(spent, report['llm_calls'])
+    span = report['period_span']
+    split_attempted = False
     batch = WorldHistoryV3().to_dict()
     history = dict(history or {})
     while report['actual_target'] < target and not report['interruption']:
@@ -127,7 +131,12 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             remaining = max(0, remaining - reserve)
             if interval:
                 remaining = max(2, remaining - 2 * (intervals_left - 1))
-        if group and limit and remaining < 2 and projection.actual_target > start:
+        draft = report.get('interval_draft') if interval else None
+        min_calls = 2
+        if draft:
+            ready = bool(draft.get('parts')) and not draft.get('ranges') and not draft.get('repair_pending')
+            min_calls = 0 if ready else 1
+        if group and limit and remaining < min_calls and projection.actual_target > start:
             report['stop_reason'] = 'budget'
             report['unresolved'].extend(dict(id=c.id, reason='budget') for c in group)
             break
@@ -137,7 +146,7 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             projection.actual_target = group[0].minute
             projection.interruption = None
         period_id = identity('advance-period', execution, start, projection.actual_target)
-        group_ids = [c.id for c in group] if limit and generate and (not interval or remaining >= 2) else []
+        group_ids = [c.id for c in group] if limit and generate and (not interval or remaining >= min_calls) else []
         # The period planner selects opportunities. Unselected alternatives are
         # not failed events or obligations, and must not inflate History.
         selected_ids = {c.id for c in group}
@@ -164,7 +173,7 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             if interval and group_ids:
                 from backend.runtime_v3.long_term_interval import simulate
                 runner = simulate
-                extra['interval_report'] = report
+                extra.update(interval_report=report, stage_checkpoint=stage_checkpoint)
             output = runner(result, request.model_copy(update={'max_llm_calls': max(0, remaining)}),
                             generate=generate, config=config, history=history, cancelled=cancelled,
                             on_candidate=on_candidate, projection=projection, turn_id=turn,
@@ -175,7 +184,23 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         except BackgroundGenerationError as exc:
             report['stop_reason'] = 'provider_error'
             report['llm_calls'] += exc.calls
-            report['diagnostics'].append(dict(kind='provider_error', code=exc.code))
+            stage = getattr(exc, 'stage', 'long_term_narrative')
+            report['diagnostics'].append(dict(kind='provider_error', stage=stage, code=exc.code))
+            if interval:
+                report['failure'] = dict(code=exc.code, stage=stage)
+                if exc.code == 'call_budget':
+                    report['stop_reason'] = 'budget'
+                duration = projection.actual_target - start
+                if duration > 1440 and not report.get('interval_draft') and (
+                        stage == 'long_term_narrative' and exc.code == 'output_limit' or exc.code == 'budget_preflight'):
+                    span = report['period_span'] = max(1440, duration // 2)
+                    if stage_checkpoint:
+                        stage_checkpoint(result, report)
+                    if not split_attempted and remaining - exc.calls >= 2:
+                        split_attempted = True
+                        report.pop('stop_reason', None)
+                        report.pop('failure', None)
+                        continue
             break
         for original, staged in zip(selected_wishes, staged_wishes):
             original.update(staged)
@@ -184,6 +209,11 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         result, changes, period = output
         if interval:
             period['diagnostics'] = [dict(w, period_id=period_id) for w in period['diagnostics']]
+        if interval and period.get('failure'):
+            report['failure'] = period['failure']
+        if interval and period.get('stop_reason') == 'story_review' and not period.get('failure'):
+            # Semantic review needs a new author draft. Replaying the isolated scene cannot help.
+            report.pop('interval_draft', None)
         if interval and 'story_plan' in period:
             report['story_plan'] = period['story_plan']
             recent = [dict(minute=e.get('minute'), text=e['text']) for e in changes['events'] if e.get('text')]
@@ -229,6 +259,8 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
                        event_ids=[e['id'] for e in changes['events']])
         if 'episodes' in period:
             receipt.update(episodes=period['episodes'], calls=period['llm_calls'])
+        report.pop('interval_draft', None)
+        report.pop('failure', None)
         report['periods'].append(receipt)
         changes['state_changes'].append(dict(kind='long_term_period', turn_id=turn, execution_id=execution, **receipt))
         for key in ('accepted', 'quiet', 'unresolved', 'diagnostics'):

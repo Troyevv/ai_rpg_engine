@@ -12,7 +12,7 @@ from backend.runtime_v3.long_term import Candidate, _run_period, advance_clock, 
 from backend.runtime_v3.models import WorldHistoryV3, identity
 from backend.runtime_v3.simulation import BackgroundGenerationError, optional_generate
 from backend.runtime_v3.structured_payload import object_payload
-from backend.services.token_budget import extraction_output, extraction_reserve, preflight_downstream
+from backend.services.token_budget import interval_extraction_output, extraction_reserve, interval_output, preflight_downstream
 from context_builder import estimate
 
 
@@ -35,7 +35,7 @@ line, possibility, decision и массивами actor_ids, depends_on (име�
 связи между пожеланиями и потенциальные развилки. episodes — прожитые эпизоды только текущего периода,
 по времени: [{day:число полных суток от начала периода, actor_ids:[ID], text:"что произошло и почему",
 depends_on:[номера предшествующих эпизодов начиная с 1]}]. Для точной даты можно указать offset_minutes
-вместо day. У каждой записи своя законченная проза. Оставь quiet_reason с содержательной причиной,
+от начала периода. При одновременном указании day и минут внутри суток они складываются. У каждой записи своя законченная проза. Оставь quiet_reason с содержательной причиной,
 если весь отрезок прошёл без значимых событий. wish_targets задаёт критерии проверки, даже когда исход
 ещё открыт: [{wish_id,evidence:[{kind,actor,target,value,co_residents}]}]. kind — relation, household,
 residence или role. Нужны ID персонажей и места; у household перечисли всех сожителей. Не приписывай
@@ -91,6 +91,18 @@ def extraction_envelope(messages):
     return messages
 
 
+def resolver_receipt(messages):
+    return dict(request_id=getattr(messages, 'request_id', None),
+                selection={key: messages.selection[key] for key in ('pacing', 'initiative')})
+
+
+def resolution_context(receipt):
+    from backend.runtime_v3.context import ContextMessages
+    messages = ContextMessages([], receipt['selection'])
+    messages.request_id = receipt['request_id']
+    return messages
+
+
 def resolve_episode(resolve, delta, messages, wishes, before, report, number, repair):
     """Compare speculative interpretations from one baseline before publishing either."""
     from types import SimpleNamespace
@@ -106,7 +118,7 @@ def resolve_episode(resolve, delta, messages, wishes, before, report, number, re
         report['diagnostics'].extend(dict(w, episode=number, attempt='original') for w in errors)
         try:
             fixed, repair_messages = repair(errors)
-        except (ValueError, BackgroundGenerationError) as exc:
+        except ValueError as exc:
             report['diagnostics'].append(dict(episode=number, code='repair_failed', reason=str(exc)))
         else:
             revised_wishes = deepcopy(wishes)
@@ -127,7 +139,7 @@ def resolve_episode(resolve, delta, messages, wishes, before, report, number, re
 
 
 def simulate(snapshot, request, *, generate, config, history, cancelled, on_candidate, projection, turn_id,
-             period_id, authority, wishes, preceding, progress, selected_group, interval_report):
+             period_id, authority, wishes, preceding, progress, selected_group, interval_report, stage_checkpoint=None):
     state = snapshot['world_state']
     start, end = projection.start, projection.actual_target
     result = deepcopy(snapshot)
@@ -159,13 +171,28 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
                   previous_wishes=[dict(id=w['id'], complete=w['complete']) for w in preceding],
                   previous_review=interval_report.get('interval_feedback'), risk=projection.policy.get('risk', {}))
     direction += '\nРабочая память ведущего / GM-only\n' + encode(memory)
-    narrative_limit = config.get('max_tokens', 2000)
+    open_threads = sum(t['status'] in ('active', 'developing') for t in state['threads'].values())
+    narrative_limit = interval_output(config, end-start, open_threads, len(wishes))
+    pending = interval_report.get('interval_draft') or {}
+    if pending.get('period_id') != period_id:
+        pending = dict(period_id=period_id)
+    def save_draft():
+        interval_report['interval_draft'] = pending
+        if stage_checkpoint:
+            stage_checkpoint(snapshot, interval_report)
+    active_stage = 'long_term_narrative'
     length = config.get('context_length', 32768)
     def call(stage, messages, limit, temperature):
+        nonlocal active_stage
+        active_stage = stage
+        if report['llm_calls'] >= request.max_llm_calls:
+            raise BackgroundGenerationError('Лимит обращений исчерпан', code='call_budget')
         report['llm_calls'] += 1
         return ''.join(generate(stage, messages, limit, temperature, context_key=key, response_format={'type':'json_object'}))
 
     def extraction(text, reserve, feedback=None):
+        nonlocal active_stage
+        active_stage = 'long_term_repair' if feedback else 'long_term_extraction'
         instructions = (EXTRACT + f'\nПериод {start}–{end}. Пожелания: ' + json.dumps(
             [dict(wish_id=w['id'], text=w['text']) for w in wishes], ensure_ascii=False))
         if authority:
@@ -179,14 +206,21 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             **context))
 
     try:
-        messages = build_context(camera, [], direction, 'background', length, narrative_limit,
-                                 interval_author_rules=AUTHOR, **context)
-        preflight_downstream(config, lambda reserve: extraction('', reserve), 'long_term_extraction')
-        draft, _ = object_payload(call('long_term_narrative', messages, narrative_limit, config.get('temperature', .8)))
+        draft = pending.get('narrative')
+        if draft is None:
+            messages = build_context(camera, [], direction, 'background', length, narrative_limit,
+                                     interval_author_rules=AUTHOR, **context)
+            expected = max(1, narrative_limit - config.get('_reasoning_reserve', 0))
+            preflight_downstream(config, lambda reserve: extraction('', reserve), 'long_term_extraction',
+                                 expected_visible=expected if config.get('budget_mode') == 'auto' else None)
+            draft, _ = object_payload(call('long_term_narrative', messages, narrative_limit, config.get('temperature', .8)))
         episodes = draft.get('episodes')
         quiet = draft.get('quiet_reason')
         if not isinstance(episodes, list) or not episodes and not (isinstance(quiet, str) and quiet.strip()):
             raise ValueError('Нет прожитых эпизодов или причины спокойного периода')
+        if 'narrative' not in pending:
+            pending['narrative'] = draft
+            save_draft()
         try:
             report['story_plan'] = story_plan(draft.get('plan'))
         except ValueError as exc:
@@ -205,28 +239,60 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
         source = encode(dict(quiet_reason=draft.get('quiet_reason'),
                              episodes=[dict(episode=i, text=e.get('text'), day=e.get('day'), offset_minutes=e.get('offset_minutes'))
                                        for i,e in enumerate(episodes, 1) if isinstance(e, dict)]))
-        update = extraction_output(config, estimate([{'content':source}]))
-        feedback = None
-        for attempt in range(min(2, request.max_llm_calls - 1)):
-            messages = extraction(source, extraction_reserve(config, update), feedback)
+        # Keep global episode numbers and the entire lived text for causality and
+        # coverage. Split only the requested output after an observed length stop.
+        ranges = pending.setdefault('ranges', [[1, len(episodes)]])
+        parts = pending.setdefault('parts', [])
+        while ranges:
+            first, last = ranges[0]
+            selected_text = encode(episodes[first-1:last])
+            batch_limit = interval_extraction_output(config, estimate([{'content':selected_text}]), max(0, last-first+1))
+            feedback = pending.get('feedback')
+            messages = extraction(source, extraction_reserve(config, batch_limit), feedback)
+            if first != 1 or last != len(episodes):
+                messages.append(dict(role='user', content=f'Оцени coverage всего текста. Верни delta только для эпизодов {first}–{last}. Сохрани исходную нумерацию и зависимости.'))
             try:
-                wire, _ = object_payload(call('long_term_repair' if attempt else 'long_term_extraction', messages, update, .1))
-                entries = wire.get('episodes')
-                coverage = wire.get('coverage')
-                if not isinstance(entries, list) or coverage not in ('interval', 'quiet', 'isolated_scene'):
+                wire, _ = object_payload(call('long_term_repair' if feedback else 'long_term_extraction', messages, batch_limit, .1))
+                rows, coverage = wire.get('episodes'), wire.get('coverage')
+                if not isinstance(rows, list) or coverage not in ('interval', 'quiet', 'isolated_scene'):
                     raise ValueError('Extraction не подтвердила охват периода или не вернула episodes')
-                if not episodes and (entries or coverage != 'quiet'):
+                if not episodes and (rows or coverage != 'quiet'):
                     raise ValueError('Extraction расходится с описанием спокойного периода')
-                break
-            except ValueError as exc:
-                if attempt or report['llm_calls'] >= request.max_llm_calls:
+                if (first, last) != (1, len(episodes)) and any(not isinstance(row, dict)
+                        or type(row.get('episode')) is not int or not first <= row['episode'] <= last for row in rows):
+                    raise ValueError('Extraction вернула эпизод за пределами запрошенной группы')
+            except BackgroundGenerationError as exc:
+                if exc.code != 'output_limit' or first >= last:
                     raise
-                feedback = str(exc)
+                mid = (first + last) // 2
+                ranges[:1] = [[first, mid], [mid + 1, last]]
+                pending.pop('feedback', None)
+                save_draft()
+                if report['llm_calls'] >= request.max_llm_calls:
+                    raise
+                continue
+            except ValueError as exc:
+                if feedback:
+                    raise
+                pending['feedback'] = str(exc)
+                save_draft()
+                if report['llm_calls'] >= request.max_llm_calls:
+                    raise
+                continue
+            parts.append(dict(wire=wire, receipt=resolver_receipt(messages)))
+            ranges.pop(0)
+            pending.pop('feedback', None)
+            save_draft()
+        entries = [row for part in parts for row in part['wire']['episodes']]
+        coverage = 'isolated_scene' if any(part['wire']['coverage'] == 'isolated_scene' for part in parts) else parts[0]['wire']['coverage']
+        receipts = {row['episode']:part['receipt'] for part in parts for row in part['wire']['episodes']
+                       if isinstance(row, dict) and type(row.get('episode')) is int}
         if coverage == 'isolated_scene':
             report['stop_reason'] = 'story_review'
             report['diagnostics'].append(dict(code='interval_not_covered', section='episodes'))
             return result, batch, report
-        advance_wishes.bind_targets(wishes, wire.get('wish_targets'), state)
+        for part in parts:
+            advance_wishes.bind_targets(wishes, part['wire'].get('wish_targets'), state)
         indexed = {}
         dependencies = {}
         for entry in entries:
@@ -239,9 +305,17 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
         if not episodes:
             report['quiet'].append(dict(minute=end, candidate_ids=[], event_ids=[], summaries=[]))
     except BackgroundGenerationError as exc:
+        exc.stage = active_stage
         exc.calls = report['llm_calls']
         raise
     except ValueError as exc:
+        from backend.runtime_v3.structured_payload import invalid_response_code
+        code = invalid_response_code(exc)
+        if code == 'budget_preflight':
+            error = BackgroundGenerationError(str(exc), code=code)
+            error.stage, error.calls = active_stage, report['llm_calls']
+            raise error from exc
+        report['failure'] = dict(stage=active_stage, code=code)
         report['diagnostics'].append(dict(code='interval_response_invalid', reason=str(exc)))
         report['stop_reason'] = 'story_review'
         return result, batch, report
@@ -262,8 +336,14 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             if not isinstance(ep, dict) or not isinstance(ep.get('text'), str) or not ep['text'].strip():
                 raise ValueError('missing_episode_text')
             offset = ep.get('offset_minutes')
-            if offset is None and type(ep.get('day')) is int:
-                offset = ep['day'] * 1440
+            day = ep.get('day')
+            if type(day) is int:
+                if offset is None:
+                    offset = day * 1440
+                elif type(offset) is int and 0 <= offset < 1440:
+                    offset += day * 1440
+                elif type(offset) is int and offset // 1440 != day:
+                    raise ValueError('conflicting_episode_date')
             if type(offset) is int and end < start + offset <= projection.actual_target:
                 break
             if type(offset) is not int or not cursor <= start + offset <= end:
@@ -313,17 +393,37 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
                                wishes=trial_wishes, on_candidate=on_candidate, progress=progress,
                                material=(ep['text'], delta, source_messages))
         def repair_episode(errors):
-            repair = extraction(encode([dict(episode=n, text=ep['text'])]), extraction_reserve(config, update),
+            cached = pending.get('episode_fix') or {}
+            if cached.get('number') == n:
+                return cached['delta'], resolution_context(cached['receipt'])
+            repair_source = encode([dict(episode=n, text=ep['text'])])
+            repair_limit = interval_extraction_output(config, estimate([{'content':repair_source}]), 1)
+            repair = extraction(repair_source, extraction_reserve(config, repair_limit),
                                 encode(dict(episode=n, rejected=errors, previous=indexed[n])))
-            fixed, _ = object_payload(call('long_term_repair', repair, update, .1))
+            pending['repair_pending'] = n
+            save_draft()
+            fixed_reply = call('long_term_repair', repair, repair_limit, .1)
+            pending.pop('repair_pending', None)
+            pending['repair_used'] = True
+            fixed, _ = object_payload(fixed_reply)
             proposals = fixed.get('episodes')
             if (not isinstance(proposals, list) or len(proposals) != 1 or not isinstance(proposals[0], dict)
                     or proposals[0].get('episode') != n or not isinstance(proposals[0].get('delta'), dict)):
                 raise ValueError('Неверная запись исправленного эпизода')
+            pending['episode_fix'] = dict(number=n, delta=proposals[0]['delta'], receipt=resolver_receipt(repair))
+            save_draft()
             return proposals[0]['delta'], repair
 
-        output = resolve_episode(resolve, indexed[n], messages, wishes, result['world_state'], report, n,
-                                 repair_episode if report['llm_calls'] == 2 and report['llm_calls'] < request.max_llm_calls else None)
+        messages = resolution_context(receipts[n])
+        try:
+            reuse_fix = (pending.get('episode_fix') or {}).get('number') == n
+            can_repair = (not pending.get('repair_used') and report['llm_calls'] < request.max_llm_calls
+                          and pending.get('repair_pending', n) == n)
+            output = resolve_episode(resolve, indexed[n], messages, wishes, result['world_state'], report, n,
+                                     repair_episode if reuse_fix or can_repair else None)
+        except BackgroundGenerationError as exc:
+            exc.calls = report['llm_calls']
+            raise
         if output is None:
             return None
         revised, changes, part = output

@@ -338,3 +338,11 @@ and new identity proposals are capped independently of registry size and interva
 Provider/transport failure retains the existing atomic failed-job behavior; it
 does not publish a partial world. Exhausted semantic budget still advances certain
 transitions. No live paid-provider validation is performed.
+
+### Interval output budgets and interrupted streams
+
+Auto mode budgets the interval author's plan, wish criteria and dated prose together. Space for prose grows logarithmically with elapsed days. Active lines and unresolved wishes contribute to the plan allowance. These weights describe output space and impose no event counts. Extraction reserves space for the actual supplied prose and each requested episode's structured consequences. A single-episode repair uses that episode's material. The opening reserves the chosen scene detail plus six actions and a title. Its grounding check requests 512 tokens plus the model's effective reasoning reserve in auto mode. Optional phone activity retains its separate ceiling of 1,800 tokens. Chronicle and playback are deterministic. Every dispatched request still passes the provider input, output and context checks.
+
+A confirmed Narrative length stop halves a multi-day period down to a one-day floor. One shorter author attempt can run in the current allocation if calls remain. Later periods use the new span. Extraction splits an oversized multi-episode output into ordered ranges. It receives the whole lived text for coverage and keeps the original episode numbers across ranges. Completed ranges and the validated author draft are private checkpoints. Reconnection, resume and restart keep the branch's accepted History. A partial JSON prefix cannot enter the world state. A job retry can consume a completed provider receipt saved just before worker loss if its stage, context key and messages match. A new variant cannot consume another job's receipt.
+
+The recovery card and chronicle report the failed operation and distinguish provider length, timeout, transport interruption, incomplete text and invalid structure. Context diagnostics include the effective wire allowance, provider usage when received, terminal reason and sanitized stream metadata. A missing usage trailer gives unknown usage. The 60-second SDK timeout applies to an idle read. A stream can run longer while data or keepalives arrive.

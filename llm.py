@@ -252,6 +252,25 @@ class ProviderGenerationError(RuntimeError):
     """A provider call failed before any game result was published."""
 
 
+def failure_code(exc):
+    """Return a stable diagnosis without copying provider text to a game save."""
+    from openai import APIConnectionError, APITimeoutError
+    import httpx
+    from backend.services.provider_attempt import ResponseStreamError
+    if isinstance(exc, OutputLimitReached):
+        return 'output_limit'
+    if isinstance(exc, (TimeoutError, APITimeoutError, requests.Timeout, httpx.TimeoutException)):
+        return 'timeout'
+    if isinstance(exc, (ConnectionError, APIConnectionError, requests.ConnectionError, requests.exceptions.ChunkedEncodingError,
+                        httpx.NetworkError, httpx.RemoteProtocolError)):
+        return 'network'
+    if isinstance(exc, ResponseStreamError):
+        if exc.code in ('missing_terminal_or_text', 'provider_incomplete'):
+            return 'incomplete_response'
+        return 'invalid_structure'
+    return getattr(exc, 'code', 'provider_error')
+
+
 class ProviderHTTPError(ProviderGenerationError):
     """Confirmed HTTP rejection, without credentials or response bodies."""
     def __init__(self,message,status_code,diagnostic=None):
@@ -404,18 +423,25 @@ def chat_stream(
         if require_complete and finish_reason == "length":
             raise OutputLimitReached("Достигнут лимит одного ответа модели.")
         if require_complete and finish_reason != "stop":
-            raise ProviderGenerationError("Ответ не завершён: увеличь лимит ответа/контекста и повтори генерацию.")
+            from backend.services.provider_attempt import ResponseStreamError
+            code = 'missing_terminal_or_text' if finish_reason is None else 'unexpected_output'
+            raise ResponseStreamError(code, 'Провайдер не подтвердил завершение текстового ответа.')
     except Exception as exc:
         from backend.services.provider_attempt import RequestJournalError
         if isinstance(exc, RequestJournalError):
             raise
         failed(exc)
+        if require_complete and finish_reason == 'length' and failure_code(exc) in ('network', 'timeout'):
+            # A lost trailing usage chunk cannot undo an already observed length terminal.
+            raise OutputLimitReached('Достигнут лимит одного ответа модели.') from None
         if stream is None and getattr(exc,'status_code',None) is not None:
             raise ProviderHTTPError(deepseek_error(exc),exc.status_code,
                 provider_rejection(exc,messages,max_tokens,response_format)) from None
         from openai import APIError
         if (remote and not isinstance(exc, RuntimeError)) or isinstance(exc, APIError):
-            raise ProviderGenerationError(deepseek_error(exc)) from None
+            error = ProviderGenerationError(deepseek_error(exc))
+            error.code = failure_code(exc)
+            raise error from None
         raise
     finally:
         # Always close the provider stream, including cancellation and errors.

@@ -1,6 +1,7 @@
 import {useEffect, useState} from 'react';
 import {BookOpen, Pause, Milestone, RotateCcw} from 'lucide-react';
 import {Button} from './components/ui/button';
+import {advanceFailure} from './advanceFailure';
 import type {Job, Save} from './types';
 import './styles/advance-journey.css';
 
@@ -59,17 +60,18 @@ export function AdvanceRecovery({report,busy,resume,chronicle,rollback}:{report:
   const sceneError=report.stop_reason==='arrival_error';
   const [limit,setLimit]=useState(final?String((report.scene_calls??1)+Number(report.next_stage==='social_activity')):'12');
   const single=final&&(!report.continuation||sceneError);
-  const valid=Number.isInteger(Number(limit)) && Number(limit)>=(final?1:2) && Number(limit)<=64;
+  const minimum=final||report.interval_prepared?1:2;
+  const valid=Number.isInteger(Number(limit)) && Number(limit)>=minimum && Number(limit)<=64;
   return <section className="advance-journey recovery" aria-label="Незавершённый длительный переход">
     <header><BookOpen aria-hidden/><span>Промежуточный результат</span></header>
     <h2>{final?'Периоды сохранены':'Симуляция приостановлена'}</h2>
     <div className="journey-current"><small>Достигнутая дата</small><strong>{report.current_label}</strong></div>
-    <p>{sceneError?'Не удалось сформировать стартовую сцену.':report.stop_reason==='story_review'?'Не удалось подтвердить развитие периода. Уже принятые изменения доступны в хронике.':
-      report.stop_reason==='provider_error'?'Соединение с моделью прервалось до сохранения этого периода.':report.max_llm_calls===0?'Выбран переход без обращений к модели.':'Оставшегося лимита недостаточно для следующего этапа.'}</p>
+    <p>{report.failure?advanceFailure(report.failure):sceneError?'Не удалось сформировать стартовую сцену.':report.stop_reason==='story_review'?'Не удалось подтвердить развитие периода. Уже принятые изменения доступны в хронике.':
+      report.stop_reason==='provider_error'?'Запрос к модели завершился ошибкой.':report.max_llm_calls===0?'Выбран переход без обращений к модели.':'Оставшегося лимита недостаточно для следующего этапа.'}</p>
     <dl className="journey-dates"><Metric label="Следующий этап" value={final?(report.next_stage==='social_activity'?'Сообщения и новая глава':'Стартовая сцена'):'Следующий период'}/>
       {report.total_calls!==undefined&&report.total_calls>report.llm_calls&&<Metric label="За весь переход" value={report.total_calls}/>}
       <Metric label="Обращения за попытку" value={report.llm_calls+' / '+report.max_llm_calls}/></dl>
-    <footer><label>Дополнительный лимит <input aria-label="Дополнительный лимит" type="number" disabled={single} min={final?1:2} max={64} value={limit}
+    <footer><label>Дополнительный лимит <input aria-label="Дополнительный лимит" type="number" disabled={single} min={minimum} max={64} value={limit}
       onChange={e=>setLimit(e.target.value)}/></label>
       <Button disabled={busy||!valid} onClick={()=>resume(Number(limit))}>{sceneError?'Повторить генерацию сцены':final?'Завершить переход':'Продолжить переход'}</Button>
       <Button variant="outline" onClick={chronicle}>Открыть хронику перехода</Button>

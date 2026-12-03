@@ -33,6 +33,18 @@ def execute(storage, job, handle, chat_stream, config):
             return db.execute("SELECT COUNT(*) FROM llm_requests WHERE job_id=?", (job["id"],)).fetchone()[0]
 
     spent = counted_calls() if sequential else 0
+    # The provider receipt and branch checkpoint commit separately. On worker loss
+    # between them, replay only the outstanding complete reply of this exact job.
+    unacknowledged = None
+    durable_calls = recovered['report']['llm_calls'] if recovered else 0
+    if config.get('_lta_interval') and job.get('attempt_epoch', 0) and spent > durable_calls:
+        with storage.connect() as db:
+            row = db.execute('''SELECT id, stage, status, response_text, context_json,
+                json_extract(diagnostics_json,'$.context_key') AS context_key
+                FROM llm_requests WHERE job_id=? ORDER BY rowid DESC LIMIT 1''', (job['id'],)).fetchone()
+        if row and row['stage'] in ('long_term_narrative','long_term_extraction','long_term_repair') and row['status'] == 'complete':
+            unacknowledged = dict(row)
+            spent -= 1  # The runner counts this receipt once when consuming it below.
 
     from time import time
     public = dict(config.get('_lta_progress') or {})
@@ -82,7 +94,16 @@ def execute(storage, job, handle, chat_stream, config):
         storage.save_lta_checkpoint(job, snapshot, report, captured, period_changes=changes, public_progress=public)
         return read_at(snapshot)
 
+    def stage_checkpoint(snapshot, report):
+        stored_report = dict(report, llm_calls=counted_calls())
+        try:
+            storage.save_lta_checkpoint(job, snapshot, stored_report, captured)
+        except ValueError as exc:
+            from backend.services.provider_attempt import RequestJournalError
+            raise RequestJournalError('Не удалось сохранить промежуточный результат перехода.') from exc
+
     def generate(stage, messages, limit, temperature, *, context_key, **extra):
+        nonlocal unacknowledged
         stage_name = {'long_term_extraction':'extract','long_term_repair':'repair',
                       'long_term_arrival_check':'verify', 'long_term_arrival':'scene','social_activity':'social'}.get(stage)
         if stage_name:
@@ -116,6 +137,16 @@ def execute(storage, job, handle, chat_stream, config):
                 selection=getattr(messages, "selection", {}),
             )
         )
+
+        if unacknowledged is not None:
+            row = unacknowledged
+            unacknowledged = None
+            if (row['stage'] != stage or json.loads(row['context_key'] or 'null') != context_key
+                    or json.loads(row['context_json']) != list(messages)):
+                from backend.runtime_v3.simulation import BackgroundGenerationError
+                raise BackgroundGenerationError('Контекст сохранённого ответа изменился.', code='recovery_context_changed')
+            messages.request_id = row['id']
+            return (row['response_text'],)
 
         if stage == 'long_term_arrival' and config.get('_lta_contract') == 4:
             save_stages()  # Freeze the exact POV prompt before entering the provider.
@@ -156,7 +187,7 @@ def execute(storage, job, handle, chat_stream, config):
             history=history,
             cancelled=handle.cancelled,
             on_candidate=lambda messages,audit:storage.record_extraction_candidate(getattr(messages,'request_id',None),audit),
-            checkpoint=checkpoint if sequential else None, recovered=recovered, spent=spent, progress=progress,
+            checkpoint=checkpoint if sequential else None, stage_checkpoint=stage_checkpoint, recovered=recovered, spent=spent, progress=progress,
             recorded_groups=[f["context_key"] for f in frames if f["stage"]=="long_term_narrative"] if frames else None,
         )
         if output is None:
@@ -337,6 +368,7 @@ def arrival_context(after, before, batch, report, config, history, turns, pinned
 def finish_stages(after, batch, report, config, generate, before, history, cancelled, warnings, checkpoint, turns, pinned, capture_arrival, chapter_timeline):
     """Use the accepted POV for the existing arrival, separately from private NPC prose."""
     from backend.runtime_v3 import narrative_frame
+    from backend.runtime_v3.chapter_grounding import verify, ChapterContradiction
     from backend.runtime_v3.simulation import optional_generate, BackgroundGenerationError
     from backend.services.smartphone import consider
     stages = report.get('pending_stages', [])
@@ -368,7 +400,12 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
                 report['status'] = 'developed' if report['status'] == 'quiet' else report['status']
         else:
             try:
+                active_stage = 'long_term_arrival'
                 limit = config.get('max_tokens', 2000)
+                if report.get('interval_contract') and config.get('budget_mode') == 'auto':
+                    # Six choices (label and optional dialogue) plus title share the scene's call.
+                    limit += 6 * 96 + 64
+                    limit = min(limit, config['_budget_caps'].get('max_output') or limit, config['context_length'] - 256)
                 chapter = report.get('chapter_contract')
                 if chapter:
                     report.setdefault('arrival_status', report['status'])
@@ -387,13 +424,15 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
                 if chapter and decoded is None and reply.strip() and not reply.lstrip().startswith(('{', '[', '```')):
                     decoded = (reply.strip(), {})
                 if not decoded or not decoded[0].strip() or (chapter and decoded[0] == reply and reply.lstrip().startswith('{')):
+                    if reply.lstrip().startswith('{'):
+                        from backend.runtime_v3.structured_payload import object_payload
+                        object_payload(reply)
                     raise ValueError('Модель не вернула сцену прибытия.')
                 if chapter and config.get('_lta_recovery'):
                     actions, _ = narrative_frame.menu(decoded[1], after['world_state'])
                     if len(actions) != 6:
                         raise ValueError('Для открытия главы нужны шесть доступных герою вариантов действий.')
                 if report.get('interval_contract'):
-                    from backend.runtime_v3.chapter_grounding import verify
                     report['arrival_draft'] = reply
                     checkpoint()
                     check_receipt = (pinned or {}).get('verification')
@@ -405,9 +444,11 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
                         if report['llm_calls'] >= report['max_llm_calls']:
                             raise BackgroundGenerationError('Исчерпан лимит проверки сцены.')
                         return optional_generate(call)(stage, messages, *args, **kwargs)
+                    active_stage = 'long_term_arrival_check'
                     try:
-                        verify(check, after['world_state'], decoded[0])
-                    except ValueError as exc:
+                        verify(check, after['world_state'], decoded[0], reasoning_reserve=(
+                            config.get('_reasoning_reserve', 0) if config.get('budget_mode') == 'auto' else 0))
+                    except ChapterContradiction as exc:
                         report.pop('arrival_draft', None)
                         report['arrival_feedback'] = str(exc)
                         raise
@@ -424,11 +465,17 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
                         report['status'] = report['arrival_status']
                 after['_public_arrival'] = decoded
             except (ValueError, BackgroundGenerationError) as exc:
+                from backend.runtime_v3.structured_payload import invalid_response_code
+                code = exc.code if isinstance(exc, BackgroundGenerationError) else invalid_response_code(exc)
+                if isinstance(exc, ChapterContradiction):
+                    code = 'scene_contradiction'
+                report['failure'] = dict(stage=active_stage, code=code)
                 report['stop_reason'] = 'arrival_error'
                 warnings.append(dict(section=stage, reason=str(exc), action='resume'))
                 break
         if cancelled.is_set():
             return
+        report.pop('failure', None)
         stages.remove(stage)
         checkpoint()
     if stages:
