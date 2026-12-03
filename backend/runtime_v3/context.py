@@ -161,7 +161,7 @@ def canonical_slice(state, scope, extraction=False, query="", *, event_scope=Fal
     from backend.runtime_v3.possessions import context_possessions
     possessions = context_possessions(state, scope, extraction=extraction, query=query)
     if possessions: current['possessions'] = possessions
-    development_ids = sorted(scope.relevant_actor_ids, key=lambda cid:(
+    development_ids = scope.relevant_actor_ids if event_scope else sorted(scope.relevant_actor_ids, key=lambda cid:(
         cid != scope.controlled_actor_id, cid not in scope.present_actor_ids,
         cid not in scope.remote_actor_ids, -scope.actor_scores.get(cid,0), cid))[:8]
     for character in current['characters'].values():
@@ -969,7 +969,8 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         for cid in current['characters'] if current['characters'][cid].get('values')}
     if value_access: current['values_known_by']=value_access
     access = {}
-    for cid in sorted(scope.relevant_actor_ids)[:8]:
+    profiles = sorted(scope.relevant_actor_ids)
+    for cid in profiles if event_scope else profiles[:8]:
         profile = state['characters'][cid].get('personality')
         if profile:
             rows = {key:[other for other in scope.relevant_actor_ids if visible_item(state,cid,item,other)]
@@ -1265,7 +1266,7 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                 appearance['unclassified_legacy_omitted']=True
         refresh_current()
     if builder.extraction and estimate(messages) > target:
-        # Development evaluation is optional and already limited to eight actors.
+        # Development evaluation is optional when the current request is under pressure.
         # Under pressure reduce that set; current appearance/scene are never dropped.
         candidates=sorted(current['characters'],key=lambda cid:(cid in scope.present_actor_ids,cid==scope.controlled_actor_id,cid))
         for cid in candidates:

@@ -178,3 +178,8 @@ def test_explicit_cast_is_not_capped_and_shared_name_fragment_is_not_an_identity
                                          event_scope=True)
     assert set(mentioned) <= scope.relevant_actor_ids
     assert 'resident_036' not in scope.relevant_actor_ids
+    snap['world_state']['threads']['assembly'] = Thread(id='assembly', description='Перекличка',
+        character_ids=mentioned).model_dump()
+    linked = RelevanceResolver().resolve(snap, '', completed_narrative='Началась перекличка.', event_scope=True)
+    assert set(mentioned) <= linked.relevant_actor_ids
+    assert 'resident_036' not in linked.relevant_actor_ids

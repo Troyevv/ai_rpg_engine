@@ -240,9 +240,9 @@ class RelevanceResolver:
                 if words(thread['description']+' '+thread['state']) & (topic_words | continuity_words) or set(thread['character_ids']) & (core - {scope.controlled_actor_id}):
                     scope.structural_actor_ids.add(cid)
         scope.actor_scores = scores
-        scope.referenced_actor_ids = set(sorted((cid for cid, score in scores.items() if score >= 25 and cid not in core), key=lambda cid: (-scores[cid], cid))[:12])
-        if event_scope:
-            scope.referenced_actor_ids.update(mentioned - core)
+        referenced = {cid for cid, score in scores.items() if score >= 25 and cid not in core}
+        scope.referenced_actor_ids = referenced if event_scope else set(
+            sorted(referenced, key=lambda cid: (-scores[cid], cid))[:12])
         scope.relevant_actor_ids = core | scope.referenced_actor_ids
         now = state['meta']['world_time']
         ranked_scheduled = []
