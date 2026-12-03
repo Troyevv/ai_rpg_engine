@@ -43,7 +43,7 @@ residence или role. Нужны ID персонажей и места; у hous
 
 EXTRACT = """Извлеки изменения из каждого пронумерованного эпизода по отдельности, включая независимые
 и причинно связанные изменения. В depends_on перечисли номера более ранних эпизодов, без исхода которых данный эпизод невозможен. Номер episode начинается с 1. Каждая delta использует обычный контракт
-последствий; elapsed_minutes=0, время уже задал ведущий. Укажи hero_agency для этого эпизода.
+последствий; elapsed_minutes=0, время уже задал ведущий. Оценку полномочий запиши в episodes[i].delta.hero_agency. Не добавляй длительность к дате эпизода.
 При подтверждённом сообщении о постоянном жилье можно связать Fact с каноническим адресом:
 claim={subject_id:ID жильца,predicate:"residence",value:ID места,scope:""}. Отметь только фактических получателей.
 Предположения плана не события. Пожелания и список участников не дают согласия, Knowledge или присутствия.
@@ -78,6 +78,9 @@ def extraction_envelope(messages):
     definitions = delta.pop('$defs', {})
     # Extraction metadata is optional. Runtime verifies bound targets even without a claim.
     delta['required'] = [k for k in delta.get('required', []) if k != 'wish_outcomes']
+    scene_fields = delta['properties']['scene']['properties']
+    scene_fields['elapsed_minutes'] = dict(type='integer', const=0)
+    scene_fields.pop('end_time', None)
     entry = dict(type='object', required=['episode', 'delta'], additionalProperties=False,
                  properties=dict(episode=dict(type='integer', minimum=1),
                                  depends_on=dict(type='array', items=dict(type='integer',minimum=1)), delta=delta))
@@ -89,6 +92,22 @@ def extraction_envelope(messages):
     schema['$defs'] = definitions
     msg['content'] = 'JSON Schema\n' + encode(schema)
     return messages
+
+
+def episode_delta(entry, diagnostics):
+    """Adapt an episode to the regular Resolver without changing its authority or timestamp."""
+    delta = dict(entry['delta'])
+    if 'hero_agency' in entry:
+        if 'hero_agency' in delta and delta['hero_agency'] != entry['hero_agency']:
+            raise ValueError('conflicting_episode_agency')
+        delta['hero_agency'] = entry['hero_agency']
+    scene = delta.get('scene')
+    duration = scene.get('elapsed_minutes') if isinstance(scene, dict) else None
+    if type(duration) is int and 0 < duration <= 10080:
+        # The author already dated this endpoint. A duration estimate cannot advance it twice.
+        delta['scene'] = dict(scene, elapsed_minutes=0)
+        diagnostics.append(dict(episode=entry['episode'], code='episode_duration_ignored', minutes=duration))
+    return delta
 
 
 def resolver_receipt(messages):
@@ -170,6 +189,10 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
     memory = dict(reason=request.reason, due=obligations, plan=interval_report['story_plan'], confirmed=interval_report.get('accepted_memory', []),
                   previous_wishes=[dict(id=w['id'], complete=w['complete']) for w in preceding],
                   previous_review=interval_report.get('interval_feedback'), risk=projection.policy.get('risk', {}))
+    stalled_wishes = [w['id'] for w in wishes if interval_report.get('stalled', {}).get(w['id'], 0) >= 2]
+    if stalled_wishes:
+        memory['revisit_wishes'] = stalled_wishes
+        direction += '\nПересмотри перечисленные в revisit_wishes линии по принятой истории. Раскрой доступный шаг или обусловленную обстоятельствами альтернативу.'
     direction += '\nРабочая память ведущего / GM-only\n' + encode(memory)
     open_threads = sum(t['status'] in ('active', 'developing') for t in state['threads'].values())
     narrative_limit = interval_output(config, end-start, open_threads, len(wishes))
@@ -289,6 +312,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
                        if isinstance(row, dict) and type(row.get('episode')) is int}
         if coverage == 'isolated_scene':
             report['stop_reason'] = 'story_review'
+            report['review_reason'] = 'isolated_scene'
             report['diagnostics'].append(dict(code='interval_not_covered', section='episodes'))
             return result, batch, report
         for part in parts:
@@ -298,7 +322,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
         for entry in entries:
             n = entry.get('episode') if isinstance(entry, dict) else None
             if type(n) is int and 1 <= n <= len(episodes):
-                indexed[n] = None if n in indexed else entry.get('delta')
+                indexed[n] = None if n in indexed else entry
                 dependencies[n] = entry.get('depends_on', [])
             else:
                 report['diagnostics'].append(dict(code='unknown_episode', section='episodes'))
@@ -359,13 +383,15 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             deps = [*author_deps, *extracted_deps]
             if any(type(i) is not int or i not in accepted for i in deps):
                 raise ValueError('episode_dependency_unconfirmed')
-            if not isinstance(indexed.get(n), dict):
+            entry = indexed.get(n)
+            if entry is None or not isinstance(entry.get('delta'), dict):
                 raise ValueError('episode_delta_missing_or_ambiguous')
+            delta = episode_delta(entry, report['diagnostics'])
             if promoted_ids:
-                indexed[n] = remap_references(indexed[n], promoted_ids)
+                delta = remap_references(delta, promoted_ids)
             actors = remap_references(ep.get('actor_ids', []), promoted_ids)
             cast = result['world_state']['characters']
-            promotions = indexed[n].get('promotions', [])
+            promotions = delta.get('promotions', [])
             proposed = {p['id'] for p in promotions if isinstance(p,dict) and isinstance(p.get('id'),str)} if isinstance(promotions,list) else set()
             if not isinstance(actors, list) or any(not isinstance(cid, str) or (cid not in cast and cid not in proposed) for cid in actors):
                 raise ValueError('invalid_episode_actors')
@@ -399,7 +425,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             repair_source = encode([dict(episode=n, text=ep['text'])])
             repair_limit = interval_extraction_output(config, estimate([{'content':repair_source}]), 1)
             repair = extraction(repair_source, extraction_reserve(config, repair_limit),
-                                encode(dict(episode=n, rejected=errors, previous=indexed[n])))
+                                encode(dict(episode=n, rejected=errors, previous=delta)))
             pending['repair_pending'] = n
             save_draft()
             fixed_reply = call('long_term_repair', repair, repair_limit, .1)
@@ -410,16 +436,19 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             if (not isinstance(proposals, list) or len(proposals) != 1 or not isinstance(proposals[0], dict)
                     or proposals[0].get('episode') != n or not isinstance(proposals[0].get('delta'), dict)):
                 raise ValueError('Неверная запись исправленного эпизода')
-            pending['episode_fix'] = dict(number=n, delta=proposals[0]['delta'], receipt=resolver_receipt(repair))
+            fixed_delta = episode_delta(proposals[0], report['diagnostics'])
+            if promoted_ids:
+                fixed_delta = remap_references(fixed_delta, promoted_ids)
+            pending['episode_fix'] = dict(number=n, delta=fixed_delta, receipt=resolver_receipt(repair))
             save_draft()
-            return proposals[0]['delta'], repair
+            return fixed_delta, repair
 
         messages = resolution_context(receipts[n])
         try:
             reuse_fix = (pending.get('episode_fix') or {}).get('number') == n
             can_repair = (not pending.get('repair_used') and report['llm_calls'] < request.max_llm_calls
                           and pending.get('repair_pending', n) == n)
-            output = resolve_episode(resolve, indexed[n], messages, wishes, result['world_state'], report, n,
+            output = resolve_episode(resolve, delta, messages, wishes, result['world_state'], report, n,
                                      repair_episode if reuse_fix or can_repair else None)
         except BackgroundGenerationError as exc:
             exc.calls = report['llm_calls']
@@ -470,6 +499,7 @@ def simulate(snapshot, request, *, generate, config, history, cancelled, on_cand
             report['interruption'] = projection.interruption
     if episodes and not (report['accepted'] or report['quiet'] or report['interruption']):
         report['stop_reason'] = 'story_review'
+        report['review_reason'] = 'unconfirmed_episodes'
         end = result['world_state']['meta']['world_time']
     advance_clock(result, end, batch, age_portraits=True)
     report['actual_target'] = end

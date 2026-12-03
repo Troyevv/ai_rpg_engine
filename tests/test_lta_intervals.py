@@ -112,6 +112,7 @@ def test_isolated_scene_cannot_advance_several_months_even_when_dated_at_the_end
                         text='Дежурная закрыла мастерскую и пошла домой.')])
         return dict(coverage='isolated_scene',episodes=[dict(episode=1, delta={})])
     after, _, report = run_interval(before, dict(amount=3,unit='years',max_llm_calls=2), provide)
+    assert report['review_reason']=='isolated_scene'
     assert report['stop_reason']=='story_review' and report['resumable'] and not report['periods']
     assert after['world_state']['meta']['world_time']==before['world_state']['meta']['world_time']
     assert report['llm_calls']==2
@@ -215,3 +216,87 @@ def test_missing_reciprocity_does_not_erase_an_independent_npc_career_in_same_ep
     assert all(r['kind']!='partner' for r in after['world_state']['objective_relations'].values())
     assert any(r['title']=='Курсы музея' for r in after['world_state']['roles'].values())
     assert any(d['code']=='lta_npc_assent_missing' and d['episode']==1 and d['period_id'] for d in report['diagnostics'])
+
+
+@pytest.mark.parametrize('first_answer_has_assessment', [False, True])
+def test_period_accepts_dated_episode_and_assessment_returned_beside_delta(first_answer_has_assessment):
+    """Shape of the real three-call stop, with an unrelated cast and no private prose."""
+    from backend.runtime_v3.models import Thread
+    before = fixture()
+    before['world_state']['threads']['gathering'] = Thread(
+        id='gathering', description='Подготовка встречи', character_ids=['a','b'], state='Подготовка').model_dump()
+    scene = dict(offset_minutes=30, actor_ids=['a','b'], text='Гость гордится поручением. Подготовка встречи завершилась.')
+    delta = dict(scene=dict(situation='Встреча началась.', elapsed_minutes=45),
+                 character_changes=[dict(id='b', emotion='гордость', evidence='Гость получил поручение.')],
+                 thread_changes=[dict(id='gathering', state='Подготовка завершилась.', relevance=0.9)])
+    assessment = dict(domains=[], choice='routine', conflicts_with_limits=False, assent_steps=[])
+    calls = []
+    def provide(stage, messages):
+        calls.append(stage)
+        if stage == 'long_term_narrative':
+            return dict(plan=['Встреча'], episodes=[scene])
+        schema = json.loads(next(m['content'] for m in messages if m['content'].startswith('JSON Schema\n')).split('\n',1)[1])
+        fields = schema['properties']['episodes']['items']['properties']['delta']['properties']
+        assert fields['scene']['properties']['elapsed_minutes']['const'] == 0
+        assert 'hero_agency' in fields
+        entry = dict(episode=1, delta=delta)
+        if first_answer_has_assessment or stage == 'long_term_repair':
+            entry['hero_agency'] = assessment
+        return dict(coverage='interval', episodes=[entry])
+    after, history, report = run_interval(before, dict(amount=2,unit='weeks',max_llm_calls=12,autonomy='natural'), provide)
+    assert after['world_state']['characters']['b']['emotion'] == 'гордость', report['diagnostics']
+    assert after['world_state']['threads']['gathering']['state'] == 'Подготовка завершилась.'
+    assert len(report['periods']) == 1 and report['actual_target'] == report['requested_target']
+    assert report['periods'][0]['episodes'][0]['minute'] == report['start'] + 30
+    assert calls == ['long_term_narrative','long_term_extraction'] + ([] if first_answer_has_assessment else ['long_term_repair'])
+    assert report['coverage']['rejected_causes'] == 0
+    assert not build(before, after, [history])['rejected']
+
+
+def test_conflicting_assessments_do_not_authorize_episode_or_block_independent_episode():
+    scene = dict(day=0,actor_ids=['a'],text='Мастер рассматривает предложение сменить профессию.')
+    independent = dict(day=1, actor_ids=['b'], text='Сосед устроился на работу реставратором.')
+    def provide(stage, _):
+        if stage == 'long_term_narrative':
+            return dict(plan=[],episodes=[scene, independent])
+        external = dict(domains=[],choice='routine',conflicts_with_limits=False)
+        return dict(coverage='interval', episodes=[
+            dict(episode=1, hero_agency=external, delta=dict(hero_agency=dict(external,conflicts_with_limits=True),
+                 role_changes=[dict(actor_id='a',kind='employment',title='Охранник')])),
+            dict(episode=2, delta=dict(role_changes=[dict(actor_id='b',kind='employment',title='Реставратор')]))])
+    after, _, report = run_interval(fixture(), dict(amount=2,unit='weeks',max_llm_calls=2,autonomy='natural'), provide)
+    assert {r['title'] for r in after['world_state']['roles'].values()} == {'Реставратор'}
+    assert any(d.get('code')=='conflicting_episode_agency' for d in report['diagnostics'])
+
+
+@pytest.mark.parametrize('mode', ['desired', 'authored'])
+def test_two_quiet_periods_revisit_desired_or_pause_authored_line(mode):
+    before = household(fixture())
+    author_prompts = []
+    def provide(stage, messages):
+        if stage == 'long_term_narrative':
+            author_prompts.append(messages[-1]['content'])
+            return dict(plan=['Общая жизнь'], episodes=[], quiet_reason='Герои продолжали учиться в разных городах.')
+        return dict(coverage='quiet',episodes=[])
+    after, history, report = run_interval(before, dict(amount=3,unit='years',wishes=WISH,wish_mode=mode,
+                                                     autonomy='natural',max_llm_calls=12),provide)
+    book = build(before, after, [history])
+    if mode == 'authored':
+        assert report['llm_calls'] == 4 and len(report['periods']) == 2
+        assert book['review_reason'] == ui_view(after,history)['last_long_term_advance']['review_reason'] == 'authored_stalled'
+    else:
+        assert len(report['periods']) > 2 and 'revisit_wishes' in author_prompts[2]
+        assert book['stop'] != 'story_review' and not any(w['complete'] for w in report['wish_threads'])
+
+
+def test_unconfirmed_first_period_reports_actual_review_reason_at_three_of_twelve():
+    before = fixture()
+    def provide(stage, _):
+        if stage == 'long_term_narrative':
+            return dict(plan=['Совместная работа'],episodes=[dict(day=1,actor_ids=['a'],text='Герой обсудил работу.')])
+        return dict(coverage='interval',episodes=[dict(episode=1,delta=dict(scene=dict(elapsed_minutes=45)))])
+    after, history, report = run_interval(before,dict(amount=2,unit='weeks',autonomy='natural',max_llm_calls=12),provide)
+    assert (report['llm_calls'], report['max_llm_calls'], report['periods']) == (3,12,[])
+    assert report['actual_target'] == report['start'] and report['resumable']
+    assert build(before,after,[history])['review_reason'] == 'unconfirmed_episodes'
+    assert ui_view(after,history)['last_long_term_advance']['review_reason'] == 'unconfirmed_episodes'

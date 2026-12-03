@@ -956,7 +956,8 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                     from backend.runtime_v3.long_term_agency import Assessment, EXTRACTION_INSTRUCTION
                     schema['properties']['hero_agency'] = Assessment.model_json_schema()
                     schema.setdefault('required', []).append('hero_agency')
-                    rules += '\n' + EXTRACTION_INSTRUCTION
+                    placement = 'внутри каждой episodes[i].delta' if period_authority.interval else 'верхнего уровня'
+                    rules += '\n' + EXTRACTION_INSTRUCTION.replace('{placement}', placement)
                 if not suggestions:
                     schema['properties'].pop('choices', None)
                 if extraction_contract >= 11:

@@ -74,6 +74,8 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         report['story_plan'] = deepcopy(prior.get('story_plan', [])) if continuing else []
         report['accepted_memory'] = deepcopy(prior.get('accepted_memory', [])) if continuing else []
         if continuing:
+            if request.wish_mode == 'desired':
+                report['stalled'] = dict(prior.get('stalled', {}))
             for k in ('arrival_draft', 'arrival_feedback', 'interval_feedback', 'interval_draft'):
                 if k in prior:
                     report[k] = prior[k]
@@ -87,6 +89,7 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         limit = report['max_llm_calls']
         report.pop('failure', None)
         report.pop('stop_reason', None)
+        report.pop('review_reason', None)
     report['llm_calls'] = max(spent, report['llm_calls'])
     span = report['period_span']
     split_attempted = False
@@ -95,7 +98,8 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
     while report['actual_target'] < target and not report['interruption']:
         if cancelled and cancelled.is_set():
             return None
-        if any(n >= 2 for n in report.get('stalled', {}).values()):
+        if request.wish_mode == 'authored' and any(n >= 2 for n in report.get('stalled', {}).values()):
+            report['review_reason'] = 'authored_stalled'
             report['stop_reason'] = 'story_review'
             break
         start = report['actual_target']
@@ -225,6 +229,8 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             report['accepted_memory'] = (report['accepted_memory'] + recent)[-32:]
         if period.get('stop_reason'):
             report['stop_reason'] = period['stop_reason']
+            if period.get('review_reason'):
+                report['review_reason'] = period['review_reason']
             if interval:
                 report['interval_feedback'] = period['diagnostics'][-4:]
         elif interval:

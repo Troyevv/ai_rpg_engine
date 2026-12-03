@@ -57,6 +57,15 @@ def install(app, repo, credentials, public_job):
                             api_key=credentials.resolve(body.config.provider, body.key()))
         return public_job(jid)
 
+    @app.get("/api/saves/{sid}/long-term/diagnostics/{jid}")
+    def diagnostics(sid: int, jid: str, response: Response):
+        from backend.repositories.advance_chronicle import diagnostic_report
+        response.headers['Cache-Control'] = 'private, no-store'
+        try:
+            return diagnostic_report(repo, sid, jid)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+
     @app.post("/api/saves/{sid}/long-term/preview")
     def preview(sid: int, body: AdvanceRequest, context_length: int = Query(32768, ge=2048)):
         saved = repo.get_save(sid)

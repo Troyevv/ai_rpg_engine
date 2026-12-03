@@ -136,3 +136,27 @@ def read(repo, sid, tid, variant, *, image=None):
                     marks.setdefault(bucket, dict(at=(minute - advance['start']) / span, label=entry['label']))
             report['chapter']['marks'] = list(marks.values())
         return report
+
+def diagnostic_report(repo, sid, jid):
+    """GM context export for exactly the selected job, including inactive variants."""
+    with repo.connect() as db:
+        db.execute('BEGIN')
+        row = db.execute("""SELECT j.status, json_extract(j.config_json,'$.private_artifacts') AS private, v.id AS variant_id,
+                json_extract(v.payload,'$.sequence') AS turn_number,
+                COALESCE(json_extract(json_extract(v.payload,'$.after_json'),'$.last_long_term_advance'),
+                         json_extract(j.lta_checkpoint_json,'$.report')) AS report,
+                json_extract(j.config_json,'$._lta_progress') AS progress
+            FROM game_jobs j LEFT JOIN response_variants v ON v.job_id=j.id AND v.save_id=j.save_id
+            WHERE j.id=? AND j.save_id=? AND j.kind='long_term'""", (jid, sid)).fetchone()
+        if not row:
+            raise LookupError('Переход не найден в этом прохождении.')
+        if row['private'] or db.execute("""SELECT 1 FROM llm_requests WHERE save_id=?
+                AND json_extract(config_json,'$.private_artifacts')=1 LIMIT 1""", (sid,)).fetchone():
+            return None
+    report = json.loads(row['report'] or 'null')
+    keys = ('execution_id','request','start','requested_target','actual_target','status','stop_reason','review_reason',
+            'failure','period_offset','periods','previous_calls','llm_calls','max_llm_calls','coverage',
+            'unresolved','diagnostics','stalled','wish_threads','pending_stages','interruption','resumable')
+    return dict(job_id=jid, job_status=row['status'], variant_id=row['variant_id'], turn_number=row['turn_number'],
+                progress=json.loads(row['progress'] or 'null'),
+                report={key: report[key] for key in keys if key in report} if report is not None else None)

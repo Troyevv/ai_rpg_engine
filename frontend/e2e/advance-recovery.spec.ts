@@ -1,4 +1,6 @@
 import {test,expect} from '@playwright/test';
+import {diagnostics} from './navigation';
+import {chooseOption} from './choice-navigation';
 import {defaults} from '../src/types';
 
 for(const skin of ['graphite','parchment'])test('Восстановление трёхлетнего перехода · '+skin,async({page:initial,context,request},info)=>{
@@ -105,4 +107,48 @@ test('Достигнут лимит ответа в первом периоде'
   await expect(card.getByRole('button',{name:'Продолжить переход'})).toBeEnabled();
   await card.getByRole('button',{name:'Открыть хронику перехода'}).click();
   await expect(page.getByRole('dialog',{name:'Что изменилось за это время'})).toContainText('Исчерпан лимит выходных токенов ответа.');
+});
+
+test('Три обращения, точная причина остановки и выгрузка выбранного запроса', async ({page,request})=>{
+  const selection=await (await request.post('/test/long-term-seed?sequential=true&wishes=true')).json();
+  const url='/api/saves/'+selection.save;
+  await page.addInitScript(value=>localStorage.setItem('selection',JSON.stringify(value)),selection);
+  const config={...defaults.game,model:'lta-review-test'};
+  const revision=(await (await request.get(url)).json()).revision;
+  const result=await request.post(url+'/long-term',{data:{request:{amount:3,unit:'years',max_llm_calls:12,
+    autonomy:'natural',wishes:'Развитие общего дела.'},config,revision}});
+  expect(result.ok()).toBeTruthy();
+  await page.goto('/');
+  const card=page.getByRole('region',{name:'Незавершённый длительный переход'});
+  await expect(card).toContainText('3 / 12');
+  await expect(card).toContainText('Ни один эпизод текущего периода не прошёл проверку');
+  await card.getByRole('button',{name:'Открыть хронику перехода'}).click();
+  const book=page.getByRole('dialog',{name:'Что изменилось за это время'});
+  await expect(book).toContainText('Ни один эпизод текущего периода не прошёл проверку');
+  await book.getByRole('button',{name:'К результату перехода'}).click();
+  const contextButton=page.getByRole('button',{name:'Контекст / usage',exact:true});
+  if (await contextButton.isVisible()) await contextButton.click();
+  else await diagnostics(page);
+  const dialog=page.getByRole('dialog',{name:'Диагностика',exact:true});
+  const turn=dialog.getByLabel('Ход диагностики'), req=dialog.getByLabel('Запрос диагностики');
+  const accounting=await (await request.get(url+'/accounting')).json();
+  const repair=accounting.requests.find((r:{stage:string})=>r.stage==='long_term_repair');
+  const narrative=accounting.requests.find((r:{stage:string})=>r.stage==='long_term_narrative');
+  for (const row of [repair,narrative]) {
+    if (row===narrative) await chooseOption(turn,'all');
+    await chooseOption(req,row.id);
+    const getting=page.waitForEvent('download');
+    await dialog.getByRole('button',{name:'Скачать диагностику'}).click();
+    const file=await getting;
+    const parts:Buffer[]=[];
+    for await (const chunk of (await file.createReadStream())!) parts.push(Buffer.from(chunk));
+    const data=JSON.parse(Buffer.concat(parts).toString('utf8'));
+    expect(data.request).toMatchObject({id:row.id,job_id:row.job_id,stage:row.stage,response_text:row.response_text});
+    expect(data.selection.turn).toBe((await turn.innerText()).trim());
+    expect(data.selection.request).toBe((await req.innerText()).trim());
+    expect(file.suggestedFilename()).toBe(('Ход '+data.selection.turn+' — Запрос '+data.selection.request+'.json').replaceAll(':','-'));
+    expect(data.long_term_advance.report).toMatchObject({llm_calls:3,max_llm_calls:12,periods:[],review_reason:'unconfirmed_episodes'});
+    expect(data.long_term_advance.report.diagnostics.some((d:{code:string})=>d.code==='lta_assessment_missing')).toBe(true);
+    expect(data.attempts.map((r:{stage:string})=>r.stage)).toEqual(['long_term_narrative','long_term_extraction','long_term_repair']);
+  }
 });

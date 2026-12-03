@@ -1,7 +1,7 @@
 import {useEffect, useState} from 'react';
 import {BookOpen, Pause, Milestone, RotateCcw} from 'lucide-react';
 import {Button} from './components/ui/button';
-import {advanceFailure} from './advanceFailure';
+import {advanceFailure, advanceReview} from './advanceFailure';
 import type {Job, Save} from './types';
 import './styles/advance-journey.css';
 
@@ -66,7 +66,7 @@ export function AdvanceRecovery({report,busy,resume,chronicle,rollback}:{report:
     <header><BookOpen aria-hidden/><span>Промежуточный результат</span></header>
     <h2>{final?'Периоды сохранены':'Симуляция приостановлена'}</h2>
     <div className="journey-current"><small>Достигнутая дата</small><strong>{report.current_label}</strong></div>
-    <p>{report.failure?advanceFailure(report.failure):sceneError?'Не удалось сформировать стартовую сцену.':report.stop_reason==='story_review'?'Не удалось подтвердить развитие периода. Уже принятые изменения доступны в хронике.':
+    <p>{report.failure?advanceFailure(report.failure):sceneError?'Не удалось сформировать стартовую сцену.':report.stop_reason==='story_review'?advanceReview(report.review_reason):
       report.stop_reason==='provider_error'?'Запрос к модели завершился ошибкой.':report.max_llm_calls===0?'Выбран переход без обращений к модели.':'Оставшегося лимита недостаточно для следующего этапа.'}</p>
     <dl className="journey-dates"><Metric label="Следующий этап" value={final?(report.next_stage==='social_activity'?'Сообщения и новая глава':'Стартовая сцена'):'Следующий период'}/>
       {report.total_calls!==undefined&&report.total_calls>report.llm_calls&&<Metric label="За весь переход" value={report.total_calls}/>}

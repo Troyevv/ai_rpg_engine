@@ -152,7 +152,7 @@ class PeriodAuthority:
 
 
 EXTRACTION_INSTRUCTION = (
-    ' Дополнительное обязательное поле верхнего уровня hero_agency: '
+    ' Дополнительное обязательное поле {placement} hero_agency: '
     '{"domains":[],"choice":"external","conflicts_with_limits":false,"assent_steps":[]}. '
     'Оцени всю сцену, включая открытый выбор и поступки в прозе. domains: relocation, career, '
     'relationships, family, appearance, personality, commitments. choice: external (обстоятельства), '

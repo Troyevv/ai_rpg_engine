@@ -24,3 +24,12 @@ export function advanceFailure(failure: AdvanceFailure) {
   return (stages[failure.stage] || 'Обработка перехода') + '. ' +
     (reasons[failure.code] || 'Запрос к модели завершился ошибкой.');
 }
+
+export function advanceReview(reason?:string) {
+  switch (reason) {
+    case 'authored_stalled': return 'По одной из заданных линий два периода подряд не удалось подтвердить новые изменения.';
+    case 'isolated_scene': return 'Модель описала отдельную сцену. Развитие за весь период пока не подтверждено.';
+    case 'unconfirmed_episodes': return 'Ни один эпизод текущего периода не прошёл проверку. Игровая дата осталась на последней подтверждённой границе.';
+    default: return 'Не удалось подтвердить развитие периода.';
+  }
+}

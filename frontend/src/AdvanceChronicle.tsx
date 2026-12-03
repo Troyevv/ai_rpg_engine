@@ -1,6 +1,6 @@
 import {useEffect, useRef, useState} from 'react';
 import {ArrowRight, ArrowUpRight, BookOpen, CalendarDays, ListTree, UsersRound} from 'lucide-react';
-import {advanceFailure, type AdvanceFailure} from './advanceFailure';
+import {advanceFailure, advanceReview, type AdvanceFailure} from './advanceFailure';
 import {api} from './api';
 import {Button} from './components/ui/button';
 import {Choice} from './components/ui/choice';
@@ -18,6 +18,7 @@ type Entry = Change & {minute:number|null;date:string|null;actors:string[];basis
 type Report = {
   chapter?:Chapter;
   failure?:AdvanceFailure;
+  review_reason?:string;
   wish_mode?:'authored'|'desired';
   wishes?:{text:string; status:'fulfilled'|'partial'|'unfulfilled'|'unconfirmed'|'pending'; reason:string}[];
   calendar?:{system?:string;month_names?:string[]};unknown?:boolean;start:string;end:string;target:string;stop:'decision'|'budget'|'arrival_error'|'call'|'protagonist'|'boundary'|'provider_error'|'story_review'|null;
@@ -71,7 +72,7 @@ function Contents({report,save,path,openCard}:{report:Report;save:Save;path:stri
       <strong>{date(report.start)}</strong></div><ArrowRight aria-hidden size={18}/><div><small>Фактическое окончание</small>
       <strong>{date(report.end)}</strong></div></div>
     {(report.stop||report.incomplete||report.rejected||report.unattempted||report.unknown||report.calendar_only)&&<aside className="chronicle-note">
-      {report.stop&&<p>{report.failure?advanceFailure(report.failure):{boundary:'Переход остановлен у обязательной сцены.',call:'Переход остановлен для текущего звонка.',protagonist:'Требуется выбор главного героя.',decision:'Переход остановлен для решения игрока.',budget:'Оставшегося лимита недостаточно для следующего этапа.',provider_error:'Запрос к модели завершился ошибкой.',story_review:'Два периода не дали подтверждённого продвижения по заданной линии.',arrival_error:'Сцена прибытия пока не завершена.'}[report.stop]}</p>}
+      {report.stop&&<p>{report.failure?advanceFailure(report.failure):{boundary:'Переход остановлен у обязательной сцены.',call:'Переход остановлен для текущего звонка.',protagonist:'Требуется выбор главного героя.',decision:'Переход остановлен для решения игрока.',budget:'Оставшегося лимита недостаточно для следующего этапа.',provider_error:'Запрос к модели завершился ошибкой.',story_review:advanceReview(report.review_reason),arrival_error:'Сцена прибытия пока не завершена.'}[report.stop]}</p>}
       {report.end!==report.target&&<p>Запрошенная дата · {date(report.target)}</p>}
       {report.incomplete&&<p>Часть записей истории недоступна. Сравнение использует сохранившиеся снимки.</p>}
       {report.rejected&&<p>Часть предложенных последствий отклонена при проверке.</p>}

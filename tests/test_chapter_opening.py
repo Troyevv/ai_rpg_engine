@@ -71,6 +71,13 @@ def test_retry_chapter_as_variant_of_same_turn(tmp_path, monkeypatch, first_repl
         parent = lambda h: db.execute('SELECT parent_id FROM world_history_v3 WHERE id=?',(h,)).fetchone()[0]
         assert parent(new['history_head']) == parent(head)
     book = advance_chronicle.read(repo, sid, turn['id'], turn['active_variant_id'])
+    original_diagnostic = advance_chronicle.diagnostic_report(repo, sid, first)
+    assert original_diagnostic['variant_id'] == source['active_variant_id']
+    assert original_diagnostic['report']['llm_calls'] == save['last_long_term_advance']['llm_calls']
+    assert original_diagnostic['report'].get('pending_stages') == save['last_long_term_advance'].get('pending_stages')
+    retry_diagnostic = advance_chronicle.diagnostic_report(repo, sid, retry)
+    assert retry_diagnostic['variant_id'] == turn['active_variant_id']
+    assert retry_diagnostic['report']['llm_calls'] == 2
     assert book['chapter']['title'] == 'Старые карты' and book['chapter']['number'] == 2
     repo.select_variant(sid, turn['id'], source['active_variant_id'], repo.get_save(sid)['revision'])
     assert repo.get_snapshot(sid) == save
@@ -214,3 +221,23 @@ def test_contradictory_apartment_is_rejected_and_only_the_chapter_is_corrected(t
     assert 'противоречит' in str(offered[-1])
     assert repo.get_snapshot(sid)['world_state']==first['world_state']
     assert 'В мастерской' in repo.list_turns(sid)[-1]['assistant_text']
+
+
+@pytest.mark.extraction_current
+def test_diagnostic_export_is_scoped_to_job_and_respects_private_transport(tmp_path, monkeypatch):
+    repo = Repository(tmp_path/'context.sqlite')
+    sid = load_fixture(repo, 'long-term')['save']
+    request = dict(amount=2,unit='weeks',autonomy='natural',max_llm_calls=2)
+    jid = repo.begin_job(sid, '', 'long_term', dict(CONFIG,long_term_advance=request))
+    with pytest.raises(LookupError):
+        advance_chronicle.diagnostic_report(repo, sid+1, jid)
+    assert advance_chronicle.diagnostic_report(repo, sid, jid)['report'] is None
+    monkeypatch.setattr(engine, 'chat_stream', quiet_provider)
+    engine.run_job(repo.path, jid, engine.Worker())
+    audit = advance_chronicle.diagnostic_report(repo, sid, jid)
+    assert audit['report']['periods'] and audit['report']['llm_calls'] == 2
+    assert audit['report']['request']['autonomy'] == 'natural'
+    assert 'world_state' not in audit
+    with repo.connect() as db:
+        db.execute("UPDATE llm_requests SET config_json=json_set(config_json,'$.private_artifacts',1) WHERE job_id=?", (jid,))
+    assert advance_chronicle.diagnostic_report(repo, sid, jid) is None
