@@ -18,6 +18,7 @@ def prepare(raw, snapshot, candidate_ids, *, full_cards=False):
     for card in snapshot["character_cards"]:
         actor = snapshot["world_state"]["characters"].get(card["id"], {})
         aliases = [actor.get("display_name") or ""]
+        aliases.extend(row["display_name"] for row in actor.get("public_identities", {}).values())
         for rename in actor.get("name_history", []):
             aliases.extend([rename["previous"], rename["current"]])
         for name in [card["name"], *card.get("aliases", []), *aliases]:
@@ -69,7 +70,8 @@ def prepare(raw, snapshot, candidate_ids, *, full_cards=False):
             ),
             None,
         )
-        if not continuity or not source:
+        creation = (row.get('character', {}).get('nature') or {}).get('creator_id')
+        if not (continuity or creation in snapshot['world_state']['characters']) or not source:
             raise ValueError("Новый персонаж не нужен принятой роли или связи.")
         stable = identity("character", sorted(candidate_ids), name)
         if stable in snapshot["world_state"]["characters"]:

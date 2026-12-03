@@ -36,7 +36,8 @@ def approved_styles(art):
     return result
 
 
-def sources(repo, db, scope, owner, ids, revision):
+def sources(repo, db, scope, owner, ids, revision, *, selection=False):
+    from backend.runtime_v3.nature import automatic_portrait
     if scope == 'workspace':
         row, _, draft = drafts.load(repo,db,owner,ids[0],revision,editable=True)
         runtime = drafts.portrait_state(draft)
@@ -64,9 +65,12 @@ def sources(repo, db, scope, owner, ids, revision):
     for cid in ids:
         if cid not in cards or not saves.procedural_access(runtime,cid):
             raise ValueError('Портрет недоступен.')
+        actor = runtime['characters'][cid]
+        if not automatic_portrait(actor):
+            if selection: continue
+            raise ValueError('Иллюстрация недоступна.')
         if draft and not drafts.appearance_disclosed(draft,cards[cid]):
             raise ValueError('Внешность персонажа пока закрыта.')
-        actor = runtime['characters'][cid]
         observer = runtime['camera']['controlled_actor_id']
         items = current_items(runtime,cid,observer=observer)
         # The illustration is shared. Private, transient or evidence-bound
@@ -129,7 +133,9 @@ def plan(records,profile,config,version=3):
 def quote(repo,scope,owner,revision,ids,config,key):
     if not 1<=len(ids)<=64 or len(set(ids))!=len(ids): raise ValueError('Выберите от 1 до 64 разных персонажей.')
     with repo.connect() as db:
-        records,refs,profile=sources(repo,db,scope,owner,ids,revision)
+        records,refs,profile=sources(repo,db,scope,owner,ids,revision,selection=True)
+    ids = list(records)
+    if not ids: raise ValueError('В выборе нет доступных для иллюстрации персонажей.')
     prepared=token_budget.prepare(config,'portrait_proposal',api_key=key)
     version=4 if any(r['art_style'] in ILLUSTRATION['art_styles'] for r in refs.values()) else 3
     batches=plan(records,profile,prepared,version)

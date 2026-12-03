@@ -116,6 +116,8 @@ class RelevanceResolver:
         state = snapshot['world_state']
         camera = state['camera']
         cards = {c['id']: dict(c,name=state['characters'].get(c['id'],{}).get('display_name') or c['name']) for c in snapshot['character_cards']}
+        from backend.runtime_v3.nature import project_card
+        cards = {cid:project_card(state,c,camera.get('pov_actor_id') or camera['controlled_actor_id']) for cid,c in cards.items()}
         names = {cid: actor_aliases(c) for cid, c in cards.items()}
         scope = ContextScope(camera['controlled_actor_id'],pov_actor_id=camera.get('pov_actor_id') or camera['controlled_actor_id'])
         scope.present_actor_ids = set(camera['present_character_ids'])

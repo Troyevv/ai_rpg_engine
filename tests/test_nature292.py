@@ -1,0 +1,228 @@
+"""Mixed worlds exercise the production Extraction/11 schema, persistence and portrait API."""
+from copy import deepcopy
+from fractions import Fraction
+import json
+from unittest.mock import patch
+
+import pytest
+
+from backend.runtime_v3.kinship import visible_name
+from backend.runtime_v3.life import capabilities
+from backend.runtime_v3.models import assert_world_state_v3_invariants
+from backend.runtime_v3.player_actions import resolver_options
+from backend.runtime_v3.resolver import StateResolver
+from backend.runtime_v3.space_time import advance, projected_minute
+from test_api import api, REMOTE
+from test_life_social import state, snapshot
+from test_workshop_portraits import create, fixture
+
+
+def turn(world, payload, text='Смотрю.', prose='В комнате стало тихо.'):
+    return StateResolver(world, prose, text, turn_id=world['meta']['turn_id']+1,
+        **resolver_options(world,text,contract_version=11)).resolve(payload)
+
+
+def nature(**fields):
+    return dict(kind='nonhuman', development='inapplicable', source='Замысел автора', **fields)
+
+
+def test_unknown_ability_and_unregistered_phenomenon_survive_extraction():
+    world = state()
+    result = turn(world, dict(
+        life_changes=[dict(id='b', nature=nature(abilities={'эхо': dict(
+            description='Отбрасывает вчерашний звук', source='Первое проявление')}))],
+        scene_steps=[dict(kind='occurrence',actor_ids=['b'],text='У колокола появилась вторая тень.')]))
+    assert 'эхо' in result.state['characters']['b']['nature']['abilities']
+    assert any('вторая тень' in row['text'] for row in result.history['events'])
+    assert result.state['knowledge'] == world['knowledge']
+    assert world['characters']['b'].get('nature') is None
+
+
+def test_manifestation_and_unregistered_space_do_not_change_agency_or_location():
+    world = state()
+    for visibility, part in [('invisible',''),('partial','улыбка'),('visible','')]:
+        payload = dict(life_changes=[dict(id='a',manifestation=dict(visibility=visibility,visible_part=part),
+            player_evidence='Меняю облик.')])
+        if visibility=='invisible':
+            payload['scene'] = dict(ending=dict(location_id='home',present_ids=['b']))
+        r = turn(world,payload,'Меняю облик.')
+        world = r.state
+        assert world['characters']['a']['manifestation']['visibility'] == visibility
+        assert world['characters']['a']['location_id'] == 'home'
+        assert not r.history['movements'] and world['camera']['controlled_actor_id']=='a'
+        assert 'a' in world['camera']['present_character_ids']
+    r = turn(world,dict(locations=[dict(id='void', name='Разрыв', space={'rate':'1/3'})],
+        scene_steps=[dict(kind='movement',actor_ids=['b'],endpoint='void',text='Кот переместился в разрыв.')]))
+    assert r.state['characters']['b']['location_id']=='void'
+    assert [(m['from_location_id'],m['to_location_id']) for m in r.history['movements']]==[('home','void')]
+
+
+def test_global_pause_and_fractional_local_clocks_are_branch_owned():
+    world = state()
+    world['locations']['home']['space'] = {'rate':'1/3'}
+    world['characters']['a']['nature'] = nature(personal_rate='2', acts_in_stopped_time=True)
+    first = turn(world,dict(scene=dict(elapsed_minutes=3),clock_changes=[dict(stopped=True)]))
+    assert first.state['meta']['world_time']==3
+    assert projected_minute(first.state,'actors','a')==6
+    assert projected_minute(first.state,'actors','b')==1
+    frozen = json.loads(json.dumps(first.state))
+    second = turn(frozen,dict(scene=dict(elapsed_minutes=0),clock_changes=[dict(stopped=False)]))
+    assert second.state['meta']['world_time']==3
+    assert frozen['meta']['clocks']['stopped']
+    assert second.state['meta']['turn_id']>first.state['meta']['turn_id']
+    split = deepcopy(second.state)
+    for i in range(3):
+        advance(split,split['meta']['world_time']+1)
+        split = assert_world_state_v3_invariants(json.loads(json.dumps(split)))
+    advance(second.state,6)
+    assert split['meta']['clocks']==second.state['meta']['clocks']
+    split['characters']['b']['location_id']=None
+    advance(split,7)
+    assert projected_minute(split,'actors','b')==3
+    assert projected_minute(split,'spaces','home')==Fraction(7,3)
+
+
+def test_robot_creation_date_and_independent_conditions():
+    world = state()
+    world['meta']['calendar']=dict(start_minute=0,start_date='2030-04-01',start_weekday=0)
+    robot=world['characters']['b']
+    robot.update(nature=nature(created_date='2030-01-01',independent=True),
+                 capabilities={'can_speak':False},developmental_stage='unknown')
+    world['characters']['c']['birth_date']='2030-01-01'
+    from backend.runtime_v3.calendar import update_developmental_stages
+    update_developmental_stages(world,[])
+    assert robot['developmental_stage']=='unknown' and world['characters']['c']['developmental_stage']=='infant'
+    caps=capabilities(world,'b')
+    assert caps['independent_remote'] and caps['can_act'] and not caps['adult_eligible'] and not caps['can_speak']
+    def condition(key, **kwargs):
+        return dict(id=key, actor_id='b', description=key, **kwargs)
+    off=turn(world,dict(condition_changes=[condition('power',effects={'conscious':False}),condition('wheel',effects={'can_move':False})])).state
+    on=turn(off,dict(condition_changes=[condition('power',status='resolved')])).state
+    assert not capabilities(off,'b')['can_act'] and capabilities(on,'b')['can_act']
+    assert not capabilities(on,'b')['can_move'] and on['characters']['b']['life_status']=='alive'
+
+
+def test_pov_names_and_secret_profile_are_filtered_before_serialization():
+    from backend.runtime_v3.nature import project_card, projected_actor
+    from backend.runtime_v3.selectors import ui_view
+    world=state()
+    world['facts']['secret']=dict(id='secret',text='Истинная природа Элиарии',visibility='secret',character_ids=['b'])
+    world['characters']['b'].update(display_name='Элиария',true_name_fact_id='secret',
+        public_identities={'earth':dict(display_name='Алиса Морозова',legend='Архивист')},
+        nature=nature(species='Нимфа',fact_id='secret'))
+    world=assert_world_state_v3_invariants(world)
+    card=dict(id='b',name='Элиария',aliases=['Элиария'],fields={'Биография':'тайна'})
+    assert visible_name(world,'b','a','?')=='Алиса Морозова'
+    assert project_card(world,card,'a')['fields']=={'Биография':'Архивист'}
+    assert 'nature' not in projected_actor(world,world['characters']['b'],'a')
+    public=ui_view(snapshot(world))
+    assert 'Элиария' not in json.dumps(public,ensure_ascii=False)
+    world['knowledge']['c:secret']=dict(actor_id='c',fact_id='secret',status='known')
+    assert 'Элиария' in projected_actor(world,world['characters']['b'],'c')['known_names']
+    assert 'known_names' not in projected_actor(world,world['characters']['b'],'a')
+
+
+@pytest.mark.parametrize('scope',['workspace','save'])
+def test_nonhuman_portrait_api_and_mixed_quote(api,scope):
+    client,app=api
+    draft=fixture()
+    robot,human=[row['id'] for row in draft['characters'][:2]]
+    draft['world']['characters'][robot]['nature']=nature()
+    draft['characters'][0]['portrait_traits']={'form':'human','hair':'braid'}
+    url,d=create(client,draft)
+    owner=url.split('/')[3]
+    if scope=='save':
+        reply=client.post(url+'/confirm',json=dict(revision=d['revision'],version_id=d['version_id'],accept_warnings=True))
+        assert reply.status_code==200,reply.text
+        owner=reply.json()['save']
+        url=f'/api/saves/{owner}'
+        assert app.state.repository.get_snapshot(owner)['world_state']['characters'][robot]['nature']['kind']=='nonhuman'
+    path=url+f'/characters/{robot}/portraits'
+    data=client.get(path+'?author=true').json()
+    assert not data.get('descriptor') and not data.get('procedural_portrait')
+    other=client.get(url+f'/characters/{human}/portraits?author=true').json()['descriptor']
+    assert client.put(path+'/procedural',json=dict(revision=data['revision'],descriptor=other)).status_code==409
+    base=f'/api/portrait-proposals/{scope}/{owner}'
+    body=dict(revision=data['revision'],config=dict(REMOTE,thinking='low'))
+    with patch('llm.chat_stream') as provider:
+        assert client.post(base,json=dict(body,ids=[robot])).status_code==409
+        provider.assert_not_called()
+        ticket=client.post(base,json=dict(body,ids=[robot,human]))
+        assert ticket.status_code==200,ticket.text
+        assert ticket.json()['ids']==[human] and ticket.json()['count']==1
+
+
+def test_creation_by_player_and_continuing_identity_are_distinct():
+    world = state()
+    text = 'Создаю ангела.'
+    new = dict(id='angel', name='Хранитель', fields={'Роль':'Хранитель'},
+               character=dict(nature=nature(creator_id='a', created_date='2030-01-01')),
+               decision_actor_id='a', player_evidence=text)
+    world['meta']['calendar']=dict(start_minute=0,start_weekday=0,start_date='2030-01-01')
+    accepted = turn(world, dict(promotions=[new]), text)
+    assert accepted.state['characters']['angel']['nature']['creator_id'] == 'a'
+    assert accepted.state['characters']['angel']['procedural_portrait'] is None
+    assert not accepted.state['pregnancies'] and not accepted.state['objective_relations']
+    assert any(x['kind']=='npc_identity_created' for x in accepted.history['state_changes'])
+    unchosen = turn(world, dict(promotions=[new]), 'Осматриваюсь.')
+    assert 'angel' not in unchosen.state['characters']
+    origin = dict(id='echo', name='Эхо', fields={}, character=dict(nature=nature(origin_actor_id='b')))
+    soul = turn(world,dict(promotions=[origin],life_changes=[dict(id='b',
+        forms={'soul':dict(name='Душа')},manifestation=dict(form_id='soul'))]))
+    assert soul.state['characters']['b']['manifestation']['form_id'] == 'soul'
+    assert soul.state['characters']['echo']['nature']['origin_actor_id']=='b'
+
+
+def test_local_pregnancy_deadline_through_pause_move_and_lta():
+    from test_reproduction import conceive, state as family, snap
+    from backend.runtime_v3.long_term import advance_clock
+    from backend.runtime_v3.models import WorldHistoryV3
+    from backend.runtime_v3.space_time import pregnancy_deadline
+    world=conceive(family()).state
+    pid, process=next(iter(world['pregnancies'].items()))
+    world['locations']['home']['space']=dict(rate='0')
+    assert pregnancy_deadline(world,process) is None
+    advance_clock(snap(world), 2000, WorldHistoryV3().to_dict())
+    assert process['status']=='active' and projected_minute(world,'actors','a')==0
+    world['locations']['home']['space']['rate']='3/2'
+    assert pregnancy_deadline(world,process)==2960
+    history=WorldHistoryV3().to_dict()
+    advance_clock(snap(world),3000,history)
+    assert process['status']=='due' and process['due_minute']==2960
+    assert [x['minute'] for x in history['state_changes'] if x['entity']==pid]==[2960]
+    world['characters']['a']['location_id']=None
+    advance_clock(snap(world),3010,history)
+    assert projected_minute(world,'actors','a')==1510
+    assert len([x for x in history['state_changes'] if x['entity']==pid])==1
+
+
+from test_published_narrative263 import game
+
+
+@pytest.mark.extraction_current
+def test_zero_elapsed_changes_survive_restart_regeneration_and_rollback(game):
+    from test_published_narrative263 import play
+    from backend.repositories.preparation import Repository
+    repo,sid=game
+    before=repo.get_snapshot(sid)['world_state']
+    payload=dict(clock_changes=[dict(stopped=True)],
+                 scene_steps=[dict(kind='occurrence', text='Свет запомнил свой цвет.')])
+    first=play(repo,sid,'Свет запомнил свой цвет, и время застыло.',json.dumps(payload))
+    assert first['status']=='saved',first['error']
+    frozen=repo.get_snapshot(sid)['world_state']
+    assert frozen['meta']['clocks']['stopped']
+    original=repo.list_turns(sid)[-1]
+    sibling=play(repo,sid,'Свет остался прежним.','{}',kind='regenerate',target_turn_id=original['id'])
+    assert sibling['status']=='saved'
+    assert not (repo.get_snapshot(sid)['world_state']['meta'].get('clocks') or {}).get('stopped')
+    repo.select_variant(sid,original['id'],original['active_variant_id'],repo.get_save(sid)['revision'],True)
+    fresh=Repository(repo.path)
+    assert fresh.get_snapshot(sid)['world_state']==frozen
+    for prose in ['На стекле проступил узор.', 'Узор засиял.']:
+        assert play(fresh,sid,prose,json.dumps(dict(scene=dict(elapsed_minutes=0))))['status']=='saved'
+    last=fresh.get_snapshot(sid)['world_state']
+    assert last['meta']['world_time']==frozen['meta']['world_time']
+    assert last['meta']['turn_id']==frozen['meta']['turn_id']+2
+    for _ in range(3):
+        fresh.rollback_last(sid)
+    assert fresh.get_snapshot(sid)['world_state']==before

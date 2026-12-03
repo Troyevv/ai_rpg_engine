@@ -204,11 +204,12 @@ def planning_context(snapshot, options):
             knowledge = [r for r in knowledge if state["knowledge"][r["id"]]["fact_id"] not in private_texts
                          and (not state["facts"][state["knowledge"][r["id"]]["fact_id"]].get("origin_remote_event_id")
                               or state["facts"][state["knowledge"][r["id"]]["fact_id"]]["origin_remote_event_id"] in source_ids)]
+        from backend.runtime_v3.kinship import visible_name
         data.append(
             dict(
                 **(dict(vacancies=[v for _,v in applications][-3:], recent_dialogue=dialogue[-8:]) if applications else {}),
                 id=cid,
-                name=c["display_name"] or cards.get(cid, {}).get("name", cid),
+                name=visible_name(state,cid,state["camera"]["controlled_actor_id"],cards.get(cid, {}).get("name", cid)),
                 situation=voice["situation"],
                 intentions=[
                     r["text"][:300] for r in c["intentions"] if r["status"] == "active"

@@ -59,6 +59,9 @@ def ui_view(snapshot, history=None):
     from backend.runtime_v3.portraits import projection as portrait_projection
     cards=[dict(appearance_card(c,state,camera['controlled_actor_id']),**portrait_projection(state,c['id'])) for c in cards]
     from backend.runtime_v3.kinship import visible_name
+    from backend.runtime_v3.nature import project_card as identity_card, projected_actor
+    from backend.runtime_v3.space_time import experienced_age
+    cards = [identity_card(state, c, camera['controlled_actor_id']) for c in cards]
     for card in cards:
         card['name'] = visible_name(state,card['id'],camera['controlled_actor_id'],card['name'])
     from backend.runtime_v3.appearance import visible as visible_appearance
@@ -105,8 +108,9 @@ def ui_view(snapshot, history=None):
             world['relationships'][key]['change']=dict(direction='mixed' if any(v>0 for v in differences) and any(v<0 for v in differences) else 'up' if value>0 else 'down',reason=after.get('context',''))
     from backend.runtime_v3.remote import authored_record_visible
     for cid,c in state['characters'].items():
+        c = projected_actor(state, c, camera['controlled_actor_id'])
         c = dict(c, **{f:[r for r in c[f] if authored_record_visible(state,r,camera['controlled_actor_id'])] for f in ('goals','intentions','obligations')})
-        world['characters'][cid]=dict(c,age=age_on(c.get('birth_date'),current_time(state)['date'],profile_of(state)),goals=active_texts(c['goals']),intentions=active_texts(c['intentions']),obligations=active_texts(c['obligations']),lifecycle={k:c[k] for k in ('goals','intentions','obligations')},location=place(c['location_id']) if c['location_id'] else None,
+        world['characters'][cid]=dict(c,age=experienced_age(state,c),goals=active_texts(c['goals']),intentions=active_texts(c['intentions']),obligations=active_texts(c['obligations']),lifecycle={k:c[k] for k in ('goals','intentions','obligations')},location=place(c['location_id']) if c['location_id'] else None,
             scene_id=sid if cid in camera['present_character_ids'] else 'view:'+c['location_id'] if c['location_id'] else None,
             minute=now,last_event_id=None,short_goal='\n'.join(active_texts(c['goals'])))
     from backend.runtime_v3.remote_models import HISTORICAL_CHANNELS
@@ -152,7 +156,7 @@ def ui_view(snapshot, history=None):
             scene_meta=t.get('scene_meta',dict(time=label(t.get('world_time',now)),location=place(t.get('camera',{}).get('location_id')),present_ids=t.get('camera',{}).get('present_character_ids',[]))))
     for card in cards:
         c=state['characters'][card['id']]
-        age = age_on(c.get('birth_date'),current_time(state)['date'],profile_of(state))
+        age = experienced_age(state,c)
         if age is not None: card['fields']['Возраст'] = str(age)
         card['fields'].update({'Сейчас':c['situation'],'Чего хочет':'\n'.join(active_texts(c['goals'])),'Намерения':'\n'.join(world['characters'][card['id']]['intentions'])})
     from backend.runtime_v3.weather import weather_at
@@ -171,6 +175,13 @@ def ui_view(snapshot, history=None):
         plans=[dict(t,text=t['state'] or t['description'],status='done' if t['status']=='resolved' else 'open') for t in state['threads'].values()],
         events=[dict(e,text=e['text'],character_ids=e['participants'],turn=e['source_sequence']) for e in world['events'].values() if e['player_observed']],
         locations=[dict(l,text=l['description'] or l['name']) for l in locations.values()])
+    from backend.runtime_v3.space_time import space_of, projected_minute
+    space = space_of(state, camera['location_id'])
+    if space:
+        result['world_clock']['local'] = dict(name=locations[space]['name'],
+            **current_time(state,int(projected_minute(state,'spaces',space))))
+    if (state['meta'].get('clocks') or {}).get('stopped'):
+        result['world_clock']['stopped'] = True
     # Disposable labels let all historical UI surfaces share the same arithmetic.
     minutes = {now}
     for rows in (world['events'].values(), world['scene_records'].values()):
@@ -231,7 +242,8 @@ def ui_view(snapshot, history=None):
             actor['display_name']=names.get(actor['id'])
         for key in ('birth_provenance','birth_date_provenance','biological_sex','identity_components','reproductive_capability'):
             actor.pop(key,None)
-    protected=private_fact_ids(state)
+    from backend.runtime_v3.nature import identity_facts
+    protected=private_fact_ids(state) | identity_facts(state)
     # The dossier's condition gate must also apply to its existing Knowledge
     # subview, otherwise a hidden condition resurfaces through fact text/counts.
     # This deliberately does not change the public family directory.

@@ -36,8 +36,10 @@ def setting(snapshot):
 
 def social_names(snapshot):
     cards = {c["id"]: c["name"] for c in snapshot.get("character_cards", [])}
+    from backend.runtime_v3.kinship import visible_name
+    state = snapshot["world_state"]
     return {
-        cid: actor.get("display_name") or cards.get(cid) or cid
+        cid: visible_name(state,cid,state["camera"]["controlled_actor_id"],cards.get(cid) or cid)
         for cid, actor in snapshot["world_state"]["characters"].items()
     }
 
@@ -75,7 +77,8 @@ def network_profile(snapshot, cid, audience):
             )
         if value:
             voice[field] = value[:180]
-    age = age_on(actor.get("birth_date"), current_time(state)["date"], profile_of(state))
+    from backend.runtime_v3.space_time import experienced_age
+    age = experienced_age(state, actor)
     return dict(
         age=age if age is not None else exact_age(card),
         voice=voice,

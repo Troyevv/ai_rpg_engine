@@ -273,6 +273,9 @@ def pregnancy_boundaries(state):
         mother = pregnancy['gestational_actor_id']
         if pregnancy['status'] == 'born' or state['characters'][mother]['life_status'] == 'dead':
             continue
+        from backend.runtime_v3.space_time import pregnancy_deadline
+        due = pregnancy_deadline(state,pregnancy)
+        if due is None: continue
         yield dict(id=pregnancy['id'], type='pregnancy_due', boundary_kind='pregnancy_due',
                    character_ids=sorted({mother, *pregnancy['parent_ids']}),
-                   due_minute=pregnancy['due_minute'])
+                   due_minute=due)

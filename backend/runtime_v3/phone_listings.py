@@ -592,8 +592,9 @@ def perceive_question(state, actor, q):
         raise ValueError("Вопрос недоступен.")
     fid = identity("question_statement", q["id"])
     # The receipt records the text the recipient saw, including only disclosed authorship.
+    from backend.runtime_v3.kinship import visible_name
     sender = (
-        "Аноним" if q["anonymous"] else state["characters"][q["sender"]].get("display_name") or q["sender"]
+        "Аноним" if q["anonymous"] else visible_name(state,q["sender"],actor,q["sender"])
     )
     state["facts"].setdefault(
         fid,

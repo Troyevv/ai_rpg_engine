@@ -126,7 +126,8 @@ def visible_views(snapshot, turns, kind):
 
 
 def canonical_slice(state, scope, extraction=False, query=""):
-    current = dict(meta={k:v for k,v in state['meta'].items() if k not in ('visual_field_facts','narrative_detail','genre','weather','calendar','current_protagonist_id','protagonist_required','protagonist_periods','narrative_pacing','narrative_risk','outcome_preference','pacing_recent','communication','interaction_focus')},
+    from backend.runtime_v3.space_time import experienced_age, space_of, projected_minute
+    current = dict(meta={k:v for k,v in state['meta'].items() if k not in ('clocks','visual_field_facts','narrative_detail','genre','weather','calendar','current_protagonist_id','protagonist_required','protagonist_periods','narrative_pacing','narrative_risk','outcome_preference','pacing_recent','communication','interaction_focus')},
         weather=weather_at(state),
         current_time=current_time(state), calendar_context=nearby_calendar(state, scope.relevant_actor_ids), camera=deepcopy(state['camera']),
         locations={lid: deepcopy(state['locations'][lid]) for lid in scope.location_ids},
@@ -136,6 +137,11 @@ def canonical_slice(state, scope, extraction=False, query=""):
         relationships=[state['relationships'][key] for key in scope.relationship_pairs],
         threads=[state['threads'][tid] for tid in scope.thread_ids],
         scheduled_events=[commitment_view(state,state['scheduled_events'][eid]) for eid in scope.scheduled_event_ids])
+    space = space_of(state, state['camera'].get('location_id'))
+    if space:
+        current['local_time'] = dict(space_id=space, **current_time(state, int(projected_minute(state,'spaces',space))))
+    if (state['meta'].get('clocks') or {}).get('stopped'):
+        current['global_time_stopped'] = True
     for field in ('subject_id','pov_actor_id'):
         if current['camera'].get(field) in (None,scope.controlled_actor_id): current['camera'].pop(field,None)
     from backend.runtime_v3.pacing import NarrativeDeathPolicy
@@ -154,7 +160,7 @@ def canonical_slice(state, scope, extraction=False, query=""):
         from backend.runtime_v3.appearance import context_profile as appearance_context
         character['appearance']=appearance_context(state,character['id'],observer=scope.pov_actor_id or scope.controlled_actor_id,omniscient=extraction,known_actor_ids=scope.relevant_actor_ids)
         if character['appearance'] is None: character.pop('appearance')
-        character['age'] = age_on(character.get('birth_date'), character.get('death_date') if character.get('life_status')=='dead' else current['current_time']['date'], profile_of(state))
+        character['age'] = age_on(character.get('birth_date'),character.get('death_date'),profile_of(state)) if character.get('life_status')=='dead' else experienced_age(state,character)
         from backend.runtime_v3.personality import context_profile
         profile = context_profile(character, evaluation=extraction)
         character.pop('personality', None)
@@ -294,7 +300,8 @@ def canonical_slice(state, scope, extraction=False, query=""):
         current['camera']['observed_character_ids']=[cid for cid in current['camera'].get('observed_character_ids',[]) if cid not in hidden_births]
 
         from backend.runtime_v3.possessions import private_fact_ids as possession_facts
-        protected = private_fact_ids(state) | possession_facts(state)
+        from backend.runtime_v3.nature import identity_facts
+        protected = private_fact_ids(state) | possession_facts(state) | identity_facts(state)
         allowed = {k['fact_id'] for k in state['knowledge'].values()
             if k['actor_id']==(scope.pov_actor_id or scope.controlled_actor_id) and k['status']=='known'}
         current['scheduled_events'] = [e for e in current['scheduled_events'] if e['id'] not in state.get('pregnancies',{}) or state['pregnancies'][e['id']]['fact_id'] in allowed]
@@ -302,6 +309,9 @@ def canonical_slice(state, scope, extraction=False, query=""):
             if k['actor_id']==(scope.pov_actor_id or scope.controlled_actor_id) and k['status']!='unknown'} & possession_facts(state)
         current['facts'] = {k:v for k,v in current['facts'].items() if k not in protected or k in allowed | possession_beliefs}
         current['knowledge'] = [k for k in current['knowledge'] if k['fact_id'] in current['facts']]
+    if not extraction:
+        from backend.runtime_v3.nature import projected_actor
+        current['characters'] = {cid:projected_actor(state,row,scope.pov_actor_id or scope.controlled_actor_id) for cid,row in current['characters'].items()}
     for actor in current['characters'].values():
         actor.pop('birth_date_provenance',None)
         if not extraction and state['characters'][actor['id']].get('name_history') and not is_game_birth(state,actor['id']):
@@ -367,6 +377,8 @@ class NarrativeContextBuilder:
             state=snapshot['world_state']; observer=state['camera'].get('pov_actor_id') or state['camera']['controlled_actor_id']
             snapshot['character_cards']=[c for c in snapshot['character_cards'] if known_birth(state,c['id'],observer)]
             from backend.runtime_v3.kinship import visible_name
+            from backend.runtime_v3.nature import project_card as identity_card
+            snapshot['character_cards'] = [identity_card(state,c,observer) for c in snapshot['character_cards']]
             for card in snapshot['character_cards']:
                 card['name']=visible_name(state,card['id'],observer,card['name'])
         from backend.runtime_v3.director import plan
@@ -412,7 +424,8 @@ class NarrativeContextBuilder:
             if mode in (FULL_PRESENT, FULL_OBSERVED, FULL_REMOTE):
                 card = deepcopy(card)
                 actor = state['characters'][card['id']]
-                age = age_on(actor.get('birth_date'),current_time(state)['date'],profile_of(state))
+                from backend.runtime_v3.space_time import experienced_age
+                age = experienced_age(state,actor)
                 if age is not None: card['fields']['Возраст'] = str(age)
                 # These fields are supplied once by the bounded canonical slice.
                 for field in ('Чего хочет','Намерения','Обязательства','Ценности','Приоритеты'):

@@ -43,7 +43,9 @@ def normalize(original):
     now, meta = current_time(state), scene_metadata(state)
     world = {'version': 2, **{k: {} for k in KINDS}}
     state.update(world=world, protagonist_id=main, controlled_actor_id=actor)
-    names = {c['name']: c['id'] for c in state['characters']}
+    names = {}
+    for card in state['characters']:
+        names.setdefault(card['name'], []).append(card['id'])
     for c in state['characters']:
         world['characters'][c['id']] = dict(id=c['id'], location=None, situation=c['fields'].get('Сейчас',''),
             short_goal=c['fields'].get('Чего хочет',''), goals=[c['fields']['Чего хочет']] if c['fields'].get('Чего хочет') else [], intentions=[], emotion='', obligations=[],
@@ -68,7 +70,10 @@ def normalize(original):
             if cid in world['characters']:
                 world['knowledge'][cid+':'+fid] = dict(actor_id=cid, fact_id=fid, status='known', source_event_id=None, legacy=True)
     for i, r in enumerate(state.get('relationships',[])):
-        target = r.get('target_id') or names.get(r.get('target_name'))
+        candidates = names.get(r.get('target_name'), [])
+        if not r.get('target_id') and len(candidates)>1:
+            raise ValueError('Неоднозначная ссылка отношения. Укажите target_id.')
+        target = r.get('target_id') or next(iter(candidates), None)
         if target:
             rid = r['source_id']+':'+target
             world['relationships'][rid] = dict(source_id=r['source_id'], target_id=target, context=r['text'], dimensions={})

@@ -8,7 +8,7 @@ import json
 import uuid
 from copy import deepcopy
 from backend.runtime_v3.models import PortraitReference, WorldHistoryV3
-from backend.runtime_v3.portraits import authorized, life_period
+from backend.runtime_v3.portraits import authorized, life_period, visible_image
 
 
 def initialize(db):
@@ -45,14 +45,14 @@ def listing(repo,sid,cid):
         state=snapshot['world_state']
         from backend.services.draft_portraits import editor_metadata
         metadata=editor_metadata(state,cid,row['world_id']) if procedural_access(state,cid) else {}
-        return dict(revision=row['revision'],portraits=[p for p in snapshot['world_state']['characters'][cid]['portraits'] if not p['deleted']],
+        return dict(revision=row['revision'],portraits=[p for p in snapshot['world_state']['characters'][cid]['portraits'] if not p['deleted'] and visible_image(state,cid,p)],
                     **projection(state,cid), **metadata)
 
 
 def asset(repo,sid,cid,aid):
     with repo.connect() as db:
         row,snapshot=load(db,sid,cid)
-        if not any(p['asset_id']==aid and not p['deleted'] for p in snapshot['world_state']['characters'][cid]['portraits']):
+        if not any(p['asset_id']==aid and not p['deleted'] and visible_image(snapshot['world_state'],cid,p) for p in snapshot['world_state']['characters'][cid]['portraits']):
             raise ValueError('Портрет недоступен.')
         return world_asset(db, row['world_id'], aid)
 
@@ -72,7 +72,7 @@ def edit(repo,sid,cid,revision,*,image=None,portrait_id=None,changes=None,remove
     from backend.runtime_v3.repository import append_history
     from backend.repositories.living_world import project
     changes=changes or {}
-    if set(changes)-{'crop','label','stage','min_age','max_age','make_current'}: raise ValueError('Неизвестное поле портрета.')
+    if set(changes)-{'crop','label','stage','min_age','max_age','make_current','form_id'}: raise ValueError('Неизвестное поле портрета.')
     with repo.connect() as db:
         db.execute('BEGIN IMMEDIATE');repo._assert_idle(db,sid)
         row,snapshot=load(db,sid,cid)
@@ -104,17 +104,22 @@ def edit(repo,sid,cid,revision,*,image=None,portrait_id=None,changes=None,remove
     return listing(repo,sid,cid)
 
 
-def mutate(actor,state,cid,*,image=None,asset_id=None,portrait_id=None,changes=None,remove=False):
+def mutate(actor,state,cid,*,author=False,image=None,asset_id=None,portrait_id=None,changes=None,remove=False):
     """Shared save/draft metadata operation. The caller owns transaction and bytes."""
     changes=changes or {}
     actor.setdefault('portraits',[])
     existing=next((p for p in actor['portraits'] if p['id']==portrait_id and not p['deleted']),None)
+    if not author and existing and not visible_image(state,cid,existing):
+        raise ValueError('Портрет недоступен.')
     if portrait_id is not None and existing is None: raise ValueError('Портрет недоступен.')
+    if changes.get('form_id') and changes['form_id'] not in actor.get('forms', {}): raise ValueError('Неизвестный облик.')
+    if not author and changes.get('form_id') and not visible_image(state,cid,changes):
+        raise ValueError('Портрет недоступен.')
     if image is not None:
         if len(actor['portraits'])>=128: raise ValueError('Достигнут лимит 128 портретов персонажа.')
         _,w,h=image
         _,stage=life_period(state,cid)
-        p=PortraitReference(id=uuid.uuid4().hex,asset_id=asset_id,width=w,height=h,stage=stage,
+        p=PortraitReference(id=uuid.uuid4().hex,asset_id=asset_id,width=w,height=h,stage=stage,form_id=(actor.get('manifestation') or {}).get('form_id'),
             order=max((p['order'] for p in actor['portraits']),default=0)+1).model_dump()
         if existing: p.update({k:deepcopy(existing[k]) for k in ('stage','min_age','max_age','label')})
         actor['portraits'].append(p)

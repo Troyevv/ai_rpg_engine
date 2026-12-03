@@ -109,8 +109,9 @@ def public_context(snapshot, history):
         if isinstance(campaign.get(key), str):
             world["world"][key] = campaign[key][:900]
     # Surface labels only. Never include location descriptions, sheets, private correspondence or intentions.
+    from backend.runtime_v3.kinship import visible_name
     people = {
-        cid: c.get("display_name") or cid
+        cid: visible_name(state,cid,None,cid)
         for cid, c in state["characters"].items()
         if not is_game_birth(state, cid)
     }

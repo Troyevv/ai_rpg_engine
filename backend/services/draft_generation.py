@@ -27,17 +27,17 @@ def messages_for(repo,job,config):
         instructions+='\nНастройки мира (явные поля календаря/начала приоритетны над идеей; остальные не переопределяют факты идеи): '+json.dumps(settings.model_dump(exclude_none=True,exclude={'narrative_detail','portrait_style'}),ensure_ascii=False)
         if settings.communication is not None:instructions+='\nТехнологии связи communication заданы явно: не меняй каналы, доставку и дату по жанру или эпохе. author_note — антураж, не разрешение включить канал.'
         instructions+='\nЦелевой состав NPC: '+json.dumps(settings.cast_targets([]),ensure_ascii=False)
-        instructions+='\nЧисла NPC — ориентир, не квота. Именованные NPC входят в состав. Выразительность меняет подачу, а не характер. Темп и риск не создают предысторию.'
-        instructions+='\nНе выводи пустые технические defaults (dependencies, review_required, reviewed_signature) и производные поля, когда схема позволяет их опустить. Непустые метаданные Motivation, факты, биографии и тайны сохраняй полностью.'
-        instructions+='\nРазработай пригодный для немедленной игры мир. Недостающие детали концепции дополни самостоятельно; исходная идея не является исчерпывающей спецификацией.'
+        instructions+='\nЧисло NPC приблизительно и включает именованных. Выразительность меняет подачу. Темп и риск не задают прошлое.'
+        instructions+='\nПропускай необязательные пустые defaults и производные поля. Сохрани метаданные Motivation, факты, биографии и тайны.'
+        instructions+='\nДополни исходную идею до готового к игре мира.'
         from backend.services.draft_initial import prompt_schema, compact_schema, SECRET_AUTHORING_RULES
         from backend.repositories.documents import ROOT, is_builtin_prompt
         name='draft_world_prompt.md'
         selected=config['_prompts'][name]['content']
         author_prompt=(ROOT/name).read_text(encoding='utf-8') if is_builtin_prompt(name,selected) else selected
         system=(author_prompt+'\nФормат ответа задаёт текущая схема ниже.\n'+SECRET_AUTHORING_RULES
-                +'\nВ portrait_traits карточки укажи только изображаемые, открыто видимые признаки из её Внешности, вариантами схемы. Творчески развивай открытую внешность в рамках замысла; сохрани намеренную неизвестность. Выбери campaign.portrait_profile по эпохе. Подбирай фасон, отделку и приметы по возрасту, роли, одежде и условиям мира. Если признак не задан или не поддерживается, пропусти; для нечеловеческого облика form=neutral. Не кодируй секреты, не дописывай Внешность ради портрета.'
-                +'\n\nКаноническая JSON Schema WorldState для ПЕРВОНАЧАЛЬНОЙ генерации (не заполняй саму схему; верни объект по ней):\n'
+                +'\nportrait_traits описывает доступные изображаемые признаки Внешности с учётом роли, возраста и одежды. Пропусти тайны и неизвестные черты. Для nonhuman пропусти portrait_traits при любом облике. Выбери campaign.portrait_profile по эпохе.'
+                +'\n\nКаноническая JSON Schema WorldState:\n'
                 +json.dumps(compact_schema(prompt_schema(initial_portraits=True), dense=True),ensure_ascii=False,separators=(',',':')))
         return [{'role':'system','content':system},
                 {'role':'user','content':instructions}]
@@ -55,9 +55,12 @@ def messages_for(repo,job,config):
     else:system+=' Изменяется только поле '+target['field']+'.'
     if task=='field':
         system+=' Если инструкция касается отдельной детали, измени только её; дословно сохрани остальные сведения выбранного поля. Не сокращай описание и не придумывай несвязанные изменения.'
+    system+=' Учитывай установленную природу и доступный облик. Неговорящему существу сохрани его способ общения. Не подставляй человеческую анатомию, пол или возраст.'
     deps=domain.dependencies(state,target['kind'],target['id'])
     related=[state['world'][d['kind']][d['id']] for d in deps if d['kind'] in state['world'] and d['id'] in state['world'][d['kind']]][:15]
     payload={'campaign':state['campaign'],'entity':item,'related':related,'instruction':config['_draft_input']}
+    if target['kind'] in ('actor','character'):
+        payload['character_profile'] = state['world']['characters'].get(target['id'], {}).get('nature')
     if task=='field':
         field=target['field']
         payload['current_value']=item.get('fields',{}).get(field[7:]) if field.startswith('fields.') else item.get(field)

@@ -50,6 +50,13 @@ def visible_name(state, cid, observer, fallback):
     if is_game_birth(state,cid):
         from backend.runtime_v3.reproduction import birth_name
         return birth_name(state,cid,observer) or 'Без имени'
+    from backend.runtime_v3.nature import identity_for, known
+    if c.get('public_identities'):
+        identity = identity_for(state, cid, observer)
+        if identity:
+            return identity['display_name']
+    if not known(state, cid, observer, c.get('true_name_fact_id')):
+        return 'Незнакомец'
     history = c.get('name_history', [])
     if not history: return c.get('display_name') or fallback
     name = history[0]['previous']
@@ -89,7 +96,7 @@ def genealogy(snapshot, root_id=None, *, depth=3, limit=100):
         c=s['characters'][cid]
         from backend.runtime_v3.portraits import projection
         nodes.append(dict(birth_date=c.get('birth_date'), **projection(s,cid), id=cid,
-            name=c.get('display_name') or cards.get(cid,cid), life_status=c.get('life_status','unknown')))
+            name=visible_name(s,cid,observer,cards.get(cid,cid)), life_status=c.get('life_status','unknown')))
     # Derive from canonical parentage, never from character rumors.
     parents={}
     for r in edges:
@@ -124,4 +131,4 @@ def genealogy(snapshot, root_id=None, *, depth=3, limit=100):
 def genealogy_roots(snapshot):
     s=snapshot['world_state']
     cards={c['id']:c['name'] for c in snapshot.get('character_cards',[])}
-    return [dict(id=cid,name=c.get('display_name') or cards.get(cid,cid)) for cid,c in sorted(s['characters'].items())]
+    return [dict(id=cid,name=visible_name(s,cid,s['camera']['controlled_actor_id'],cards.get(cid,cid))) for cid,c in sorted(s['characters'].items())]

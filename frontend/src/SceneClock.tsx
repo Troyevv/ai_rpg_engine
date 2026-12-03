@@ -72,7 +72,8 @@ export function SceneClock({
   save?: Save | null;
   fallback?: string;
 }) {
-  const time = save?.state.world_clock?.projection;
+  const clock = save?.state.world_clock;
+  const time = clock?.local || clock?.projection;
   const interpretation = save?.turns.at(-1)?.changes?.interpretation;
   const provisional = interpretation === "pending" || interpretation === "partial" || interpretation === "deferred";
   if (!time) return <>{fallback || "Время не указано"}</>;
@@ -88,14 +89,14 @@ export function SceneClock({
     <span className="scene-clock">
       <Icon size={16} aria-label={label} />
       <span>
-        {time.date
+        {clock?.local && clock.local.name + ' · '}{time.date
           ? profileDate(
               time.date,
               (save?.state.world_clock?.calendar as any)?.profile,
               "weekday",
             )
           : `День ${time.day}`}{" "}
-        · {time.time}{provisional && ' · по сохранению'}
+        · {time.time}{clock?.stopped && ' · Время остановлено'}{provisional && ' · по сохранению'}
       </span>
       <WeatherBadge weather={(save?.state.scene_meta as any)?.weather} />
     </span>

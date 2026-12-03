@@ -211,7 +211,9 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
         raise ValueError("Для делегирования выбери персонажа для управления.")
     due = [e for e in temporal_boundaries(s) if e["due_minute"] <= target]
     interruption = None
-    if s["meta"].get("protagonist_required"):
+    if (s['meta'].get('clocks') or {}).get('stopped'):
+        interruption = dict(kind='time_stopped', minute=start)
+    elif s["meta"].get("protagonist_required"):
         interruption = dict(kind="protagonist_required", minute=start)
     else:
         from backend.runtime_v3.remote import active_call, call_incapacitation
@@ -343,7 +345,8 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
     milestone_query = (history or {}).get("_milestone_query")
     scope.development_sources = development_sources(s, scope, milestone_query, history)
     future = deepcopy(s)
-    future["meta"]["world_time"] = actual
+    from backend.runtime_v3.space_time import advance
+    advance(future, actual)
     policy = evaluate(future, scope, long_term=True, event_mode=request.event_mode if visits is not None else None, focus=focus, visits=visits)
     for c in policy["candidates"]:
         if c["selected"] and (c["family"] == "life_opportunity" or visits is not None and c["family"] == "external_disruption"):
@@ -438,7 +441,8 @@ def advance_clock(snapshot, minute, batch, *, age_portraits=False):
     from backend.runtime_v3.portraits import visual_age, advance_portrait_ages
     old_ages = {cid: visual_age(s, cid) for cid, actor in s["characters"].items()
                 if age_portraits and actor.get("procedural_portrait") and actor["life_status"] != "dead"}
-    s["meta"]["world_time"] = minute
+    from backend.runtime_v3.space_time import advance
+    advance(s, minute)
     from backend.runtime_v3.reproduction import advance_due
 
     for p in advance_due(s):
@@ -965,7 +969,8 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                 report['interruption'] = None
             if period_id and partial:
                 report["unresolved"].extend(dict(id=c.id, reason="rejected") for c in group)
-            stop = player_interruption(temporal_boundaries(resolved.state), protected, minute, version)
+            stop = (dict(kind='time_stopped', minute=minute) if (resolved.state['meta'].get('clocks') or {}).get('stopped')
+                    else player_interruption(temporal_boundaries(resolved.state), protected, minute, version))
             if stop and stop["minute"] <= report["actual_target"] and (
                 report["interruption"] is None or stop["minute"] < report["actual_target"]
             ):

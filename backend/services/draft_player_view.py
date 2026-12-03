@@ -81,6 +81,8 @@ def player_view(state):
         return ids<=people
     facts={fid for fid,f in world['facts'].items() if access(f) and visible_people(f)
            and (not(f.get('secret') or f.get('story_secret') or f.get('visibility')=='secret') or fid in known)}
+    from backend.runtime_v3.nature import identity_facts
+    facts -= identity_facts(world) - known
     unknown=[f for fid,f in world['facts'].items() if fid not in facts]
     reserved_people={cid for f in unknown for k in ('character_ids','secret_subject_ids','secret_keeper_ids','secret_biography_ids') for cid in f.get(k,[])}
     reserved_people.update(f['owner_id'] for f in unknown if f.get('owner_id'))
@@ -210,7 +212,10 @@ def player_view(state):
         public_card=dict(pick(card,'id','name','is_player'),fields=fields)
         # An alias can itself be an undiscovered identity in imported dossiers.
         if cid not in reserved_people:public_card.update(pick(card,'aliases'))
-        public['characters'].append(public_card)
+        from backend.runtime_v3.nature import project_card, projected_actor
+        identity_state = dict(world, locations=state['locations'])
+        public['characters'].append(project_card(identity_state,public_card,actor))
+        row.update(projected_actor(identity_state, pick(a,'id','nature','manifestation'),actor))
         app=a.get('appearance') or {}
         features={i:pick(f,'category','kind','text') for i,f in app.get('items',{}).items() if sourced(f) and (not f.get('condition_id') or f['condition_id'] in out['conditions'])}
         if features and readable('Внешность'):row['appearance']={'items':features}

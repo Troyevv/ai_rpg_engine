@@ -82,8 +82,12 @@ def plan_skip(state, request, *, version=1):
     interrupts = sorted((e for e in candidates if clock_barrier(e, version) and interrupts_actor(e)), key=lambda e:(e['due_minute'],e['id']))
     event = interrupts[0] if interrupts else None
     target = max(request.start_minute, event['due_minute']) if event else request.target_minute
+    stopped = bool((state['meta'].get('clocks') or {}).get('stopped'))
+    if stopped:
+        target = request.start_minute
+        event = None
     return dict(requested_target=request.target_minute, actual_target=target, elapsed_minutes=target-request.start_minute,
-                requested_duration=request.target_minute-request.start_minute, interrupted=bool(event),
+                requested_duration=request.target_minute-request.start_minute, interrupted=bool(event) or stopped,
                 interruption_event_id=event['id'] if event else None, source=request.source,
                 background_results=[], background_candidates=len(candidates))
 

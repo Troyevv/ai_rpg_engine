@@ -68,6 +68,9 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
         if cancelled and cancelled.is_set():
             return None
         start = report['actual_target']
+        if (result['world_state']['meta'].get('clocks') or {}).get('stopped'):
+            report['interruption'] = dict(kind='time_stopped', minute=start)
+            break
         end = target if limit == 0 else min(start + span, target)
         if limit:
             end = min([end, *(b['due_minute'] for b in temporal_boundaries(result['world_state'])

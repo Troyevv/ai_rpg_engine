@@ -6,7 +6,7 @@ import json
 from backend.runtime_v3.models import TemporalValue, fatal
 from backend.services.relation_dimensions import RELATION_DIMENSIONS
 
-SECTIONS = ('publications','information_events','chronology_claims','secret_disclosures','group_request_changes','group_response_changes','remote_events','call_lifecycle_changes','physical_projections','scene_transitions','continuity_beats','scene_actions','narrative_developments','consequences','locations','promotions','events','facts','knowledge_gained','character_changes',
+SECTIONS = ('clock_changes','publications','information_events','chronology_claims','secret_disclosures','group_request_changes','group_response_changes','remote_events','call_lifecycle_changes','physical_projections','scene_transitions','continuity_beats','scene_actions','narrative_developments','consequences','locations','promotions','events','facts','knowledge_gained','character_changes',
             'relationship_changes','movements','thread_changes','scheduled_event_changes',
             'life_changes','condition_changes','social_relation_changes',
             'location_changes','organization_changes','residence_changes','role_changes',
@@ -19,7 +19,7 @@ SECTION_BUDGETS = {'births': (24, 'birth_budget'), 'knowledge_gained': (64, 'kno
        ('development_evidence','personality_deltas','value_deltas','appearance_deltas','possession_deltas')}}
 
 
-OPTIONAL_SECTIONS = frozenset(('publications','physical_projections','scene_transitions','continuity_beats','scene_actions','narrative_developments','consequences'))
+OPTIONAL_SECTIONS = frozenset(('clock_changes','publications','physical_projections','scene_transitions','continuity_beats','scene_actions','narrative_developments','consequences'))
 
 @dataclass
 class RawTurnResult:
@@ -450,6 +450,16 @@ def extraction_schema():
             if isinstance(node, list): return [inline_models(v) for v in node]
             return node
         definitions[section] = inline_models(definitions[section])
+    from backend.services.draft_initial import runtime_schema
+    from backend.runtime_v3.models import Character, SpaceRules
+    profile_fields = runtime_schema(Character)['properties']
+    nature = next(v for v in profile_fields['nature']['anyOf'] if v.get('type')=='object')
+    nature.pop('required', None)  # Partial updates inherit established nature/provenance.
+    definitions['life_changes']['properties'].update(nature=nature, nature_transformed={'type':'boolean'},
+        involuntary={'type':'boolean'}, **{key:profile_fields[key] for key in ('forms','public_identities','true_name_fact_id','manifestation')})
+    definitions['clock_changes'] = record(dict(space_id=string, rate=string, stopped={'type':'boolean'},
+        actor_id=string, player_evidence=string, player_assertion={'enum':['explicit_choice']}))
+    definitions['locations']['properties']['space'] = runtime_schema(SpaceRules)
     definitions['life_changes']['properties'].update(
         reproductive_capability={'enum':['can_become_pregnant','can_impregnate','neither','unknown']},
         identity_components={'type':'object','additionalProperties':string})
@@ -478,6 +488,7 @@ def extraction_schema():
     definitions['promotions']['properties']['fields']=obj({key:string for key in CARD_FIELDS},CARD_FIELDS)
     from backend.runtime_v3.npc_identity import initial_schema
     definitions['promotions']['properties']['character'] = initial_schema()
+    definitions['promotions']['properties'].update(decision_actor_id=string, player_evidence=string, player_assertion={'enum':['explicit_choice']})
     definitions['promotions']['required'].append('character')
     from backend.services.player_agency import PLAYER_SOURCE_DESCRIPTION
     for field in ('emotion','goals','intentions','obligations'):
@@ -556,6 +567,14 @@ def prompt_schema(*, social=False, relationship_evidence=True, reproduction=True
         return node
     # Keep properties named "description"; remove only JSON Schema annotations.
     schema = structural(extraction_schema())
+    if spatial_version < 10:
+        schema['properties'].pop('clock_changes',None)
+        for key in ('nature','forms','public_identities','true_name_fact_id','manifestation','involuntary','nature_transformed'):
+            schema['properties']['life_changes']['items']['properties'].pop(key,None)
+            schema['properties']['promotions']['items']['properties']['character']['properties'].pop(key,None)
+        for key in ('decision_actor_id', 'player_evidence', 'player_assertion'):
+            schema['properties']['promotions']['items']['properties'].pop(key, None)
+        schema['properties']['locations']['items']['properties'].pop('space',None)
     if not semantic_slice:
         schema['properties'].pop('information_events')
         schema['properties'].pop('chronology_claims', None)

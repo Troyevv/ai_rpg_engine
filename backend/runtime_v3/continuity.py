@@ -238,8 +238,9 @@ def validate_temporal_boundaries(resolver, elapsed):
             boundaries[eid] = updated
     # Only already-due processes can be discharged during this turn. Keep
     # future boundaries from before, even if Extraction claims a later birth.
+    from backend.runtime_v3.space_time import pregnancy_deadline
     pregnancies = {
-        pid: resolver.state['pregnancies'][pid] if p['due_minute'] <= now else p
+        pid: resolver.state['pregnancies'][pid] if (due := pregnancy_deadline(state,p)) is not None and due <= now else p
         for pid, p in state['pregnancies'].items()
     }
     boundary = compression_limit(dict(state, scheduled_events=boundaries, pregnancies=pregnancies),

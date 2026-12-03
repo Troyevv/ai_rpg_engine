@@ -179,7 +179,8 @@ def fill_birth_dates(state):
     ages={}
     for card in state['characters']:
         m=re.fullmatch(r'(\d{1,4})(?:\s+(?:лет|год|года))?',str(card.get('fields',{}).get('Возраст','')).strip())
-        if m:ages[card['id']]=int(m[1])
+        from backend.runtime_v3.nature import human_development
+        if m and human_development(state['world']['characters'].get(card['id'], {})):ages[card['id']]=int(m[1])
     groups={}
     for cid in actors:groups.setdefault(root(cid),[]).append(cid)
     def options(age):

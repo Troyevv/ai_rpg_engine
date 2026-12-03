@@ -16,6 +16,9 @@ from backend.runtime_v3.smartphone_models import (
 )
 
 
+from backend.runtime_v3.space_time import experienced_age
+
+
 def access(snapshot, app, *, write=False):
     state = snapshot["world_state"]
     actor = state["camera"]["controlled_actor_id"]
@@ -36,8 +39,10 @@ def access(snapshot, app, *, write=False):
         raise ValueError("Персонаж сейчас не может действовать.")
     if app == "dating":
         person = state["characters"][actor]
-        age = age_on(person.get("birth_date"), current_time(state)["date"], profile_of(state))
+        age = experienced_age(state,person)
         stage = person.get("developmental_stage")
+        if person.get("nature") and not capabilities(state,actor)["adult_eligible"]:
+            raise ValueError("Знакомства доступны взрослым персонажам.")
         if age is None and stage in ("unknown", None):
             card = next((c for c in snapshot["character_cards"] if c["id"] == actor), None)
             if card:
@@ -285,7 +290,7 @@ def dating_view(snapshot):
         entry = {k: v for k, v in c.items() if k != "job_id"}
         if c["character_id"]:
             person = state["characters"][c["character_id"]]
-            age = age_on(person.get("birth_date"), current_time(state)["date"], profile_of(state))
+            age = experienced_age(state,person)
             if age is not None:
                 entry["age"] = age
         return entry

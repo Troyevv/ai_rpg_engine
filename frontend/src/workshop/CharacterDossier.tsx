@@ -10,7 +10,7 @@ type Item=Record<string,unknown>;
 const tabs=[['profile','Основное'],['personality','Личность'],['life','Сейчас'],['goals','Цели'],['connections','Связи'],['knowledge','Знания']] as const;
 type Tab=typeof tabs[number][0];
 const cardSection=(key:string):Tab=>['Внешность','Роль','Возраст','Пол'].includes(key)?'profile':['Сейчас','Статус'].includes(key)?'life':['Чего хочет','Намерения','Обязательства'].includes(key)?'goals':'personality';
-const actorSection=(key:string):Tab=>['goals','intentions','obligations'].includes(key)?'goals':['personality','values','appearance'].includes(key)?'personality':['birth_date','biological_sex','life_status','developmental_stage','identity_components','name_history','display_name'].includes(key)?'profile':'life';
+const actorSection=(key:string):Tab=>['goals','intentions','obligations'].includes(key)?'goals':['personality','values','appearance'].includes(key)?'personality':['nature','forms','manifestation','public_identities','true_name_fact_id','birth_date','biological_sex','life_status','developmental_stage','identity_components','name_history','display_name'].includes(key)?'profile':'life';
 const dynamic:Record<string,string>={'Сейчас':'situation','Чего хочет':'goals','Намерения':'intentions','Обязательства':'obligations'};
 const filled=(v:unknown)=> v!=null && v!=='' && (typeof v!=='object'||Object.keys(v).length>0);
 const unavailable:Record<Tab,string>={

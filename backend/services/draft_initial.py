@@ -13,7 +13,7 @@ EXTENSIONS = {
     'pregnancies':m.Pregnancy, 'reproductive_events':m.ReproductiveEvent,
     'naming_decisions':m.NamingDecision,
 }
-ACTOR_FIELDS = ('birth_provenance','birth_date_provenance','life_status','birth_date','biological_sex','physical_state','capabilities',
+ACTOR_FIELDS = ('nature','public_identities','true_name_fact_id','forms','manifestation','birth_provenance','birth_date_provenance','life_status','birth_date','biological_sex','physical_state','capabilities',
     'developmental_stage','name_history','appearance','personality','values',
     'reproductive_capability','identity_components','life_fact_id','parentage_complete_fact_id')
 
@@ -120,12 +120,12 @@ def extend_schema(schema):
         actor['properties'][field]['items']['properties']['dependencies']={
             'type':'object','additionalProperties':False,
             'properties':{key:{'type':'array','maxItems':8,'items':{'type':'string'}} for key in DEPENDENCIES}}
-    actor['properties'].update({k:canonical[k] for k in ACTOR_FIELDS if k not in ('appearance','personality','values','identity_components')})
+    actor['properties'].update({k:canonical[k] for k in ACTOR_FIELDS if k not in ('appearance','personality','values')})
     world['facts']['additionalProperties']['properties']['claim'] = runtime_schema(m.Claim)
     world['knowledge']['additionalProperties']['properties'].update({k:v for k,v in runtime_schema(m.Knowledge)['properties'].items() if k not in ('actor_id','fact_id','confirmed_once')})
     world['communication'] = runtime_schema(m.CommunicationCapabilities)
     place = schema['properties']['locations']['items']['properties']
-    place.update({k:v for k,v in runtime_schema(m.Location)['properties'].items() if k in ('parent_id','kind','aliases')})
+    place.update({k:v for k,v in runtime_schema(m.Location)['properties'].items() if k in ('parent_id','kind','aliases','space')})
     # Technical defaults do not require model output. Keep the same draft shape.
     for part in (schema, schema['properties']['world']):
         part['required'] = [k for k in part.get('required',[]) if k not in ('schema_version','version')]
@@ -402,7 +402,8 @@ def validate_typed(state, *, advisory_age=False):
                     index=next((i for i,c in enumerate(state['characters']) if c['id']==cid),None)
                     age_text=str(state['characters'][index].get('fields',{}).get('Возраст','')).strip() if index is not None else ''
                     exact=re.fullmatch(r'(\d{1,4})(?:\s+(?:лет|год|года))?',age_text)
-                    if today and exact and age_on(record['birth_date'],today,profile)!=int(exact[1]):
+                    from backend.runtime_v3.nature import human_development
+                    if human_development(record) and today and exact and age_on(record['birth_date'],today,profile)!=int(exact[1]):
                         problems.append(error('/world/characters/'+escape(cid)+'/birth_date','Дата рождения не соответствует возрасту на дату смерти.' if record.get('life_status')=='dead' else 'Дата рождения не соответствует указанному возрасту на текущую дату мира.','age_conflict',related_paths=[f'/characters/{index}/fields/Возраст','/world_clock/calendar'],expected_age=int(exact[1])))
                 except (ValueError,TypeError,KeyError) as exc:
                     problems.append(error('/world/characters/'+escape(cid)+'/birth_date',str(exc),'calendar_date',expected='YYYY-MM-DD'))
@@ -629,6 +630,24 @@ def compact_schema(schema, *, dense=False):
             for value in node.values():count(value)
         elif isinstance(node,list):
             for value in node:count(value)
+    def simplify(node):
+        if isinstance(node, list):
+            return [simplify(value) for value in node]
+        if not isinstance(node, dict):
+            return node
+        result = {k: ({name: simplify(v) for name, v in value.items()} if k == 'properties' else simplify(value))
+                  for k, value in node.items() if (k not in ('minLength', 'minItems') or value != 0)}
+        options = result.get('anyOf', [])
+        if set(result) == {'anyOf'} and len(options) == 2 and {'type': 'null'} in options:
+            other = next((v for v in options if v != {'type': 'null'}), {})
+            if set(other) == {'enum', 'type'} or set(other) == {'enum'}:
+                return {'enum': [*other['enum'], None]}
+            if isinstance(other.get('type'), str) and 'const' not in other and 'enum' not in other:
+                return {**other, 'type': [other['type'], 'null']}
+        if 'enum' in result and result.get('type') == 'string' and all(isinstance(v,str) for v in result['enum']):
+            result.pop('type')
+        return result
+    schema = simplify(schema)
     count(schema)
     def compact(node, properties=False):
         if isinstance(node,list):return [compact(v) for v in node]
@@ -642,7 +661,38 @@ def compact_schema(schema, *, dense=False):
             return {'$ref':'#/$defs/'+names[signature]}
         return {k:compact(v,k=='properties') for k,v in node.items()}
     result=compact(schema)
-    result['$defs']=definitions
+    # A repeated child of a factored parent may now have just one consumer.
+    # Keeping such definitions costs context and gains no sharing.
+    def references(node):
+        if isinstance(node, list):
+            for item in node:
+                yield from references(item)
+        elif isinstance(node, dict):
+            if '$ref' in node:
+                yield node['$ref'].rsplit('/', 1)[-1]
+            else:
+                for value in node.values():
+                    yield from references(value)
+
+    def inline(node, discarded):
+        if isinstance(node, list):
+            return [inline(v, discarded) for v in node]
+        if isinstance(node, dict):
+            ref = node.get('$ref', '').rsplit('/', 1)[-1]
+            if ref in discarded:
+                return inline(discarded[ref], discarded)
+            return {k: inline(v, discarded) for k, v in node.items()}
+        return node
+
+    uses = Counter(references([result, *definitions.values()]))
+    discarded = {}
+    for name, definition in definitions.items():
+        ref_size = len(key({'$ref': '#/$defs/'+name}))
+        size = len(key(definition))
+        if (uses[name] - 1) * size <= uses[name] * ref_size + len(name) + 4:
+            discarded[name] = definition
+    result = inline(result, discarded)
+    result['$defs']={name: inline(v, discarded) for name,v in definitions.items() if name not in discarded}
     return result
 
 

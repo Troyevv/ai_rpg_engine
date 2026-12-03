@@ -32,7 +32,7 @@ for _section,_model in EXTENSIONS.items():
     GROUPS[_section]=_section
     FIELDS[_section]=set(_model.model_fields)-{'id'}
 FIELDS['actor'].update(ACTOR_FIELDS)
-FIELDS['location'].update({'parent_id','kind','aliases'})
+FIELDS['location'].update({'parent_id','kind','aliases','space'})
 FIELDS['fact'].add('claim')
 FIELDS['knowledge'].update({'evidence','replaced_by','source_turn','revision'})
 FIELDS['clock']={'minute','calendar'}
@@ -155,7 +155,7 @@ def validate(state, *, canonical=True):
                                       for cid,a in world['characters'].items()},
             objective_relations={key:ObjectiveRelation.model_validate(r).model_dump() for key,r in world.get('objective_relations',{}).items()},
             conditions={key:Condition.model_validate(r).model_dump() for key,r in world.get('conditions',{}).items()},
-            facts=world['facts'],meta=dict(calendar=configured), camera=dict(present_character_ids=[],remote_interactions=[]))
+            locations={place['id']:place for place in state['locations']}, facts=world['facts'],meta=dict(calendar=configured), camera=dict(present_character_ids=[],remote_interactions=[]))
         validate_life_state(extension)
     except (ValueError,TypeError,KeyError): errors.append('Некорректное жизненное состояние, семейные связи или условия.')
     if extension is not None:
@@ -164,7 +164,7 @@ def validate(state, *, canonical=True):
             from backend.runtime_v3.residence import MODELS, validate_residence_state
             spatial = dict(extension, locations={loc['id']:Location.model_validate(dict(
                 id=loc['id'],name=loc['name'],description=loc.get('description',loc.get('text','')),
-                **{k:loc[k] for k in ('parent_id','kind','aliases') if k in loc})).model_dump() for loc in state['locations']})
+                **{k:loc[k] for k in ('parent_id','kind','aliases','space') if k in loc})).model_dump() for loc in state['locations']})
             for section, model in MODELS.items():
                 records = world.get(section,{})
                 if not isinstance(records,dict): raise ValueError('expected a canonical record map')
@@ -173,7 +173,6 @@ def validate(state, *, canonical=True):
         except (ValueError,TypeError,KeyError): errors.append('Некорректные места, организации, проживание или роли.')
     require(len(ids)==len(cards),'Повтор Character ID.')
     require(all(re.fullmatch(r'[\w-]{1,100}',cid) for cid in ids),'Некорректный Character ID.')
-    require(len({c['name'].strip().casefold() for c in cards})==len(cards),'Повтор имени: проверь identities персонажей.')
     require(bool(cards) and all(c['name'].strip() for c in cards),'Нужны персонажи с именами.')
     require('protagonist_id' in state and (state['protagonist_id'] is None or state['protagonist_id'] in ids),'Неизвестный protagonist.')
     camera=state.get('camera',{})
@@ -277,6 +276,8 @@ def validate(state, *, canonical=True):
     require(type(start.get('end_minute')) is int and type(minute) is int and start['end_minute']<=minute,'Стартовая сцена находится позже часов мира.')
     if not isinstance(start.get('text'),str) or not start['text'].strip():warnings.append('Стартовая ситуация пока не описана.')
     for c in cards:
+        from backend.runtime_v3.nature import human_development
+        if not human_development(world['characters'].get(c['id'], {})): continue
         age=re.search(r'\b(\d{1,3})\s*(?:лет|год)',c['fields'].get('Возраст','')+' '+c['fields'].get('Статус',''))
         if age and int(age[1])<18 and re.search(r'врач|университет|женат|замуж',json.dumps(c,ensure_ascii=False),re.I):
             warnings.append(f"{c['id']}: возраст может противоречить профессии или биографии. Проверь связанные факты и события.")
@@ -299,9 +300,11 @@ def review_initial(state,source=''):
         warnings.append('Не создано открытых сюжетных линий. Проверь, есть ли у мира естественный потенциал для развития.')
     for card in cards:
         fields=card['fields']
-        weak=[field for field in DETAIL_MIN if weak_card_field(fields.get(field,''),field,source)]
+        from backend.runtime_v3.nature import automatic_portrait
+        human = automatic_portrait(world['characters'].get(card['id'], {}))
+        weak=[field for field in DETAIL_MIN if (human or field not in ('Возраст','Внешность')) and weak_card_field(fields.get(field,''),field,source)]
         if weak:warnings.append(f"{card['name']}: недостаточно раскрыты поля карточки ({', '.join(weak)}).")
-        if not appearance_is_detailed(fields.get('Внешность','')):
+        if human and not appearance_is_detailed(fields.get('Внешность','')):
             warnings.append(f"{card['name']}: Внешность описана слишком общо: нужен целостный физический образ человека.")
         if len(fields.get('Характер','').strip())<35 and len(fields.get('Биография','').strip())<35:
             warnings.append(f"{card['name']}: мало информации о личности важного персонажа.")
@@ -395,6 +398,9 @@ def patch(state,kind,eid,field,value,*,synchronize=True):
         if not isinstance(value,str):raise ValueError(f'Поле «{key}» должно быть текстом. Получено значение другого типа; прежнее значение сохранено.')
         target['fields'][key]=value
     elif field in FIELDS[kind]:
+        if kind=='location' and field=='space' and value is not None:
+            from backend.runtime_v3.models import SpaceRules
+            value=SpaceRules.model_validate(value).model_dump()
         if kind=='actor' and field in MOTIVATION_FIELDS:value=motivation_records(value,eid,field)
         model=EXTENSIONS.get(kind) or (ScheduledEvent if kind=='scheduled_events' else Knowledge if kind=='knowledge' else Character if kind=='actor' and field in ACTOR_FIELDS else None)
         if model:
@@ -408,7 +414,7 @@ def patch(state,kind,eid,field,value,*,synchronize=True):
         if field in ('secret','story_secret','player_observed') and type(value) is not bool:raise ValueError('Нужно логическое значение.')
         if field=='dimensions' and (not isinstance(value,dict) or any(type(x) not in (int,float) or not -100<=x<=100 for x in value.values())):raise ValueError('Показатели должны быть числами от -100 до 100.')
         old=target.get(field)
-        if not model and old is not None and type(value) is not type(old):raise ValueError('Тип поля менять нельзя.')
+        if not model and old is not None and type(value) is not type(old) and not (kind=='location' and field=='space' and value is None):raise ValueError('Тип поля менять нельзя.')
         # Creative text is not clipped or arbitrarily length-limited here.
         target[field]=value
     else:raise ValueError('Поле недоступно для изменения.')

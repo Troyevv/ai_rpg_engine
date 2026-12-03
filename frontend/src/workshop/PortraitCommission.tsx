@@ -68,11 +68,12 @@ export function PortraitCommission({
   workspaceId,
   saveId,
   revision,
-  cards,
+  cards: subjects,
   disabled,
   onPreview,
   refresh,
 }: Props) {
+  const cards = subjects.filter(card => card.portrait_generation !== false);
   const { prefs, apiKey } = useContext(PortraitModels);
   const config = workspaceId ? prefs.summary : prefs.game;
   const base =
@@ -251,6 +252,7 @@ export function PortraitCommission({
       await refresh?.();
       setOpen(false);
     });
+  if (!cards.length) return null;
   return (
     <>
       <Button

@@ -109,7 +109,7 @@ def apply_locations(resolver, raw):
             continue
         if key in state['locations']:
             # Repeating an existing ID is allowed, but mutations use location_changes.
-            if any(state['locations'][key][k] != v for k,v in fields.items()):
+            if any(state['locations'][key].get(k) != v for k,v in fields.items()):
                 from backend.runtime_v3.models import fatal
                 fatal('конфликт canonical location ID', 'canonical_id_conflict', repairable=True)
             continue

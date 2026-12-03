@@ -219,6 +219,10 @@ _PERIOD_PATTERN = {'morning':r'утр\w*|morning', 'afternoon':r'днём|дне
 
 
 def scheduled_time(state, event):
+    if event.get('id') in state.get('pregnancies', {}):
+        from backend.runtime_v3.space_time import pregnancy_deadline
+        due = pregnancy_deadline(state,state['pregnancies'][event['id']])
+        return dict(status='unresolved' if due is None else 'due' if due<=state['meta']['world_time'] else 'future', due_minute=due)
     reference = event.get('time_reference_minute')
     if reference is None: reference = (state['meta'].get('calendar') or {}).get('start_minute',state['meta']['world_time'])
     temporal = dict(event.get('temporal') or {})
@@ -328,13 +332,15 @@ def scheduled_range(state, start_date, end_date, relevant_ids=None, limit=500):
 
 
 def update_developmental_stages(s, changes, *, portrait_periods=False):
+    from backend.runtime_v3.nature import human_development
+    from backend.runtime_v3.space_time import experienced_age
     minute = s["meta"]["world_time"]
     today = current_time(s)["date"]
     # Age is a date projection; this never creates traits, schooling or employment.
     for cid, actor in sorted(s["characters"].items()):
-        if actor["life_status"] == "dead":
+        if actor["life_status"] == "dead" or not human_development(actor):
             continue
-        age = age_on(actor.get("birth_date"), today, profile_of(s))
+        age = experienced_age(s, actor)
         if age is None:
             continue
         if portrait_periods:
@@ -357,6 +363,6 @@ def update_developmental_stages(s, changes, *, portrait_periods=False):
                     source_ids=[actor.get("life_fact_id")]
                     if actor.get("life_fact_id")
                     else [],
-                    basis=dict(birth_date=actor["birth_date"], date=today),
+                    basis=dict(birth_date=actor.get("birth_date"), date=today),
                 )
             )

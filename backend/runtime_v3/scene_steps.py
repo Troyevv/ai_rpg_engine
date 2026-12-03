@@ -582,7 +582,7 @@ def bind_life_status_observers(records, state, turn_id, namespace, order, warnin
             continue
         cid = row['id']
         actor = state['characters'].get(cid, {})
-        text = (actor.get('display_name') or cid) + ' — ' + labels[status]
+        text = labels[status] if actor.get('public_identities') or actor.get('true_name_fact_id') else (actor.get('display_name') or cid) + ' — ' + labels[status]
         fid = row.get('fact_id')
         if not fid:
             from backend.runtime_v3.kinship import death_notice_fact
@@ -766,6 +766,13 @@ def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version
         elsewhere = set(scene.get('observed_character_ids', []))
         elsewhere.update(entry['actor_id'] for entry in scene.get('remote_interactions', []))
         visible = [cid for cid in ending['present_ids'] if cid not in elsewhere]
+        if camera['mode'] == 'actor' and subject not in visible:
+            manifest = (state['characters'][subject].get('manifestation') or {})
+            for row in records['life_changes']:
+                if row.get('id') == subject and row.get('manifestation'):
+                    manifest = row['manifestation']
+            if manifest.get('visibility') == 'invisible':
+                visible.append(subject)
         if camera['mode'] == 'actor' and subject not in visible:
             fatal('Итоговый физический состав должен включать управляемого героя.',
                   'camera_actor_missing', section='scene', field='ending')

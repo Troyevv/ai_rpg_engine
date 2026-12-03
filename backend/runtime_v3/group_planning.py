@@ -188,7 +188,8 @@ def context(snapshot, options):
         for actor in option['actor_ids']:
             c = state['characters'][actor]
             voice = speaker_context(snapshot, actor, members(state['conversations'][gid]))
-            actors.append(dict(id=actor, name=c['display_name'],
+            from backend.runtime_v3.kinship import visible_name
+            actors.append(dict(id=actor, name=visible_name(state,actor,None,actor),
                 personality=voice['personality'], legacy_voice=voice['legacy_voice'],
                 personal_context=dict(own_location_id=c['location_id'],
                     present_character_ids=(state['camera']['present_character_ids']

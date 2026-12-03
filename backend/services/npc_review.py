@@ -57,6 +57,8 @@ def assign_new_portrait(state, cid):
     from backend.runtime_v3.portraits import life_period, visual_age
     from backend.services.draft_portraits import default_descriptor
     actor = state['characters'][cid]
+    from backend.runtime_v3.nature import automatic_portrait
+    if not automatic_portrait(actor): return
     stage = life_period(state, cid)[1]
     if stage == 'unknown' or actor.get('procedural_portrait'):
         return
@@ -73,10 +75,10 @@ def review_projection(snapshot):
         if cid not in snapshot['world_state']['characters'] or actor not in record['audience_ids']:
             continue
         from backend.runtime_v3.npc_identity import editable_values
-        from backend.runtime_v3.calendar import age_on, current_time, profile_of
+        from backend.runtime_v3.space_time import experienced_age
         state=snapshot['world_state']
         from backend.services.npc_review_context import profile_state
-        records.append(dict(id=cid, profiles=profile_state(snapshot,cid), profile_acknowledgements=deepcopy(record.get('profile_acknowledgements',{})), age=age_on(state['characters'][cid]['birth_date'], current_time(state)['date'], profile_of(state)), character=deepcopy(record.get('character_edits', {})),
+        records.append(dict(id=cid, profiles=profile_state(snapshot,cid), profile_acknowledgements=deepcopy(record.get('profile_acknowledgements',{})), age=experienced_age(state, state['characters'][cid]), character=deepcopy(record.get('character_edits', {})),
             baseline=deepcopy(record['character_baseline']), current=editable_values(snapshot['world_state']['characters'][cid]),
             **{key: deepcopy(record[key]) for key in
             ('card', 'status', 'revision', 'created_turn', 'creation_id', 'proposals', 'extracted_fields')}))

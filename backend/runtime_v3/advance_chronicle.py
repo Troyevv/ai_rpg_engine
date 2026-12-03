@@ -35,6 +35,8 @@ def character_side(state, card, actor):
     cid = card['id']
     person = state['characters'][cid]
     profile = appearance.project_card(personality.project_card(card, person, state=state, observer=actor), state, actor)
+    from backend.runtime_v3.nature import project_card
+    profile = project_card(state,profile,actor)
     fields = {k: profile['fields'][k] for k in FIELDS if profile['fields'].get(k)}
     if not fields.get('Внешность') and profile['fields'].get('Исходное описание внешности'):
         fields['Внешность'] = profile['fields']['Исходное описание внешности']
