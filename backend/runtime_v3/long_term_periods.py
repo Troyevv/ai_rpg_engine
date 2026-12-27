@@ -2,11 +2,90 @@
 from copy import deepcopy
 from math import ceil
 
-from backend.runtime_v3.commitments import temporal_boundaries
-from backend.runtime_v3.long_term import _run_period, automatic_call_limit, destination, interval_count, period_budget, plan
+from backend.runtime_v3.long_term import _run_period, automatic_call_limit, destination, interval_count, interval_cuts, period_budget, plan
 from backend.runtime_v3.long_term_agency import PeriodAuthority
 from backend.runtime_v3.models import WorldHistoryV3, identity
 from backend.runtime_v3.simulation import BackgroundGenerationError
+
+
+def event_memory(events, state):
+    """Keep accepted information and its audience together in the author's private memory."""
+    for event in events:
+        message = event.get('information_source') or {}
+        claims = []
+        for claim in message.get('claims', []):
+            fid = claim['fact_id']
+            fact = state['facts'].get(fid)
+            if not fact:
+                continue
+            audience = {cid: k['status'] for cid in claim.get('perceived_by', [])
+                        if (k := state['knowledge'].get(cid + ':' + fid))}
+            if audience:
+                claims.append(dict(fact_id=fid, text=fact['text'], assertion=claim['assertion'], recipients=audience))
+        if claims:
+            yield dict(minute=event.get('minute'), section='information', source_actor_id=message.get('actor_id'),
+                       claims=claims)
+        elif event.get('text'):
+            yield dict(minute=event.get('minute'), text=event['text'])
+
+
+def closing_exchange(report, state):
+    """Keep both directions of the POV's last conversation at the chapter boundary."""
+    camera = state['camera']
+    pov = camera.get('pov_actor_id') or camera.get('controlled_actor_id')
+    present = set(camera['present_character_ids'])
+    if not pov or pov not in present:
+        return []
+    exchange = []
+    for row in report.get('accepted_memory', []):
+        source = row.get('source_actor_id')
+        if source not in present or row.get('minute') != report['actual_target']:
+            continue
+        for claim in row.get('claims', []):
+            fid = claim['fact_id']
+            listeners = [cid for cid in claim['recipients'] if cid in present and cid != source
+                         and state['knowledge'].get(cid + ':' + fid, {}).get('status') in ('known','suspected')]
+            if not listeners or (source != pov and pov not in listeners):
+                continue
+            # A speaker can recall having said something without believing
+            # it. This is dialogue history, never a new Knowledge record.
+            exchange.append(dict(speaker=source, heard_by=listeners, message=claim['text'][:320],
+                                 assertion=claim['assertion']))
+    return exchange[-6:]
+
+
+def previous_outcomes(snapshot, history, focus):
+    """Recover a previous advance's ending from events on this branch, not its old request."""
+    from backend.runtime_v3.calendar import current_time
+    state = snapshot['world_state']
+    prior = snapshot.get('last_long_term_advance') or {}
+    ids = {eid for period in prior.get('periods', []) for ep in period.get('episodes', [])
+           if not ep.get('rejected') for eid in ep.get('events', [])}
+    if not ids:
+        return []
+    selected = []
+    for event in reversed(history.get('events', [])):
+        if event.get('id') not in ids or event.get('remote_interaction_id'):
+            continue
+        if event.get('information_source'):
+            source = event['information_source']
+            claims = [c for c in source.get('claims', []) if focus in c.get('perceived_by', [])
+                      and state['knowledge'].get(focus + ':' + c['fact_id'], {}).get('status') in ('known','suspected')]
+            if not claims:
+                continue
+            event = dict(event, information_source=dict(source, claims=claims))
+        elif (focus not in event.get('participants', []) and focus not in event.get('witnesses', [])
+              or any(state['knowledge'].get(focus + ':' + fid, {}).get('status') != 'known'
+                     for fid in event.get('fact_ids', []))):
+            continue
+        for row in event_memory([event], state):
+            if type(row.get('minute')) is int:
+                row['date'] = current_time(state, row['minute'])['date']
+            if not event.get('information_source') or row.get('claims'):
+                selected.append(row)
+        if len(selected) >= 8:
+            break
+    return selected[::-1]
 
 
 def select_group(projection, visits, considered, *, hero_focus=None, wish_attempts=None):
@@ -75,8 +154,14 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
     interval = bool(config.get('_lta_interval'))
     if interval:
         report['interval_contract'] = True
+        if config.get('_extraction_contract', 1) >= 11 and (not continuing or prior.get('whole_days')):
+            report['whole_days'] = True
         report['story_plan'] = deepcopy(prior.get('story_plan', [])) if continuing else []
         report['accepted_memory'] = deepcopy(prior.get('accepted_memory', [])) if continuing else []
+        if continuing and prior.get('episode_actor_ids'):
+            report['episode_actor_ids'] = dict(prior['episode_actor_ids'])
+        if continuing and prior.get('episode_agreement_ids'):
+            report['episode_agreement_ids'] = dict(prior['episode_agreement_ids'])
         if continuing:
             if request.wish_mode == 'desired':
                 report['stalled'] = dict(prior.get('stalled', {}))
@@ -111,7 +196,12 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             report['interruption'] = dict(kind='time_stopped', minute=start)
             break
         end = target if limit == 0 else min(start + span, target)
-        boundaries = [b['due_minute'] for b in temporal_boundaries(result['world_state'])] if limit else []
+        if report.get('whole_days') and span >= 7 * 1440 and end < target:
+            # A technical cut at 16:03 used to discard an evening birthday
+            # in a decades-long request. Complete the day before applying
+            # real deadlines. Never move a player-selected endpoint.
+            end = min(target, end + 1439 - end % 1440)
+        boundaries = list(interval_cuts(result['world_state'], config)) if limit else []
         end = min((minute for minute in boundaries if start < minute < end), default=end)
         wishes = report.get('wish_threads', [])
         progress('plan', report)
@@ -150,11 +240,18 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             report['stop_reason'] = 'budget'
             report['unresolved'].extend(dict(id=c.id, reason='budget') for c in group)
             break
-        if group and limit and start < group[0].minute < projection.actual_target:
+        if (group and limit and start < group[0].minute < projection.actual_target
+                and (group[0].kind != 'scheduled' or group[0].minute in boundaries)):
             # At a dated event, replan immediately. It may create an earlier due
             # process or unlock a dependency anywhere in the remaining interval.
             projection.actual_target = group[0].minute
             projection.interruption = None
+        if interval and config.get('_extraction_contract', 1) >= 11 and group:
+            # Several appointments may now fit in one window. Give the
+            # author their identities, even when only one drove selection.
+            due = [c for c in projection.candidates if c.kind == 'scheduled' and not c.requires_player
+                   and c not in group and start <= c.minute <= projection.actual_target]
+            group.extend(sorted(due, key=lambda c: (c.minute,c.id))[:12])
         period_id = identity('advance-period', execution, start, projection.actual_target)
         group_ids = [c.id for c in group] if limit and generate and (not interval or remaining >= min_calls) else []
         # The period planner selects opportunities. Unselected alternatives are
@@ -204,6 +301,8 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
                 if duration > 1440 and not report.get('interval_draft') and (
                         stage == 'long_term_narrative' and exc.code == 'output_limit' or exc.code == 'budget_preflight'):
                     span = report['period_span'] = max(1440, duration // 2)
+                    # The reduced span is a hard budget, including on resume.
+                    report.pop('whole_days', None)
                     if stage_checkpoint:
                         stage_checkpoint(result, report)
                     if not split_attempted and remaining - exc.calls >= 2:
@@ -226,12 +325,21 @@ def advance(snapshot, request, *, generate, config, history, cancelled, on_candi
             report.pop('interval_draft', None)
         if interval and 'story_plan' in period:
             report['story_plan'] = period['story_plan']
+            if period.get('episode_actor_ids'):
+                report['episode_actor_ids'] = period['episode_actor_ids']
+            if period.get('episode_agreement_ids'):
+                report['episode_agreement_ids'] = period['episode_agreement_ids']
             recent = [dict(minute=e.get('minute'), text=e['text']) for e in changes['events'] if e.get('text')]
+            if config.get('_extraction_contract', 1) >= 11:
+                recent = list(event_memory(changes['events'], result['world_state']))
+            recent.extend(dict(minute=e['minute'], text=e['summary'], section='episode_summary')
+                          for e in period['episodes'] if e.get('summary'))
             for section in ('residences', 'roles', 'objective_relations', 'threads'):
                 for c in changes['state_changes']:
                     for rid, row in c.get('upserts', {}).get(section, {}).items():
                         recent.append(dict(minute=c.get('minute'), section=section, id=rid,
                                            state={k:row[k] for k in ('status','state','location_id','kind','title') if k in row}))
+            recent.sort(key=lambda entry: entry.get('minute') if type(entry.get('minute')) is int else start)
             report['accepted_memory'] = (report['accepted_memory'] + recent)[-32:]
         if period.get('stop_reason'):
             report['stop_reason'] = period['stop_reason']

@@ -96,6 +96,20 @@ def test_atomic_recovery_across_restart_and_repeated_confirmation(api,newer):
         assert client.post(finish,json={'revision':before['revision']}).json()['version_id']==done['version_id']
 
 
+def test_small_cast_low_accounts_for_system_contract_without_repricing_saved_plan():
+    cfg=ModelConfig(provider='deepseek',model='deepseek-flash',thinking='low').model_dump()
+    cfg.update(_draft_task='world',_creation_settings=dict(cast_preset='custom',core_npcs=2,secondary_npcs=0))
+    messages=[dict(role='system',content='Описание мира и его связей. '*1200),
+              dict(role='user',content='Портовый город.')]
+    config=prepare(cfg,'draft_world')
+    old=prepare(dict(cfg,_budget_snapshot=dict(snapshot(config),_world_budget_policy=2)),'draft_world')
+    limit=draft_response.stage_output_limit
+    assert limit('world',messages,old)==limit('world',messages[1:],old)
+    assert limit('world',messages,old)<15276<limit('world',messages,config)
+    assert limit('creative_1',messages,old)==limit('creative_1',messages,config)
+    assert limit('world',messages,prepare(dict(cfg,thinking='off'),'draft_world'))==limit('world',messages[1:],prepare(dict(cfg,thinking='off'),'draft_world'))
+
+
 def test_world_low_policy_scale_and_frozen_legacy_snapshot():
     cfg=ModelConfig(provider='deepseek',model='deepseek-v4-flash',thinking='low').model_dump()
     messages=[dict(role='user',content='В приморском городе живут несколько семей.')]

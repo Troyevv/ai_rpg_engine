@@ -63,7 +63,7 @@ def extracted_delta(messages):
     assert current['locations']['beyond']['space']['rate'] == '1/3'
     assert Fraction(current['clock_offsets']['actors'][actor]) == Fraction(-4, 3)
     assert current['facts']['identity']['text']
-    assert any(k['actor_id']==actor and k['fact_id']=='identity' for k in current['knowledge'])
+    assert current['facts']['identity']['knowledge'][actor] == dict(status='known', revision=0)
     assert any(r['kind']=='parent' and r['target_id']==actor for r in current['objective_relations'])
     assert not any(cid.startswith('resident_') for cid in current['characters'])
     return dict(scene_steps=[dict(kind='occurrence', actor_ids=[actor], text=TEXT),

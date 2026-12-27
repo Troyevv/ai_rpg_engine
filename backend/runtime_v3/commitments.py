@@ -41,6 +41,15 @@ def invalid_dependencies(events, candidates=None):
     return invalid
 
 
+def fulfilled_receipt(old, item):
+    """A confirmation of an existing result, without changes to the plan."""
+    return bool(old and old['status'] == 'resolved' and old.get('outcome') == 'fulfilled'
+                and ((item.get('assertion') == 'occurred' and old.get('started_minute') is None)
+                     or (item.get('assertion') == 'ended' and old.get('end_temporal')))
+                and item.get('status', 'resolved') == 'resolved'
+                and item.keys() <= {'id', 'assertion', 'status', 'evidence'})
+
+
 def apply_commitments(resolver, raw):
     state = resolver.state
     events = state['scheduled_events']
@@ -98,8 +107,19 @@ def apply_commitments(resolver, raw):
         if voice and old and assertion!='agreed' and item.get('call_evidence')==old.get('call_evidence'):
             reject('Нужны новые доказательства изменения плана.', 'commitment_remote_replay'); continue
         if old and old['status'] != 'pending':
+            if resolver.scene_version >= 11 and fulfilled_receipt(old, item):
+                # A reminder of a fulfilled meeting is not a second occurrence.
+                continue
             reject('Завершённый план нельзя повторно активировать.', 'commitment_terminal'); continue
         if old is None and assertion not in ('agreed', 'started'):
+            if (resolver.scene_version >= 11 and resolver.mode == 'turn' and assertion == 'occurred'
+                    and not sources and not voice and not item.get('remote_source_ids')
+                    and not item.get('call_evidence') and item.get('status', 'resolved') == 'resolved'):
+                # The event can have happened without a calendar entry. An
+                # orphan receipt cannot close a different plan or undo its venue.
+                resolver.warn('scheduled_event_changes', index, 'Встреча не привязана к известному плану.',
+                              entity=eid, code='unknown_occurrence_plan')
+                continue
             reject('Изменение ссылается на неизвестный план.'); continue
         if old and assertion == 'agreed':
             # A repeat is not a reschedule and must never move a relative anchor.
@@ -108,11 +128,32 @@ def apply_commitments(resolver, raw):
             if any(repeated[k] != old.get(k) for k in EDITABLE if k != 'id'):
                 reject('Для изменения существующего плана нужен rescheduled.'); continue
             continue
-        if (old is None or assertion == 'rescheduled') and item.get('temporal') is None:
+        undated = (resolver.scene_version >= 11 and (resolver.advance_period_id or
+                   (resolver.mode == 'turn' and (item.get('condition') or (old or {}).get('condition'))))
+                   and ((old is None and assertion == 'agreed') or
+                        (old and assertion == 'rescheduled' and not old.get('end_temporal')
+                         and ((not old.get('temporal') and old.get('due_minute') is None
+                               and old.get('time_semantics') == 'explicit')
+                              or (resolver.advance_period_id and old.get('commitment')
+                                  and (end := scheduled_window(state, old)['end_minute']) is not None
+                                  and end < state['meta']['world_time']))))
+                   and 'temporal' not in item and 'due_minute' not in item
+                   and 'end_temporal' not in item and not sources and not voice)
+        if (old is None or assertion == 'rescheduled') and item.get('temporal') is None and not undated:
             reject('Новому плану/переносу нужна структурная temporal привязка, не LLM minute.', field='temporal'); continue
         fields = deepcopy(old or {})
         fields.update({k:item[k] for k in EDITABLE if k in item})
+        if (resolver.scene_version >= 11 and old and assertion == 'occurred' and not sources and not voice
+                and (not item.get('location_id') or not old.get('location_id')
+                     or item['location_id'] == old['location_id'])):
+            # A report about what happened can name a more specific venue
+            # or paraphrase the meeting. Keep the original agreement intact.
+            for key in ('description','location_id'):
+                fields[key] = old.get(key)
         fields.update(commitment=True, evidence=item['evidence'], source_turn=resolver.turn_id)
+        if undated:
+            # Keep the agreement, without deriving a deadline from its wording.
+            fields.update(time_semantics='explicit', temporal=None, due_minute=None, started_minute=None)
         if sources: fields['remote_source_ids']=item['remote_source_ids']
         elif resolver.before['meta'].get('interaction_focus')=='call':
             from backend.runtime_v3.remote import active_call
@@ -163,7 +204,7 @@ def apply_commitments(resolver, raw):
         npc_cancellation = assertion == 'cancelled' and item.get('decision_actor_id') in entry['character_ids'] and item.get('decision_actor_id') != controlled
         if controlled in set(entry['character_ids'] + (old or {}).get('character_ids', [])) and assertion in ('agreed', 'rescheduled', 'cancelled') and not npc_cancellation:
             proof = item.get('player_evidence')
-            from backend.runtime_v3.resolver import normalized
+            from backend.runtime_v3.resolver import matches_player_quote
             # Remote decisions must be grounded in THIS record's admitted sources,
             # never an unrelated older message in the concatenated thread.
             authored=[e for e in (voice or sources) if e['sender_id']==controlled]
@@ -176,7 +217,9 @@ def apply_commitments(resolver, raw):
             player_sources=[e['content'] for e in authored] if sources or voice else [resolver.player_input]
             failure = ('player_assertion' if item.get('player_assertion') != 'explicit_choice' else
                        'player_source_id' if (voice and source_id is None) or (source_id is not None and not any(e['id']==source_id for e in authored)) else
-                       'player_evidence' if (admitted and sources and source_id is None) or not isinstance(proof,str) or not normalized(proof) or not any(normalized(proof) in normalized(text) for text in player_sources) else None)
+                       'player_evidence' if (admitted and sources and source_id is None) or not any(
+                           matches_player_quote(proof, text, 0 if sources or voice else resolver.scene_version)
+                           for text in player_sources) else None)
             if source_id is not None and failure is None:
                 source=next(e for e in authored if e['id']==source_id)
                 if proof != source['content']: failure='player_evidence'
@@ -184,14 +227,22 @@ def apply_commitments(resolver, raw):
                 reject('Решение controlled actor требует явного источника: '+failure, 'controlled_actor_unsupported', evidence_field=failure)
                 continue
         window = scheduled_window(state, entry)
-        if (old is None or assertion == 'rescheduled') and (window['start_minute'] is None or window['start_minute'] < 0):
+        if not undated and (old is None or assertion == 'rescheduled') and (window['start_minute'] is None or window['start_minute'] < 0):
             reject('Нужна разрешимая календарная привязка.', field='temporal'); continue
         if entry['end_temporal'] and (window['end_minute'] is None or window['start_minute'] is None or window['end_minute'] < window['start_minute']):
             reject('Конец интервала должен быть не раньше начала.', field='end_temporal'); continue
-        if old is None and assertion == 'agreed' and window['end_minute'] < resolver.before['meta']['world_time']:
+        if old is None and assertion == 'agreed' and not undated and window['end_minute'] < resolver.before['meta']['world_time']:
             reject('Прошедшее обсуждение не создаёт будущий план.'); continue
         if assertion in ('started', 'ended'):
-            if not entry['end_temporal'] or (assertion == 'ended' and (not old or old['started_minute'] is None)):
+            open_ended = (resolver.scene_version >= 11 and old and not old.get('end_temporal')
+                          and window['start_minute'] is not None)
+            # A dated return can be the first report of a completed interval.
+            # Its departure may be outside the narrated episodes. Leave the
+            # actual start unknown instead of fabricating a start receipt.
+            reported_end = (resolver.scene_version >= 11 and old and old.get('end_temporal')
+                            and window['start_minute'] <= state['meta']['world_time'])
+            if (not entry['end_temporal'] and not open_ended) or (assertion == 'ended' and not reported_end
+                    and (not old or old['started_minute'] is None)):
                 reject('Начало/конец требуют личного интервала и допустимого перехода.'); continue
             if assertion == 'started':
                 if window['start_minute'] > state['meta']['world_time']:
@@ -213,6 +264,9 @@ def apply_commitments(resolver, raw):
             if duplicate:
                 reject('Повтор существующего плана: используй его canonical ID.', 'commitment_duplicate'); continue
         events[eid] = entry
+        if undated:
+            resolver.warn('scheduled_event_changes', index, 'Дата ещё не определена.', field='temporal',
+                          code='undated_agreement')
         accepted[eid] = (index, old)
 
     # Resolve references after the batch so departure/return can be created together.

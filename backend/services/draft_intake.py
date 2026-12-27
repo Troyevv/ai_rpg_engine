@@ -2,6 +2,41 @@
 from copy import deepcopy
 
 
+def private_fact_metadata(world):
+    """Drop redundant story classifications only when ownership adds no Knowledge."""
+    facts, knowledge = world.get('facts'), world.get('knowledge', {})
+    if not isinstance(facts, dict) or not isinstance(knowledge, dict):
+        return []
+    known = {(k['actor_id'], k['fact_id']) for k in knowledge.values()
+             if isinstance(k, dict) and k.get('status') == 'known'
+             and isinstance(k.get('actor_id'), str) and isinstance(k.get('fact_id'), str)}
+    from backend.runtime_v3.secrets import omit_nonstory_labels
+    warnings = []
+    for fid, fact in facts.items():
+        if not isinstance(fact, dict) or fact.get('secret') is not True or fact.get('story_secret') is not False:
+            continue
+        keepers = fact.get('secret_keeper_ids', [])
+        if not isinstance(keepers, list) or any(not isinstance(cid, str) or (cid, fid) not in known for cid in keepers):
+            continue
+        labels = omit_nonstory_labels(fact)
+        if labels:
+            warnings.append(dict(category='private_fact_story_labels', fact_id=fid, omitted=labels))
+    return warnings
+
+
+def birth_hints(actor):
+    """Consume initial author inputs without exposing server provenance to the model."""
+    group = actor.pop('twin_group', None)
+    unknown = actor.pop('birth_date_unknown', False)
+    hints = {}
+    if isinstance(group, str) and group.strip():
+        hints['twin_group'] = group.strip()
+    if unknown is True and not actor.get('birth_date'):
+        hints['source'] = 'unknown'
+    if hints:
+        actor['birth_date_provenance'] = hints
+
+
 def motivations(state):
     """Legacy short_goal is input once; later editor clears remain authoritative."""
     state=deepcopy(state)

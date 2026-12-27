@@ -14,6 +14,7 @@ MAX_NEARBY_EVENTS = 12
 DAY_PERIODS = ((0, 'night'), (360, 'morning'), (720, 'afternoon'), (1080, 'evening'), (1320, 'night'))
 WEEKDAYS = ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday')
 RU_WEEKDAYS = ('Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс')
+RU_WEEKDAY_NAMES = ('понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье')
 
 
 def weekday_options(state):
@@ -295,7 +296,9 @@ def scheduled_boundary(state, event):
     """An established active interval next needs attention at its end."""
     if any(state['characters'].get(cid,{}).get('life_status')=='dead' for cid in event.get('character_ids',[])): return None
     window = scheduled_window(state, event)
-    return window['end_minute'] if event.get('started_minute') is not None and event.get('end_temporal') else window['start_minute']
+    if event.get('started_minute') is not None:
+        return window['end_minute'] if event.get('end_temporal') else None
+    return window['start_minute']
 
 
 def commitment_view(state, event):

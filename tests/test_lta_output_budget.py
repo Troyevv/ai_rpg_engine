@@ -256,13 +256,15 @@ def test_sqlite_worker_retry_after_author_result_only_dispatches_extraction(tmp_
 
 
 def test_automatic_interval_dispatch_uses_its_window_and_cast():
-    from backend.services.token_budget import interval_extraction_output
+    from backend.services.token_budget import interval_extraction_output, interval_visible
     from context_builder import estimate
 
     config = dict(auto(), _extraction_contract=11, _lta_contract=4, _lta_recovery=True)
     limits = {}
     def author(stage, messages, limit, *args, **kwargs):
         limits[stage] = limit
+        if stage == NARRATIVE:
+            assert f'{interval_visible(config, limit)} токенов' in messages[-1]['content']
         return [QUIET if stage == NARRATIVE else QUIET_DELTA]
     before = fixture()
     request = dict(amount=2, unit='weeks', max_llm_calls=2)
@@ -313,6 +315,33 @@ def test_ambiguous_or_unfinished_json_cannot_be_normalized(reply):
     from backend.runtime_v3.long_term_interval import extraction_payload
     with pytest.raises(ValueError):
         extraction_payload(reply)
+
+
+def test_identical_nested_fields_do_not_cost_an_extra_period_extraction():
+    from backend.runtime_v3.long_term_interval import extraction_payload
+    from backend.runtime_v3.structured_payload import DuplicateKey
+    reply = '{"episodes":[{"episode":1,"delta":{"scene":{"situation":"Дома"},"scene":{"situation":"Дома"}}}]}'
+    wire, warning = extraction_payload(reply, version=11)
+    assert wire['episodes'][0]['delta']['scene']=={'situation':'Дома'}
+    assert warning == dict(code='identical_extraction_fields', fields=['scene'])
+    with pytest.raises(DuplicateKey):
+        extraction_payload(reply,version=10)
+    with pytest.raises(DuplicateKey):
+        extraction_payload('{"episodes":[{"delta":{"ok":true,"ok":1}}]}', version=11)
+
+
+def test_complementary_scene_fragments_keep_call_and_endpoint_without_guessing_conflicts():
+    from backend.runtime_v3.long_term_interval import extraction_payload
+    from backend.runtime_v3.structured_payload import DuplicateKey
+    reply = ('{"episodes":[{"episode":1,"delta":{"scene":{"situation":"Звонок"},'
+             '"scene":{"remote_interactions":[{"actor_id":"b"}]}}}]}')
+    wire, warning = extraction_payload(reply, version=11)
+    assert wire['episodes'][0]['delta']['scene']==dict(situation='Звонок', remote_interactions=[dict(actor_id='b')])
+    assert warning['code']=='split_episode_scene'
+    with pytest.raises(DuplicateKey):
+        extraction_payload(reply, version=10)
+    with pytest.raises(DuplicateKey):
+        extraction_payload(reply.replace('remote_interactions','situation'), version=11)
 
 
 def test_unrecoverable_batch_splits_and_resumes_with_completed_range_intact():

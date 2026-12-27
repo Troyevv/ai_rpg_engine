@@ -89,6 +89,55 @@ class FixedRetrieval:
         return Retrieval({('characters','c'): .91, ('facts','secret'): .83}, {'status':'ok'})
 
 
+def test_current_semantic_query_keeps_specific_recall_separate_from_previous_scene():
+    queries = []
+    class Capture:
+        def search(self, docs, query):
+            queries.append(query)
+            return Retrieval()
+    text = 'Смотрю на оборот копии заключения инспектора. Как выглядел карандашный знак?'
+    for action in (text, 'А дальше?'):
+        RelevanceResolver().resolve(yura_world(), action, recent_views=[dict(assistant_text='Разговор о пилораме.')],
+                                    version=11, semantic_retriever=Capture())
+    assert queries == [text, 'А дальше?\nРазговор о пилораме.']
+
+
+def test_strong_semantic_matches_survive_a_crowded_fact_shortlist_without_exposing_secrets(monkeypatch):
+    s = yura_world()
+    facts = s['world_state']['facts']
+    for i in range(40):
+        fid = f'file{i}'
+        facts[fid] = dict(id=fid, text='Опись имущества.', visibility='public', character_ids=['a','b'])
+    scores = {}
+    for i in range(5):
+        fid = f'old{i}'
+        facts[fid] = dict(id=fid, text='Знак на обороте.', visibility='secret' if not i else 'public', character_ids=[])
+        scores['facts', fid] = 0.94 - i/100
+    monkeypatch.setattr('backend.runtime_v3.semantic.retrieve', lambda *args: Retrieval(scores, {'status':'ok'}))
+    messages = build(s, text='Сверяю опись имущества и переворачиваю лист.', extraction_contract=11)
+    sent = section(messages, 'Текущее состояние / GM-only')['facts']
+    assert len(sent) == 24 and 'old0' not in sent
+    assert {'old1', 'old2', 'old3', 'old4'} <= sent.keys()
+
+
+def test_followup_retrieves_the_listeners_prior_belief_across_inflections():
+    s = yura_world()
+    state = s['world_state']
+    for i in range(40):
+        fid = f'competing{i}'
+        state['facts'][fid] = dict(id=fid, text='Сверенная опись.', visibility='public', character_ids=['a','b'])
+    state['facts']['mark'] = dict(id='mark', text='Знак на обороте заключения поставил Андрей.',
+                                  visibility='secret', character_ids=['a','b'])
+    state['knowledge']['b:mark'] = dict(actor_id='b', fact_id='mark', status='known')
+    recent = [dict(assistant_text='Он смотрит на оборот заключения. Рядом опись.')]
+    query = 'Показываю оборот заключения. Узнаёшь? Вручаю опись и собираюсь в поездку.'
+    scope = RelevanceResolver().resolve(s, query, recent_views=recent, version=11)
+    assert 'mark' in scope.fact_ids and 'b:mark' in scope.knowledge_ids
+    assert len(scope.fact_ids) == 24
+    state['knowledge'].clear()
+    assert 'mark' not in RelevanceResolver().resolve(s, query, recent_views=recent, version=11).fact_ids
+
+
 def test_semantic_is_relevance_only_and_knowledge_has_owners(monkeypatch):
     s = yura_world(); state = s['world_state']
     state['facts']['secret'] = dict(id='secret',text='Непохожая формулировка.',visibility='secret',character_ids=['a','c'])
@@ -265,6 +314,26 @@ def test_model_load_failure_uses_cooldown(monkeypatch):
     for _ in range(2):
         assert service.search([Document('facts','f','text')],'query').diagnostics['status']=='fallback'
     assert calls==[1]
+
+
+def test_absent_local_weights_have_a_safe_actionable_diagnostic(monkeypatch,caplog):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    service=SemanticRetriever()
+    def missing():
+        raise OSError('private') from LocalEntryNotFoundError('private')
+    monkeypatch.setattr(service, '_model', missing)
+    for _ in range(2):
+        diag=service.search([Document('facts','f','private')], 'private').diagnostics
+        assert diag['reason']=='model_not_cached' and diag['status']=='fallback'
+        assert 'private' not in str(diag)
+    assert 'benchmark_semantic_v2.py --download' in caplog.text and 'private' not in caplog.text
+
+
+def test_benchmark_rss_is_optional_on_windows(monkeypatch):
+    import sys
+    from scripts.benchmark_semantic_v2 import peak_rss_mib
+    monkeypatch.setitem(sys.modules,'resource',None)
+    assert peak_rss_mib() is None
 
 
 def test_semantic_schedule_does_not_indirectly_activate_actor():

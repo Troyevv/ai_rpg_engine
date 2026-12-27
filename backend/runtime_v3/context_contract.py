@@ -514,6 +514,16 @@ Involuntary: canonical consequences. knowledge_ids=own actor:fact; suspected for
 """
 EXTRACTION_CONTRACT += SCENE_ACTION_EXTRACTION_CONTRACT
 
+CURRENT_NARRATIVE_CONTRACT = NARRATIVE_CONTRACT + """
+You choose how the story develops. Introduce new characters, places and events
+when they fit the story. Director suggestions are optional. A quiet scene is welcome.
+Build on recent scenes, including decisions, refusals and questions already answered.
+Let a finished meeting have consequences. Paused and dormant threads can resume.
+Each character draws on what they experienced or learned. Vary choices by purpose.
+Summarize authorized routine time to its narrated endpoint. Unresolved appointments remain plans.
+Stop at an interruption or a meaningful player decision. Leave that decision to the player.
+"""
+
 NARRATIVE_CONTRACT += """
 CONTINUITY: Director.continuity is optional pressure, never an event quota.
 Quiet conversation and atmosphere remain valid. Prefer grounded #68/#69 opportunities
@@ -628,6 +638,7 @@ PROSE_ONLY_OUTPUT = """DeepSeek authors the scene within supplied constraints; o
 without runtime labels, status reports, JSON or choice lists.
 """
 NARRATIVE_CONTRACT += NARRATIVE_STYLE_CONTRACT + PROSE_ONLY_OUTPUT
+CURRENT_NARRATIVE_CONTRACT += NARRATIVE_STYLE_CONTRACT + PROSE_ONLY_OUTPUT
 
 
 SEMANTIC_SLICE_CONTRACT = """

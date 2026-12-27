@@ -63,6 +63,16 @@ class CreationSettings(GenreConfig):
                     user_entities_over_target=fixed_core>core or fixed_secondary>secondary)
 
 
+def authoring_settings(settings):
+    """Project the effective preset without revalidating historical draft settings."""
+    result = {k:v for k,v in settings.items() if k not in (
+        'narrative_detail','portrait_style','narrative_pacing','narrative_risk')}
+    preset = CAST_PRESETS.get(result.get('cast_preset'))
+    if preset:
+        result.update(core_npcs=preset[0], secondary_npcs=preset[1])
+    return result
+
+
 def presentation_rule(mode):
     if mode=='realistic': return ''
     styles={'expressive':'Distinct, lively but plausible speech, gestures and emotions.',

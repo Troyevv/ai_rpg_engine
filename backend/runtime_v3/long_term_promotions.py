@@ -1,14 +1,14 @@
 """Bounded identity preparation for accepted long-term event proposals.
 
-The normal resolver still owns creation. A named incidental reference alone is
-not enough: a selected cause and a continued canonical role/relation are required.
+The normal resolver still owns creation. An active participant in a dated
+episode can become a recurring NPC without a separate job or relationship.
 """
 
 from backend.runtime_v3.models import identity
 from backend.runtime_v3.resolver import normalized
 
 
-def prepare(raw, snapshot, candidate_ids, *, full_cards=False):
+def prepare(raw, snapshot, candidate_ids, *, full_cards=False, episode=False):
     promotions = raw.records["promotions"]
     if len(promotions) > 2:
         raise ValueError("Не более двух новых личностей на группу исходов.")
@@ -71,7 +71,7 @@ def prepare(raw, snapshot, candidate_ids, *, full_cards=False):
             None,
         )
         creation = (row.get('character', {}).get('nature') or {}).get('creator_id')
-        if not (continuity or creation in snapshot['world_state']['characters']) or not source:
+        if not source or not (episode or continuity or creation in snapshot['world_state']['characters']):
             raise ValueError("Новый персонаж не нужен принятой роли или связи.")
         stable = identity("character", sorted(candidate_ids), name)
         if stable in snapshot["world_state"]["characters"]:
@@ -95,11 +95,15 @@ def prepare(raw, snapshot, candidate_ids, *, full_cards=False):
     return allowed
 
 
-def remap_references(value, remap):
+def remap_references(value, remap, field=None):
     if isinstance(value, str):
-        return remap.get(value, value)
+        if (field is None or field in ('id', 'participants', 'witnesses', 'perceived_by', 'characters',
+                                       'actors', 'actor', 'target', 'co_residents', 'agreed_by', 'scheduled_for')
+                or field.endswith(('_id', '_ids'))):
+            return remap.get(value, value)
+        return value
     if isinstance(value, list):
-        return [remap_references(v, remap) for v in value]
+        return [remap_references(v, remap, field) for v in value]
     if isinstance(value, dict):
-        return {k: remap_references(v, remap) for k, v in value.items()}
+        return {k: remap_references(v, remap, k) for k, v in value.items()}
     return value

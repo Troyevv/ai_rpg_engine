@@ -206,11 +206,13 @@ def run_job(path, job_id, handle):
             world_history['_milestone_query'] = milestone_reader(storage, before.get('history_head'))
             from backend.runtime_v3.personality import history_reader
             world_history['_development_query'] = history_reader(storage,before.get('history_head'))
-            from backend.runtime_v3.repository import continuity_reader, relationship_reader
+            from backend.runtime_v3.repository import continuity_reader, relationship_reader, event_reader
             world_history['_relationship_query'] = relationship_reader(storage, before.get('history_head'))
             world_history['_continuity_query'] = continuity_reader(storage, before.get('history_head'))
             version = config.get('_extraction_contract', 1)
             if version >= 9:
+                if version >= 11:
+                    world_history['_event_query'] = event_reader(storage, before.get('history_head'))
                 camera = before['world_state']['camera']
                 history, sequence = storage.context_history(job['save_id'], config.get('_published_scene',{}).get('turn_id',job['replaces_id']),
                     max(int(version >= 10),config.get('recent_turns',6)), camera.get('pov_actor_id') or camera.get('controlled_actor_id'),
@@ -219,6 +221,10 @@ def run_job(path, job_id, handle):
                     return storage.list_turns(job['save_id'], context=True,
                                               sequences={n for n in sequences if 0 <= n < sequence})
                 world_history['_literary_sources'] = literary_sources
+                if version >= 11:
+                    def literary_candidates(actor):
+                        return storage.literary_candidates(job['save_id'], sequence, actor)
+                    world_history['_literary_candidates'] = literary_candidates
             else:
                 history = storage.list_turns(job['save_id'], context=True)
                 if job['replaces_id'] is not None:
@@ -235,7 +241,7 @@ def run_job(path, job_id, handle):
                     skip_request = TimeSkipRequest(now, now+manual_skip['duration'], manual_skip.get('reason',''), 'manual')
                 else:
                     try:
-                        skip_request = parse_skip(job['user_text'], now, before['character_cards'])
+                        skip_request = parse_skip(job['user_text'], now, before['character_cards'], version=version)
                     except ValueError:
                         if version < 11:
                             raise
@@ -519,7 +525,7 @@ def run_job(path, job_id, handle):
                         ).resolve(raw)
                     if version >= 10:
                         from backend.runtime_v3.consequences import resolve_consequences
-                        raw, resolved = resolve_consequences(result,before['world_state'],narrative,sequence+1,suggestions,resolve, version=version, authored_scene=narrative_frame.scene_fields(frame or {}))
+                        raw, resolved = resolve_consequences(result,before['world_state'],narrative,sequence+1,suggestions,resolve, version=version, authored_scene=narrative_frame.scene_fields(frame or {}), planned_skip=skip_result)
                         if provider_warning:
                             resolved.warnings.append(provider_warning)
                     else:
@@ -606,13 +612,19 @@ def run_job(path, job_id, handle):
             from backend.runtime_v3.simulation import simulate
             stage_started=time.perf_counter()
             background_warnings=[]
-            state,history_batch=simulate(before,state,history_batch,context,config,generate,handle.cancelled,
-                warnings=background_warnings,on_repair=lambda detail: storage.record_repair(job_id,detail),
-                on_candidate=lambda messages,audit: storage.record_extraction_candidate(getattr(messages,'request_id',None),audit),
-                world_history={'events':world_history.get('events',[]),'_relationship_query':world_history['_relationship_query'],'_milestone_query':world_history['_milestone_query'],'_development_query':world_history['_development_query']})
-            if version >= 11:
-                from backend.services.smartphone import consider
-                consider(before,state,history_batch,config,generate,handle.cancelled,background_warnings)
+            # Commit the death and its consequences before any change of POV.
+            # Optional background observation requires a playable camera. Leave
+            # its causes pending for the next turn with the chosen protagonist.
+            if state['world_state']['meta'].get('protagonist_required'):
+                choices = []
+            else:
+                state,history_batch=simulate(before,state,history_batch,context,config,generate,handle.cancelled,
+                    warnings=background_warnings,on_repair=lambda detail: storage.record_repair(job_id,detail),
+                    on_candidate=lambda messages,audit: storage.record_extraction_candidate(getattr(messages,'request_id',None),audit),
+                    world_history={'events':world_history.get('events',[]),'_relationship_query':world_history['_relationship_query'],'_milestone_query':world_history['_milestone_query'],'_development_query':world_history['_development_query']})
+                if version >= 11:
+                    from backend.services.smartphone import consider
+                    consider(before,state,history_batch,config,generate,handle.cancelled,background_warnings)
             if version >= 10 and background_warnings:
                 changes['interpretation'] = 'partial'
                 changes['interpretation_warnings'].extend(background_warnings)

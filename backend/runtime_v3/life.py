@@ -106,11 +106,58 @@ def validate_life_state(state):
 
 
 def _proof(resolver, item):
-    from backend.runtime_v3.resolver import normalized
+    from backend.runtime_v3.resolver import matches_player_quote
     proof = item.get('player_evidence')
     return ((item.get('player_assertion') == 'explicit_choice' or
-             resolver.scene_version >= 10 and item.get('player_assertion') is None) and isinstance(proof,str)
-            and bool(normalized(proof)) and normalized(proof) in normalized(resolver.player_input))
+             resolver.scene_version >= 10 and item.get('player_assertion') is None)
+            and matches_player_quote(proof, resolver.player_input, resolver.scene_version))
+
+
+def _relation_choice(resolver, item):
+    """Some extractions put the verbatim player quote inside the phase evidence."""
+    if _proof(resolver, item):
+        return True
+    if (resolver.scene_version < 11 or resolver.mode != 'turn'
+            or item.get('player_assertion') not in (None, 'explicit_choice')
+            or item.get('kind') not in ('partner','engaged','spouse')):
+        return False
+    from backend.runtime_v3.resolver import normalized
+    if 'player_evidence' in item:
+        # A long action may be quoted as two literal excerpts separated by
+        # an editorial ellipsis. Recover the full span, including the gap.
+        proof = item['player_evidence']
+        if not isinstance(proof, str):
+            return False
+        left, gap, right = normalized(proof).replace(' … ', ' ... ').partition(' ... ')
+        source = normalized(resolver.player_input)
+        if not gap or not left or not right or not source.startswith(left) or not source.endswith(right):
+            return False
+        if len(left) + len(right) > len(source):
+            return False
+        item['player_evidence'] = resolver.player_input
+        return True
+    # Match quoted fields of the structured record to the submitted input.
+    # Do not parse the narrative, infer a relation from speech, or use an NPC's reply.
+    parts = normalized(item.get('evidence', '')).split('"')
+    if len(parts) % 2 == 0:
+        return False
+    source = normalized(resolver.player_input)
+    def quoted_by_player(quote):
+        # A fragment inside a different word is not a quotation of the player.
+        start = source.find(quote)
+        while start >= 0:
+            end = start + len(quote)
+            if ((not start or not source[start - 1].isalnum())
+                    and (end == len(source) or not source[end].isalnum())):
+                return True
+            start = source.find(quote, start + 1)
+        return False
+
+    quotes = [q.strip() for q in parts[1::2] if q.strip() and quoted_by_player(q.strip())]
+    if len(quotes) != 1:
+        return False
+    item['player_evidence'] = quotes[0]
+    return True
 
 
 def _transition(resolver, section, key, before, after, item):
@@ -225,7 +272,11 @@ def apply_life(resolver, raw):
                     if cid not in s['characters']: raise ValueError('unknown condition actor')
                     if resolver.mode == 'background' and cid == controlled: raise ValueError('protected background actor')
                     if old and old['status'] in ('resolved','cancelled'): raise ValueError('terminal condition: new phase needs new ID')
-                    if old is None and item.get('status','active') != 'active': raise ValueError('new condition must begin active')
+                    # A single dated episode can contain both onset and recovery.
+                    completed_in_period = (resolver.scene_version >= 11 and resolver.advance_period_id is not None
+                                           and item.get('duration') == 'temporary' and item.get('status') == 'resolved')
+                    if old is None and item.get('status','active') != 'active' and not completed_in_period:
+                        raise ValueError('new condition must begin active')
                     fields = deepcopy(old or dict(id=key,actor_id=cid,since=now))
                     for f in ('description','effects','duration','status','fact_id'):
                         if f in item:
@@ -255,7 +306,7 @@ def apply_life(resolver, raw):
                     ids = (fields.get('source_id'),fields.get('target_id'))
                     if any(not isinstance(c,str) or c not in s['characters'] for c in ids): raise ValueError('unknown relation actor')
                     if resolver.mode == 'background' and controlled in ids: raise ValueError('protected background relation')
-                    if not old and fields.get('kind') in VOLUNTARY and controlled in ids and not _proof(resolver,item):
+                    if not old and fields.get('kind') in VOLUNTARY and controlled in ids and not _relation_choice(resolver,item):
                         raise ValueError('voluntary relation needs explicit player choice')
                     if old and fields.get('status') == 'closed' and controlled in ids:
                         decision = item.get('decision_actor_id')

@@ -1,6 +1,24 @@
 import {gameAction} from './navigation';
 import {test,expect} from '@playwright/test';
 
+test('a submitted skip cannot supply the next player action', async ({page,request})=>{
+ const selected=await(await request.post('/test/seed')).json();
+ await page.addInitScript(s=>localStorage.setItem('selection',JSON.stringify(s)),selected);
+ await page.goto('/');
+ await page.getByRole('button',{name:'Начать игру',exact:true}).click();
+ await expect(page.locator('.choices button')).toHaveCount(6);
+ await gameAction(page,'Пропустить время');
+ await page.getByRole('button',{name:'+10 мин',exact:true}).click();
+ const reason=page.getByLabel('Причина (необязательно)',{exact:true});
+ await reason.fill('Иду на причал.');
+ await page.getByRole('button',{name:'Пропустить 0 ч 10 мин',exact:true}).click();
+ await expect(page.locator('.turn')).toHaveCount(2);
+ await expect(page.locator('.choices button')).toHaveCount(6);
+ await gameAction(page,'Пропустить время');
+ await expect(reason).toHaveValue('');
+ await expect(page.getByRole('button',{name:'Пропустить 1 ч 0 мин',exact:true})).toBeEnabled();
+});
+
 test('canonical date, observances and server time skip preview survive reload',async({page,request})=>{
  const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
  const selected=await(await request.post('/test/calendar-seed')).json();

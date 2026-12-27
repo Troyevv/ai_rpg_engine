@@ -2,7 +2,7 @@ import { Choice } from "@/components/ui/choice";
 import type {State} from './types';
 import {Input} from './components/ui/input';
 
-const actions = {engaged:'Помолвка',spouse:'Заключение брака',divorce:'Развод',parent:'Родство с ребёнком',
+const actions = {partner:'Начало отношений',engaged:'Помолвка',spouse:'Заключение брака',divorce:'Развод',parent:'Родство с ребёнком',
   move:'Постоянный переезд',hire:'Новая работа',leave_job:'Увольнение',death_notice:'Известие о смерти'} as const;
 type Action = keyof typeof actions;
 export type SocialEdit = {action:Action; actor_id:string; other_id:string; location_id:string; phase_id:string;
@@ -10,7 +10,7 @@ export type SocialEdit = {action:Action; actor_id:string; other_id:string; locat
 
 export function SocialCorrection({state,value,onChange}:{state:State;value:SocialEdit|null;onChange:(v:SocialEdit|null)=>void}) {
   const people=state.characters.map(c=><option key={c.id} value={c.id}>{c.name||'Без имени'}</option>);
-  const relationship=value&&['engaged','spouse','divorce','parent'].includes(value.action);
+  const relationship=value&&['partner','engaged','spouse','divorce','parent'].includes(value.action);
   const phases=(value?.action==='move'?state.residence_roles?.residences:state.residence_roles?.roles)?.filter(
     r=>r.actor_id===value?.actor_id&&r.status==='active'&&(value?.action==='move'||r.kind==='employment'))||[];
   return <fieldset>

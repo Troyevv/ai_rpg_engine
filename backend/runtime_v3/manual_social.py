@@ -13,7 +13,8 @@ def correct(world, batch, change, revision):
     other = change.get('other_id')
     action = change['action']
     observers = list(dict.fromkeys(change['known_by']))
-    participants = [actor, other] if action in ('engaged','spouse','divorce','parent') else [actor]
+    relation = action in ('partner','engaged','spouse','divorce','parent')
+    participants = [actor, other] if relation else [actor]
     if any(cid not in world['characters'] for cid in [*participants,*observers]):
         raise ValueError('Выбери существующих персонажей.')
     turn = world['meta']['turn_id']
@@ -31,7 +32,7 @@ def correct(world, batch, change, revision):
         # Knowing of a death never discloses its circumstances to a new observer.
         fid = death_notice_fact(actor)
         text = 'Смерть персонажа подтверждена.'
-    elif action in ('engaged','spouse','parent','divorce'):
+    elif relation:
         section, apply = 'social_relation_changes', apply_life
         if action == 'divorce':
             active = [r['id'] for r in world['objective_relations'].values() if r['status']=='active'

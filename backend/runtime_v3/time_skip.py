@@ -24,7 +24,7 @@ class TimeSkipRequest:
 NUMBERS = {'один':1,'одну':1,'два':2,'две':2,'три':3,'четыре':4,'пять':5,'шесть':6,'семь':7,'восемь':8,'девять':9,'десять':10,'двенадцать':12}
 
 
-def parse_skip(text, now, cards=()):
+def parse_skip(text, now, cards=(), *, version=1):
     text = text.strip().casefold().rstrip('.!')
     # Only a direct player action, never quoted dialogue, negation or a hypothetical.
     if re.search(r'[«»"?]|\b(?:не|если|бы|возможно)\b', text): return None
@@ -37,14 +37,22 @@ def parse_skip(text, now, cards=()):
     match = re.match(r'^(?:я )?(сплю|ложусь спать|жду|ожидаю|еду|иду|путешествую|следующие|пропускаю)\b', text)
     if not match: return None
     source = {'сплю':'sleep','ложусь спать':'sleep','жду':'wait','ожидаю':'wait','еду':'travel','иду':'travel','путешествую':'travel','следующие':'long_action','пропускаю':'narrative'}[match[1]]
-    duration = re.search(r'\b(\d+|'+'|'.join(NUMBERS)+r')\s+(минут\w*|час\w*|сут\w*|дн\w*)\b', text)
+    units = (r'минут[уы]?|час(?:а|ов)?|сутки|суток|день|дня|дней' if version >= 11
+             else r'минут\w*|час\w*|сут\w*|дн\w*')
+    duration = re.search(r'\b(\d+|'+'|'.join(NUMBERS)+r')\s+('+units+r')\b', text)
     target = None
+    until = None
     if duration:
+        if version >= 11:
+            # Only a duration attached to the command is a clock hint.
+            if text[match.end():duration.start()].strip(): return None
+            if source != 'long_action' and text[duration.end():].strip(): return None
         number = int(duration[1]) if duration[1].isdigit() else NUMBERS[duration[1]]
         target = now+number*(1 if duration[2].startswith('минут') else 60 if duration[2].startswith('час') else 1440)
     else:
         until = re.search(r'\bдо\s+(?:(следующего|завтрашнего)\s+|(завтра)\s+в\s+)?(\d{1,2}:\d{2}|вечера|утра|полуночи)\b', text)
         if until:
+            if version >= 11 and text[until.end():].strip(): return None
             clock = {'вечера':1080,'утра':420,'полуночи':0}.get(until[3])
             if clock is None:
                 hour, minute = map(int,until[3].split(':'))
@@ -70,6 +78,8 @@ def parse_skip(text, now, cards=()):
                     else:forms.add(first+'а')
                 if who[1] in forms:matches.append(card['id'])
             if len(matches)==1:waiting=matches[0]
+    if version >= 11 and until and text[match.end():until.start()].strip() and not waiting:
+        return None
     return TimeSkipRequest(now,target,reason,source,waiting) if target is not None else None
 
 
@@ -90,6 +100,33 @@ def plan_skip(state, request, *, version=1):
                 requested_duration=request.target_minute-request.start_minute, interrupted=bool(event) or stopped,
                 interruption_event_id=event['id'] if event else None, source=request.source,
                 background_results=[], background_candidates=len(candidates))
+
+
+def anchor_manual_endpoint(state, planned, scene):
+    """Anchor a completed manual skip to the planned civil day and clock."""
+    from backend.runtime_v3.calendar import current_time
+    if planned.get('source') != 'manual' or not isinstance(scene, dict):
+        return False
+    start = current_time(state, state['meta']['world_time'])
+    target = current_time(state, planned['actual_target'])
+    reached = scene.pop('reached_target', None)
+    if reached is False:
+        return False
+    elapsed = scene.get('elapsed_minutes')
+    if reached is True or (not scene.get('end_time') and type(elapsed) is int
+                           and 0 < elapsed < 1440 and elapsed < planned['elapsed_minutes']
+                           and (planned['elapsed_minutes'] - elapsed) % 1440 == 0):
+        # Some responses subtract only HH:MM and omit complete days.
+        scene['end_time'] = dict(day_offset=target['day'] - start['day'], time=target['time'])
+        scene['elapsed_minutes'] = planned['elapsed_minutes']
+        return True
+    if (target['day'] <= start['day'] or target['time'] >= start['time']
+            or scene.get('end_time') != dict(day_offset=0, time=target['time'])
+            or type(scene.get('elapsed_minutes')) is not int or scene['elapsed_minutes'] != 0):
+        return False
+    scene['end_time'] = dict(day_offset=target['day'] - start['day'], time=target['time'])
+    scene['elapsed_minutes'] = planned['elapsed_minutes']
+    return True
 
 
 def interpreted_skip(state, request, planned, elapsed):

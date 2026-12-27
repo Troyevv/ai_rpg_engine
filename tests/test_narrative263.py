@@ -209,6 +209,26 @@ def test_literary_tail_and_selected_archive_respect_actor_view():
     assert 'Секретная сцена Веры.' not in str(messages) and 'Внутренний монолог Тимура.' not in str(messages)
 
 
+def test_distinctive_player_phrase_recalls_full_scene_without_structured_event():
+    from long_world_fixture import long_world
+    snapshot, turns, history = long_world()
+    history['events'] = []
+    prose = 'Она поставила рябину в стакан. ' + 'Свет за рекой. ' * 135
+    action = 'Принёс веточки вместо цветов. Не показывать мой запрос.'
+    def candidates(actor):
+        assert actor == 'a'
+        return [(2, action, prose)]
+    history['_literary_candidates'] = candidates
+    history['_literary_sources'] = lambda ids: [dict(turns[0],sequence=2,user_text=action,assistant_text=prose)
+                                                for i in ids if i==2]
+    recent = [dict(turns[0],sequence=42,user_text='Что я подарил вместо цветов?',assistant_text='Она задумалась.')]
+    messages = build_context(snapshot,recent,'Жду ответа.','turn',131072,4096,world_history=history,
+                             extraction_contract=11,target_context_budget=18000)
+    assert 'поставила рябину в стакан' in str(messages)
+    assert 'Не показывать мой запрос' not in str(messages)
+    assert not history['events']
+
+
 def test_bounded_history_honors_jump_and_regeneration_cutoff(tmp_path):
     repo = Repository(tmp_path/'jump.sqlite')
     recorded = original('cafe')
@@ -232,6 +252,11 @@ def test_bounded_history_honors_jump_and_regeneration_cutoff(tmp_path):
     assert [row['id'] for row in rows] == [ids[0],*ids[7:10]]
     assert rows[0]['_temporal_only'] and rows[0]['_refreshed_situations'] == {actor}
     assert all(not r['_temporal_only'] for r in rows[1:])
+    with repo.connect() as db:
+        db.execute('UPDATE turns SET pov_actor_id=? WHERE id=?', ('other',ids[6]))
+        db.execute('UPDATE turns SET audience_json=? WHERE id=?', ('["other"]',ids[7]))
+    candidates = repo.literary_candidates(sid, next_sequence, actor)
+    assert [r['sequence']-first for r in candidates if r['sequence']>=first] == [9,8,5,4,3,2,1]
 
 
 def test_first_remote_provider_failure_commits_only_foreground(tmp_path):
@@ -426,6 +451,25 @@ def test_consent_uses_one_player_quote_and_does_not_infer_it_from_the_scene():
         assert bool(result.state['pregnancies'])==accepted
         if accepted:
             assert set(next(iter(result.state['pregnancies'].values()))['parent_ids'])=={'a','b'}
+
+
+def test_manual_partnership_survives_reload_only_for_named_observers(tmp_path):
+    from backend.api.schemas import CanonSocial
+    from devtools.narrative_test_world import load_fixture
+    from backend.runtime_v3.kinship import visible_relations
+    repo = Repository(tmp_path/'partners.sqlite')
+    sid = load_fixture(repo,'residence-roles')['save']
+    world = repo.get_snapshot(sid)['world_state']
+    pair = ['qa_timur','qa_marina']
+    change = CanonSocial(action='partner', actor_id=pair[0], other_id=pair[1],
+                         description='Решили быть парой.', known_by=pair)
+    repo.update_scene_meta(sid, dict(time='', location='', present_ids=world['camera']['present_character_ids'],
+                                    social=change.model_dump()), repo.get_save(sid)['revision'])
+    after = Repository(repo.path).get_snapshot(sid)['world_state']
+    for observer in pair:
+        assert any(r['kind']=='partner' and r['status']=='active' for r in visible_relations(after,observer))
+    assert not visible_relations(after,'qa_kirill')
+    assert after['relationships']==world['relationships']
 
 
 def test_manual_social_phases_share_revision_history_visibility_and_reload(tmp_path):

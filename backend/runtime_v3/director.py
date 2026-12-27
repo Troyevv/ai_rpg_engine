@@ -6,7 +6,7 @@ from backend.runtime_v3.continuity import due_births_in_scene_clock
 from backend.runtime_v3.calendar import scheduled_boundary as scheduled_due
 
 
-def plan(state, kind, history=None, scope=None):
+def plan(state, kind, history=None, scope=None, *, version=1):
     # All context consumers share the same resolver. Compatibility for direct callers.
     if scope is None:
         from backend.runtime_v3.scope import RelevanceResolver
@@ -57,13 +57,16 @@ def plan(state, kind, history=None, scope=None):
     scope.pacing_decision = scope.pacing_decision or evaluate(state, scope)
     from backend.runtime_v3.initiative import scene_plan
     if scope.initiative_decision is None: scope.initiative_decision = scene_plan(state, scope)
-    return dict(**scene_direction, continuity=continuity, scene_agency=scope.initiative_decision, narrative_policy=prompt_policy(scope.pacing_decision),recent_event_ids=scope.event_ids, actors=sorted(scope.relevant_actor_ids),
+    if version >= 11:
+        continuity = {k:v for k,v in continuity.items() if k != 'extra_llm_calls'}
+    return dict(**scene_direction, continuity=continuity, scene_agency=scope.initiative_decision, narrative_policy=prompt_policy(scope.pacing_decision, version=version),recent_event_ids=scope.event_ids, actors=sorted(scope.relevant_actor_ids),
         location_ids=scope.location_ids,
         acting_actor_ids=sorted(cid for cid in scope.present_actor_ids | scope.observed_actor_ids | scope.remote_actor_ids | scope.active_actor_ids if capabilities(state,cid)['can_act']),
         referenced_actor_ids=sorted(scope.referenced_actor_ids),
         triggers=(['camera_transition'] if kind in ('pov','background') else []) + (['scheduled_event_due'] if due else []),
         thread_ids=scope.thread_ids, due_event_ids=due,
-        instruction='Не двигай все линии сразу. Намерение и просроченный срок — не свершившийся факт.')
+        instruction=('Подсказки о возможностях сцены необязательны. ' if version >= 11 else 'Не двигай все линии сразу. ')
+                    + 'Намерение и просроченный срок — не свершившийся факт.')
 
 
 def background_candidate(before, after, considerations=None):

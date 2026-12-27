@@ -349,7 +349,7 @@ class DevelopmentEvidence(StrictModel):
     source_event_id: str
     source_turn: int = Field(ge=0)
     minute: int = Field(ge=0)
-    meaning: str = Field(min_length=1, max_length=300)
+    meaning: str = Field(min_length=1, max_length=1000)
     kind: Literal['behavior', 'experience', 'turning_point']
     player_owned: bool = False
     evidence: str = Field(min_length=1, max_length=1000)

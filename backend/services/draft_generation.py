@@ -22,12 +22,11 @@ def messages_for(repo,job,config):
     task=config['_draft_task'];wid=job['workspace_id']
     if task=='world':
         instructions=idea_text(repo,job,config)
-        from backend.services.world_creation_settings import CreationSettings
+        from backend.services.world_creation_settings import CreationSettings, authoring_settings
         settings=CreationSettings.model_validate(config.get('_creation_settings',{}))
-        instructions+='\nНастройки мира (явные поля календаря/начала приоритетны над идеей; остальные не переопределяют факты идеи): '+json.dumps(settings.model_dump(exclude_none=True,exclude={'narrative_detail','portrait_style'}),ensure_ascii=False)
+        instructions+='\nНастройки мира (явные поля календаря/начала приоритетны над идеей; остальные не переопределяют факты идеи): '+json.dumps(authoring_settings(settings.model_dump(exclude_none=True)),ensure_ascii=False)
         if settings.communication is not None:instructions+='\nТехнологии связи communication заданы явно: не меняй каналы, доставку и дату по жанру или эпохе. author_note — антураж, не разрешение включить канал.'
-        instructions+='\nЦелевой состав NPC: '+json.dumps(settings.cast_targets([]),ensure_ascii=False)
-        instructions+='\nЧисло NPC приблизительно и включает именованных. Выразительность меняет подачу. Темп и риск не задают прошлое.'
+        instructions+='\nЧисла core_npcs и secondary_npcs приблизительны и включают заданных автором NPC. Сохрани их всех, даже если их больше. Выразительность меняет подачу.'
         instructions+='\nПропускай необязательные пустые defaults и производные поля. Сохрани метаданные Motivation, факты, биографии и тайны.'
         instructions+='\nДополни исходную идею до готового к игре мира.'
         from backend.services.draft_initial import prompt_schema, compact_schema, SECRET_AUTHORING_RULES
@@ -35,10 +34,13 @@ def messages_for(repo,job,config):
         name='draft_world_prompt.md'
         selected=config['_prompts'][name]['content']
         author_prompt=(ROOT/name).read_text(encoding='utf-8') if is_builtin_prompt(name,selected) else selected
+        schema=prompt_schema(initial_portraits=True)
+        actor=schema['properties']['world']['properties']['characters']['additionalProperties']
+        actor['properties'].update(twin_group={'type':'string'},birth_date_unknown={'type':'boolean'})
         system=(author_prompt+'\nФормат ответа задаёт текущая схема ниже.\n'+SECRET_AUTHORING_RULES
                 +'\nportrait_traits описывает доступные изображаемые признаки Внешности с учётом роли, возраста и одежды. Пропусти тайны и неизвестные черты. Для nonhuman пропусти portrait_traits при любом облике. Выбери campaign.portrait_profile по эпохе.'
                 +'\n\nКаноническая JSON Schema WorldState:\n'
-                +json.dumps(compact_schema(prompt_schema(initial_portraits=True), dense=True),ensure_ascii=False,separators=(',',':')))
+                +json.dumps(compact_schema(schema, dense=True),ensure_ascii=False,separators=(',',':')))
         return [{'role':'system','content':system},
                 {'role':'user','content':instructions}]
     draft=repo.draft(wid,author=True);state=draft['state']
@@ -236,14 +238,19 @@ def run(preparation,jid,config,api_key,handle,loaded,stream_fn):
                     raw['creation_settings']=config.get('_creation_settings',{})
                     raw.pop('authoring',None)  # Model cannot mint server provenance.
                     actors=raw.get('world',{}).get('characters',{}) if isinstance(raw.get('world'),dict) else {}
+                    from backend.services.draft_intake import birth_hints, motivations
                     for actor in (actors.values() if isinstance(actors,dict) else []):
                         if isinstance(actor,dict):
                             for reserved in ('birth_date_provenance','procedural_portrait','portraits','portrait_mode'):
                                 actor.pop(reserved,None)
+                            birth_hints(actor)
                         if isinstance(actor,dict) and isinstance(actor.get('birth_provenance'),dict) and actor['birth_provenance'].get('source') in ('manual','authoring_automatic'):
                             actor['birth_provenance'].pop('source')
-                    from backend.services.draft_intake import motivations
                     raw=motivations(raw)
+                    if advisory_policy and isinstance(raw.get('world'),dict):
+                        from backend.services.draft_intake import private_fact_metadata
+                        omitted=private_fact_metadata(raw['world'])
+                        if omitted: journal['private_fact_warnings']=omitted
                 else:raw.setdefault('creation_settings',config.get('_creation_settings',{}))
                 from backend.services.communication_profile import apply_explicit
                 if not (recovered_candidate and advisory_policy):raw=apply_explicit(raw)

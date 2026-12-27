@@ -129,8 +129,19 @@ def intercourse(r, c, event):
         return
     if c['kind']=='encounter_ended': raise ValueError('unknown encounter')
     # One continuous encounter is one attempt, even if Extraction changes a label.
-    if any(not x['closed'] and set(x['participants'])==set(pair) for x in s['reproductive_events'].values()):
-        raise ValueError('continuous encounter already processed; close it before a new encounter')
+    for previous in s['reproductive_events'].values():
+        if previous['closed'] or set(previous['participants']) != set(pair):
+            continue
+        # A separate dated event days later is not a continuation. Use
+        # the earliest possible time, never merely the end of a time skip.
+        earliest = event.get('minute')
+        if earliest is None:
+            earliest = r.before['meta']['world_time']
+        if (r.scene_version >= 11 and earliest - previous['latest_minute'] >= 1440
+                and previous['source_event_id'] != event['id']):
+            previous['closed'] = True
+        else:
+            raise ValueError('continuous encounter already processed; close it before a new encounter')
     policy=s['reproduction_policy']
     for cid in pair:
         actor=s['characters'][cid]
@@ -188,6 +199,8 @@ def intercourse(r, c, event):
 
 def naming(r,c,event):
     s=r.state; p=s['pregnancies'].get(c['pregnancy_id'])
+    if r.scene_version >= 11 and 'имя' in c['components'] and 'given_name' not in c['components']:
+        c['components']['given_name'] = c['components'].pop('имя')
     if not p or c['child_id'] not in {x['id'] for x in p['children']}: raise ValueError('ambiguous or unknown child target')
     decision=set(c['decision_actor_ids'])
     if not decision <= set(p['parent_ids']): raise ValueError('unestablished decision maker')
@@ -206,6 +219,13 @@ def naming(r,c,event):
     if c['status']!='cancelled' and ((not c['components'] and not (c['delegated_to'] and c['status']=='proposed')) or len(c['components'])>8 or any(not k.strip() or not v.strip() or len(v)>200 for k,v in c['components'].items())):
         raise ValueError('explicit identity components required')
     nid=c['id'] if c['id'] in s['naming_decisions'] else identity('name',c['id']); existing=s['naming_decisions'].get(nid)
+    if (r.scene_version >= 11 and existing and existing in prior and existing['status']=='proposed'
+            and c['status']=='agreed' and c['replaces'] in (None, nid)):
+        # Extraction often references the proposal itself. Keep both phases
+        # with distinct provenance and a stable ID on repeated delivery.
+        c['replaces'] = nid
+        nid = identity('name', nid, 'agreed')
+        existing = s['naming_decisions'].get(nid)
     if existing:
         if any(existing[k]!=c[k] for k in ('pregnancy_id','child_id','components','status','display_name','delegated_to')):
             raise ValueError('name decision identity conflict; use replaces')
@@ -224,6 +244,10 @@ def naming(r,c,event):
     fact(s,fid,p['parent_ids']+([c['child_id']] if c['child_id'] in s['characters'] else []),'naming',nid,c['evidence'])
     _transition(r,'naming',nid,None,dict(rec,character_ids=p['parent_ids']),c)
     if replaced: _transition(r,'naming',replaced['id'],old_replaced,dict(replaced,character_ids=p['parent_ids']),c)
+    if r.scene_version >= 11 and c['status']=='agreed':
+        # The people who actually made this decision know the chosen name.
+        # A parent who delegated and wasn't present does not learn it remotely.
+        event = dict(event, witnesses=sorted(set(event['witnesses']) | (participating & set(event['participants']))))
     reveal(r,event,[fid])
     if p['status']=='born' and c['status']=='agreed': apply_identity(r,p,c['child_id'],rec)
 
@@ -286,6 +310,22 @@ def apply_births(resolver, raw, events):
                   index=index, path=f'births[{index}]', action='extraction_repair')
 
 
+def delivery_window_start(state, process, due):
+    """The standard game calendar treats the last week as a delivery window.
+
+    Only a completed birth can supply an earlier date. The due process
+    still runs at the same deadline if there was no delivery. Custom
+    gestation lengths and nonstandard clocks retain their exact timing.
+    """
+    origin = process.get('conception_minute')
+    if origin is None:
+        origin = process['latest_minute']
+    if (origin is not None and not process.get('local_due') and due - origin == 280 * 1440
+            and profile_of(state).get('system') != 'custom'):
+        return due - 7 * 1440
+    return due
+
+
 def birth(r,c,event):
     s=r.state;p=s['pregnancies'].get(c['pregnancy_id'])
     if not p: raise ValueError('unknown pregnancy')
@@ -297,7 +337,8 @@ def birth(r,c,event):
     now=event.get('minute',s['meta']['world_time'])
     if not r.before['meta']['world_time']<=now<=s['meta']['world_time']: raise ValueError('birth minute outside accepted interval')
     due = pregnancy_deadline(r.before, r.before['pregnancies'][p['id']]) if p['id'] in r.before['pregnancies'] else pregnancy_deadline(s,p)
-    if due is None or now<due: raise ValueError('pregnancy is not due under configured game policy')
+    earliest = delivery_window_start(s, p, due) if due is not None and r.scene_version >= 11 else due
+    if earliest is None or now<earliest: raise ValueError('pregnancy is not due under configured game policy')
     if c['location_id'] is not None and c['location_id'] not in s['locations']: raise ValueError('unknown birth location')
     parents=p['parent_ids']
     if r.scene_version >= 10 and not parents:
@@ -550,6 +591,30 @@ def context_projection(state, relevant, observer, extraction=False):
     return result
 
 
+def pregnancy_authoring_context(state, scope):
+    """Private clock for the author. No child records, parentage or implied discovery."""
+    focus = scope.present_actor_ids | scope.active_actor_ids | scope.observed_actor_ids
+    rows = []
+    now = state['meta']['world_time']
+    for process in state['pregnancies'].values():
+        actor = process['gestational_actor_id']
+        if process['status'] != 'active' or actor not in focus:
+            continue
+        due = pregnancy_deadline(state, process)
+        if due is None or due <= now:
+            continue
+        known = [cid for cid in sorted(focus)
+                 if state['knowledge'].get(cid+':'+process['fact_id'],{}).get('status')=='known']
+        clock = dict(actor_id=actor, due=current_time(state,due)['summary'], known_by=known)
+        if not process.get('local_due'):
+            clock['days_until_due'] = (due-now+1439)//1440
+            if process.get('conception_minute') is not None:
+                weeks, days = divmod((now-process['conception_minute'])//1440, 7)
+                clock['elapsed_at_scene_start'] = dict(weeks=weeks, days=days)
+        rows.append(clock)
+    return rows
+
+
 def birth_authoring_context(state, scope):
     """A scoped author constraint, never a POV fact or automatic disclosure.
 
@@ -654,7 +719,7 @@ def birth_name(state,cid,observer):
     # Canonical unnamed is None. This is only an authorized read projection.
     name=None
     for decision in state['naming_decisions'].values():
-        if decision['child_id']==cid and decision.get('established') and state['knowledge'].get(
-                str(observer)+':'+decision['fact_id'],{}).get('status')=='known':
+        if decision['child_id']==cid and decision.get('established') and (cid == observer or state['knowledge'].get(
+                str(observer)+':'+decision['fact_id'],{}).get('status')=='known'):
             name=decision['display_name'] or decision['components'].get('given_name') or name
     return name or ''

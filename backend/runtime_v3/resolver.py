@@ -20,6 +20,19 @@ def normalized(text):
     return ' '.join(value.split())
 
 
+def matches_player_quote(quote, player_input, version):
+    """Extraction may wrap a verbatim excerpt in one pair of quotation marks."""
+    if not isinstance(quote, str) or not (value := normalized(quote)):
+        return False
+    source = normalized(player_input)
+    if value in source:
+        return True
+    if version >= 11 and len(value) > 2 and value[0] == value[-1] == '"':
+        excerpt = value[1:-1].strip()
+        return bool(excerpt) and excerpt in source
+    return False
+
+
 @dataclass
 class ResolvedTurn:
     state: dict
@@ -415,6 +428,7 @@ class StateResolver:
             from backend.runtime_v3.calendar import update_developmental_stages
             update_developmental_stages(s, self.history.state_changes)
         moves = {}
+        episode_origins = {}
         movement_errors, invalid_moves, invalid_route_actors = [], set(), set()
         for i, item in self.records(raw,'movements'):
             try:
@@ -430,6 +444,32 @@ class StateResolver:
                     fatal('Перемещение требует завершённого прибытия.', 'movement_assertion_invalid', repairable=True,
                           section='movements', index=i, field='assertion', entity=cid)
                 target = item.get('to_location_id')
+                if (departure and self.scene_version >= 11 and self.advance_period_id
+                        and cid not in moves and s['characters'][cid]['location_id'] is None
+                        and item.get('from_location_id') is None and type(item.get('order')) is int):
+                    # The prior snapshot can predate this visit by months.
+                    origins = {e['location_id'] for e in raw.records['events']
+                               if e.get('medium') == 'observation' and cid in e.get('participants', [])
+                               and type(e.get('order')) is int and e['order'] < item['order']
+                               and e.get('location_id') in s['locations']}
+                    # A speaker can leave immediately after talking in person
+                    # to someone explicitly still at the stated endpoint.
+                    # A witness, a call or a later arrival supplies no origin.
+                    ending = ((raw.semantic_candidate or {}).get('scene', {}).get('ending') or {})
+                    if (ending.get('location_id') == lid and lid in s['locations']
+                            and cid not in present and isinstance(ending.get('present_ids'), list)):
+                        stationary = set(present).intersection(ending['present_ids'])
+                        stationary.difference_update(m.get('actor_id') for m in raw.records['movements']
+                                                     if m.get('order',0) >= item['order'])
+                        for e in raw.records['events']:
+                            if (e.get('interaction_channel') == 'physical' and e.get('actor_id') == cid
+                                    and e.get('order') == item['order'] - 1
+                                    and stationary.intersection(e.get('target_ids', []))
+                                    and e.get('location_id') in (None, lid)):
+                                origins.add(lid)
+                    if len(origins) == 1:
+                        episode_origins[cid] = origins.pop()
+                        item = dict(item, from_location_id=episode_origins[cid])
                 if departure and (target is not None or not isinstance(item.get('from_location_id'), str)):
                     fatal('Уход без известного назначения требует to_location_id=null и известного from_location_id.',
                           'movement_endpoint_invalid', repairable=True, section='movements', index=i, field='to_location_id', entity=cid)
@@ -467,7 +507,7 @@ class StateResolver:
                         fatal('конечное перемещение участника противоречит final_scene',
                               'scene_movement_conflict', repairable=True, entity=cid,
                               scene_location_id=lid, movement_location_id=route[-1][1])
-                origin = s['characters'][cid]['location_id']
+                origin = episode_origins.get(cid, s['characters'][cid]['location_id'])
                 for order,target,evidence,item in route:
                     if 'from_location_id' in item and item['from_location_id'] != origin:
                         fatal('Исходное место маршрута противоречит канону.', 'movement_origin_invalid', repairable=True, section='movements', entity=cid)
@@ -540,7 +580,16 @@ class StateResolver:
             entry = self.typed(Fact,fields,'facts',i, required_code='fact_invalid' if self.semantic_slice else None)
             if entry:
                 for cid in entry['character_ids'] + entry['secret_subject_ids'] + entry['secret_keeper_ids'] + entry['secret_biography_ids']: self.actor(cid,'facts',i)
-                if entry['id'] in s['facts'] and entry != s['facts'][entry['id']]:
+                previous = s['facts'].get(entry['id'])
+                if (self.scene_version >= 11 and self.advance_period_id and previous
+                        and not previous['character_ids'] and entry['character_ids']
+                        and dict(entry, character_ids=[]) == previous):
+                    # A repeated proposition with subject tags is still the
+                    # original fact. Tags neither modify it nor add listeners.
+                    self.warn('facts', i, 'Сохранены исходные связи повторённого факта.',
+                              field='character_ids', code='repeated_fact_subjects')
+                    continue
+                if previous and entry != previous:
                     fatal('конфликт canonical fact ID','canonical_id_conflict',repairable=True,entity=entry['id'])
                 if entry['id'] not in s['facts'] and getattr(self,'remote_origin_id',None):
                     entry['origin_remote_event_id']=self.remote_origin_id
@@ -599,6 +648,16 @@ class StateResolver:
                 event['during_event_id'] = identity('event',self.turn_id,route_id,self.narrative,self.event_namespace) if self.event_namespace else identity('event',self.turn_id,route_id,self.narrative)
             if self.semantic_slice and item.get('information_source'):
                 event['information_source'] = deepcopy(item['information_source'])
+            if self.scene_version >= 11 and raw.semantic_candidate:
+                # Preserve the typed result in History. A planned or attempted
+                # interaction must not be remembered as a completed one.
+                source = raw.event_sources.get(i, {})
+                if source.get('section') == 'scene_steps':
+                    step = raw.semantic_candidate['scene_steps'][source['index']]
+                    if step['kind'] == 'interaction':
+                        event['interaction_outcome'] = step['outcome']
+                    elif step['kind'] == 'movement':
+                        event['movement_assertion'] = step['assertion']
             if item.get('interaction_channel') is not None:
                 event['interaction_channel']=item['interaction_channel']
             if 'minute' in item and type(item['minute']) is int and scene_start <= item['minute'] <= scene_end:
@@ -740,8 +799,10 @@ class StateResolver:
         apply_clock_changes(self,raw)
         from backend.runtime_v3.initiative import validate_actions
         validate_actions(self, raw, events)
-        from backend.runtime_v3.residence import apply_residence
+        from backend.runtime_v3.residence import apply_residence, close_deceased_phases
         apply_residence(self,raw)
+        if self.scene_version >= 11:
+            close_deceased_phases(self,raw)
         for i, item in self.records(raw,'character_changes',evidence=False):
             cid = self.actor(item.get('id'),'character_changes',i)
             actor = s['characters'][cid]
@@ -758,7 +819,10 @@ class StateResolver:
                     if not self.supported(item):
                         raise ValueError('birth date must be explicitly stated in evidence')
                     from backend.runtime_v3.birth_identity import establish_birth_date
-                    establish_birth_date(self, cid, birth, item['evidence'])
+                    correction = (self.scene_version >= 11 and actor.get('birth_date') is not None
+                                  and item.get('corrects_birth_date') == actor['birth_date']
+                                  and actor.get('birth_date_provenance', {}).get('source') == 'extraction')
+                    establish_birth_date(self, cid, birth, item['evidence'], correct_initial=correction)
                 except (ValueError,TypeError):
                     self.warn('character_changes',i,'дата рождения не подтверждена или некорректна','birth_date',cid)
             if actor['developmental_stage']=='infant':
@@ -786,7 +850,14 @@ class StateResolver:
                     proof=evidence.get(key) if isinstance(evidence,dict) else None
                     if proof is None and isinstance(item.get('evidence'),str):
                         proof=item['evidence'] if key=='emotion' else [item['evidence']]
-                    if not supported_player_field(key,value,active_texts(actor[key]) if key != 'emotion' else actor[key],self.player_input,proof,emotion_assertion=item.get('emotion_assertion')):
+                    if self.scene_version >= 11 and key != 'emotion':
+                        from backend.runtime_v3.lifecycle import player_list_change
+                        value = player_list_change(key, actor[key], value, self.player_input, proof,
+                                                   infer_source=not evidence or key not in evidence)
+                        supported = value is not None
+                    else:
+                        supported = supported_player_field(key,value,active_texts(actor[key]) if key != 'emotion' else actor[key],self.player_input,proof,emotion_assertion=item.get('emotion_assertion'))
+                    if not supported:
                         self.warn('character_changes',i,'состояние controlled actor не задано игроком',key,cid,'controlled_actor_unsupported'); continue
                 elif not self.supported(item):
                     self.warn('character_changes',i,'нет подтверждённого источника',key,cid,'evidence_unsupported'); continue
@@ -823,6 +894,8 @@ class StateResolver:
                 if entry['discovered_by'] is not None and source:
                     from backend.runtime_v3.secrets import visible_fact_ids
                     for witness in source.get('witnesses', []):
+                        if self.scene_version >= 11 and 'perceived_by' in item and witness not in item['perceived_by']:
+                            continue
                         if (not self.observed or self.mode == 'background') and witness in self.protected_knowledge_actor_ids:
                             continue
                         view = dict(s, camera=dict(s['camera'], controlled_actor_id=witness))

@@ -42,6 +42,20 @@ def additions(state):
         change('/world/threads/rebuild',dict(id='rebuild',description='Судьба мастерской после пожара.',state='Инструменты спасены; ремонт не оплачен.',status='active',character_ids=['craftswoman',other],visible_to_ids=['craftswoman'],relevance=.6,last_event_id='fire'))]
 
 
+def test_new_creative_card_supplies_identity_for_related_records_and_own_secret():
+    state=candidate()
+    changes=additions(state)
+    changes.pop(1)
+    changes.append(change('/world/facts/debt',dict(id='debt',text='У Веры долг.',secret=True,
+        story_secret=True,secret_keeper_ids=['craftswoman'],character_ids=['craftswoman'],evidence=[])))
+    enhanced,_=apply_proposal(state,proposal(state,changes))
+    world=enhanced['world']
+    assert world['characters']['craftswoman']['id']=='craftswoman'
+    assert world['knowledge']['craftswoman:debt']['status']=='known'
+    assert world['roles']['craft']['actor_id']=='craftswoman'
+    assert 'craftswoman' not in state['world']['characters']
+
+
 def test_atomic_related_additions_provenance_and_idempotent_resume():
     state=candidate();old=deepcopy(state);journal={};calls=[];checkpoints=[]
     def call(slot,messages):

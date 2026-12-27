@@ -127,17 +127,40 @@ class PeriodAuthority:
             pair = {row['source_id'], row['target_id']}
             if self.actor not in pair:
                 continue
-            if row['kind'] in ('spouse', 'partner', 'engaged') and any(
-                    not capabilities(result.state, cid)['adult_eligible'] for cid in pair):
+            def eligible(cid):
+                caps = capabilities(result.state, cid)
+                if caps['adult_eligible']:
+                    return True
+                actor = result.state['characters'][cid]
+                # Agreeing to date does not establish an NPC's age. A new
+                # character may have only a name and a card, as in a turn.
+                if (self.interval and resolver.scene_version >= 11 and row['kind'] == 'partner'
+                        and cid != self.actor and caps['can_act'] and actor['developmental_stage'] == 'unknown'):
+                    from backend.runtime_v3.space_time import experienced_age
+                    age = experienced_age(result.state, actor)
+                    return age is None or age >= 18
+                return False
+            if row['kind'] in ('spouse', 'partner', 'engaged') and not all(map(eligible, pair)):
                 if self.interval:
                     from backend.services.world_delta_errors import StructuralDeltaError
-                    raise StructuralDeltaError('Участники не достигли возраста партнёрства.',
+                    raise StructuralDeltaError('Проверь стадию развития и возможность выбора участников. '
+                                               'Для установленного взрослого укажи life_changes.developmental_stage=adult.',
                                                'lta_partnership_ineligible',section='social_relation_changes')
                 raise AgencyBoundary('lta_partnership_ineligible')
             other = next(iter(pair - {self.actor}))
             # An offer, co-presence or the hero's own assent cannot stand in
             # for the other participant's completed response to this hero.
             source = resolver.source_raw.semantic_candidate or {}
+            if self.interval and resolver.scene_version >= 11 and any(
+                    change.get('assertion') == 'established' and change.get('kind') == row['kind']
+                    and change.get('status', 'active') == 'active'
+                    and {change.get('source_id'), change.get('target_id')} == pair
+                    and pair <= set(change.get('perceived_by', []))
+                    and isinstance(change.get('evidence'), str) and change['evidence'].strip()
+                    for change in source.get('social_relation_changes', [])):
+                # Extraction explicitly states that both parties established
+                # this relation. A duplicate NPC dialogue step adds no outcome.
+                continue
             completed = {identity('scene-step', self.turn, resolver.event_namespace, step['id'])
                          for step in source.get('scene_steps', [])
                          if step['id'] in assessment.assent_steps and step.get('kind') == 'interaction'
@@ -157,6 +180,9 @@ EXTRACTION_INSTRUCTION = (
     'Оцени всю сцену, включая открытый выбор и поступки в прозе. domains: relocation, career, '
     'relationships, family, appearance, personality, commitments. choice: external (обстоятельства), '
     'routine (быт), significant или irreversible. Отметь нарушение любого явного запрета. '
+)
+
+ASSENT_INSTRUCTION = (
     'Для новой добровольной связи укажи в assent_steps ID завершённого interaction второго участника с героем, с его '
     'собственным согласием. Желание героя, присутствие или молчание другого не доказывают согласие.'
 )

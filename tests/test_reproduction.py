@@ -130,6 +130,47 @@ def naming(s,status='agreed',**changes):
     return run(s,'naming_decisions',[row],text=NAME,player=NAME)
 
 
+def test_agree_on_proposed_name_after_birth_without_a_second_extraction_id():
+    from backend.runtime_v3.reproduction import birth_name
+    proposal = naming(conceive().state, 'proposed', components={'имя':'Анна'}, decision_actor_ids=['b'])
+    born = deliver(proposal.state).state
+    previous, = born['naming_decisions'].values()
+    cid = previous['child_id']
+    row = dict(id=previous['id'], pregnancy_id=previous['pregnancy_id'], child_id=cid,
+               components={'имя':'Анна'}, status='agreed', source_event_id='event',
+               decision_actor_ids=['a','b'], evidence=NAME, player_evidence=NAME)
+    result = run(born,'naming_decisions',[row],text=NAME,player=NAME,witnesses=['b'],scene_version=11)
+    s = result.state
+    assert s['characters'][cid]['display_name'] == 'Анна', result.warnings
+    assert s['naming_decisions'][previous['id']]['status'] == 'replaced'
+    agreed, = [n for n in s['naming_decisions'].values() if n['status']=='agreed']
+    assert agreed['replaces'] == previous['id']
+    assert [birth_name(s,cid,viewer) for viewer in 'abc'] == ['Анна','Анна','']
+    assert birth_name(s,cid,cid) == 'Анна'
+    assert born['characters'][cid]['display_name'] is None
+
+
+@pytest.mark.parametrize('link', ['omitted','proposal','unknown'])
+def test_naming_compiles_its_own_event_but_keeps_explicit_links(link):
+    from backend.runtime_v3.consequences import resolve_consequences
+    from backend.runtime_v3.player_actions import resolver_options
+    proposal = naming(conceive().state, 'proposed', decision_actor_ids=['b'])
+    born = deliver(proposal.state).state
+    previous, = born['naming_decisions'].values()
+    row = dict(id=previous['id'], replaces=previous['id'], pregnancy_id=previous['pregnancy_id'],
+               child_id=previous['child_id'], components={'given_name':'Лея'}, status='agreed',
+               decision_actor_ids=['a','b'], evidence=NAME, player_evidence=NAME)
+    if link != 'omitted':
+        row['source_event_id'] = previous['source_event_id'] if link=='proposal' else 'unknown'
+    turn = born['meta']['turn_id'] + 1
+    def apply(raw):
+        return StateResolver(born, NAME, NAME, turn_id=turn,
+                             **resolver_options(born, NAME, contract_version=11)).resolve(raw)
+    result = resolve_consequences(dict(naming_decisions=[row]),born,NAME,turn,[],apply,version=11)[1]
+    child = result.state['characters'][previous['child_id']]
+    assert child['display_name'] == (None if link=='unknown' else 'Лея'), result.warnings
+
+
 def test_names_agency_proposals_agreement_and_family_rules():
     base=conceive().state
     proposed=naming(base,'proposed'); born=deliver(proposed.state)
@@ -199,6 +240,24 @@ def test_existing_qa_world_extended_and_ordinary_game_cycle(tmp_path,checkpoint,
     ordinary_job(repo,sid)
     assert repo.get_snapshot(sid)['world_state']['pregnancies']==saved['world_state']['pregnancies']
     repo.rollback_last(sid);assert repo.get_snapshot(sid)==saved
+
+
+def test_new_encounter_days_later_does_not_need_a_separate_closing_turn():
+    s = state()
+    s['reproduction_policy']['unprotected'] = 0.0
+    first = conceive(s).state
+    eid, = first['reproductive_events']
+    later = run(first, elapsed=2880).state
+    def attempt(**changes):
+        second = service(id='another', source_event_id='later', **changes)
+        raw = dict(final_scene=dict(location_id='home',present_character_ids=['a','b'],elapsed_minutes=0),
+                   events=[dict(id='later',text=TEXT,evidence=TEXT,participants=['a','b'],witnesses=['a','b'],
+                                fact_ids=[],medium='observation')], reproductive_events=[second])
+        return StateResolver(later,TEXT,TEXT,scene_version=11).resolve(raw).state['reproductive_events']
+    assert attempt(consent_actor_ids=['a']) == first['reproductive_events']
+    events = attempt()
+    assert len(events)==2 and events[eid]['closed']
+    assert not first['reproductive_events'][eid]['closed']
 
 
 def test_canonical_encounter_id_closes_and_replays_without_reroll():
@@ -407,6 +466,71 @@ def test_same_character_later_develops_through_67_and_branch_appearance_boundary
     assert evolved.state['characters'][cid]['birth_provenance']==born.state['characters'][cid]['birth_provenance']
     later=deepcopy(branch);later['world_state']=evolved.state
     assert appearance_adapter(later,cid)==boundary
+
+
+def test_parent_and_child_in_current_input_respect_individual_knowledge():
+    from backend.runtime_v3.long_term_calendar import episode_calendar
+    s = deliver(naming(conceive().state).state).state
+    edge = next(r for r in s['objective_relations'].values() if r['kind']=='parent' and r['source_id']=='a')
+    def parents():
+        messages = build_context(snap(s), [], 'Что с ребёнком?', 'turn', 131072, 4096, extraction_contract=11)
+        current = json.loads(next(m['content'].split('\n',1)[1] for m in messages
+                                  if m['content'].startswith('Текущий ввод')))
+        return [r['родитель'] for r in current.get('family',[]) if r['ребёнок']=='Мира']
+    name = s['characters']['a']['display_name']
+    assert name in parents()
+    now = s['meta']['world_time']
+    assert edge['target_id'] in episode_calendar(s,now,now+1440,{'a'},'a')['ages']
+    del s['knowledge']['a:'+edge['fact_id']]
+    assert name not in parents()
+    assert edge['target_id'] not in episode_calendar(s,now,now+1440,{'a'},'a')['ages']
+
+
+def test_grown_participant_is_present_even_if_you_never_learned_their_birth():
+    from backend.runtime_v3.context import canonical_slice, family_witnesses
+    from backend.runtime_v3.scope import ContextScope
+    s = deliver(naming(conceive().state).state).state
+    child = next(iter(s['pregnancies'].values()))['children'][0]['id']
+    s['characters'][child]['developmental_stage']='adult'
+    s['camera'].update(controlled_actor_id='c',pov_actor_id='c',present_character_ids=['a','c',child])
+    s['characters']['b'].update(life_status='dead',death_date='2026-01-08',life_fact_id='death')
+    s['knowledge']['a:death']=dict(actor_id='a',fact_id='death',status='known')
+    scope=ContextScope('c',relevant_actor_ids={'a','b','c',child},present_actor_ids={'a','c',child})
+    current=canonical_slice(s,scope,version=11)
+    assert child in current['camera']['present_character_ids']
+    assert current['characters'][child]==dict(id=child,developmental_stage='adult')
+    assert not any(e['target_id']==child for e in current['objective_relations'])
+    row, = family_witnesses(current,s,'c')
+    assert row['speaker']=='a' and row['age_in_days_at_death']=={'b':6}
+    current['camera']['present_character_ids'].remove('a')
+    assert not family_witnesses(current,s,'c')
+
+
+def test_short_lifetime_dates_require_known_death_and_visible_birth():
+    from backend.runtime_v3.context import childhood_dates
+    s = deliver(naming(conceive().state).state).state
+    child = next(iter(s['pregnancies'].values()))['children'][0]['id']
+    current = dict(characters={child:dict(id=child,display_name='Мира',birth_time='09:00',birth_date='2030-06-02'),
+                               'b':dict(id='b',display_name='Иван',death_date='2030-06-08')})
+    s['characters']['b']['life_fact_id'] = 'death'
+    assert childhood_dates(current,s,'a') == []
+    s['knowledge']['a:death'] = dict(status='known')
+    assert childhood_dates(current,s,'a')[0]['дней_от_рождения_до_смерти'] == 6
+    del current['characters'][child]['birth_time']
+    assert childhood_dates(current,s,'a') == []
+
+
+def test_birth_clock_in_author_context_requires_visible_child():
+    s = deliver(conceive().state).state
+    p, = s['pregnancies'].values()
+    cid = p['children'][0]['id']
+    def context():
+        messages = build_context(snap(s),[],'Что с ребёнком?','turn',131072,4096,extraction_contract=11)
+        return json.loads(next(m['content'].split('\n',1)[1] for m in messages
+                               if m['content'].startswith('Текущее состояние / GM-only')))['characters']
+    assert '00:00' in context()[cid]['birth_time']
+    del s['knowledge']['a:'+s['characters'][cid]['life_fact_id']]
+    assert cid not in context()
 
 
 def test_later_life_fact_does_not_disclose_birth_or_replace_its_knowledge():

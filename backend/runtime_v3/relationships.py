@@ -41,15 +41,14 @@ def blocked(event, key, receipts):
 
 
 def apply_relationships(resolver, raw, current_events=None):
-    from backend.runtime_v3.resolver import normalized
+    from backend.runtime_v3.resolver import matches_player_quote
     section = 'relationship_changes'
     def player_owned(item):
         quote = item.get('player_evidence') if isinstance(item, dict) else None
         return (isinstance(item, dict) and resolver.mode == 'turn' and
                 item.get('source_id') == resolver.protected_actor_id and
                 item.get('player_assertion') == 'explicit_directed_feelings' and
-                isinstance(quote, str) and bool(normalized(quote)) and
-                normalized(quote) in normalized(resolver.player_input))
+                matches_player_quote(quote, resolver.player_input, resolver.scene_version))
     # A same-response autonomous interpretation cannot precede/win over an override.
     seen = set()
     rows = sorted(enumerate(raw.records[section]), key=lambda row: not player_owned(row[1]))
@@ -114,7 +113,13 @@ def apply_relationships(resolver, raw, current_events=None):
                             c.get('turn_id') == resolver.turn_id), None)
             if earlier:
                 baseline = earlier.get('before') or {'dimensions': {}}
-        if not owned and any(abs(v-baseline['dimensions'].get(d, 0)) > MAX_AUTONOMOUS_STEP for d, v in valid.items()):
+        if narrative_npc and resolver.scene_version >= 11 and not owned:
+            for dim, value in list(valid.items()):
+                if abs(value-baseline['dimensions'].get(dim, 0)) > MAX_AUTONOMOUS_STEP:
+                    resolver.warn(section, i, 'Изменение измерения превышает допустимый шаг.',
+                                  'dimensions.'+dim, key, 'relationship_step_exceeded')
+                    del valid[dim]
+        elif not owned and any(abs(v-baseline['dimensions'].get(d, 0)) > MAX_AUTONOMOUS_STEP for d, v in valid.items()):
             reject('relationship_step_exceeded', 'Автономное изменение превышает допустимый постепенный сдвиг.'); continue
         if 'context' in item:
             if not isinstance(item['context'], str) or len(item['context']) > 12000:

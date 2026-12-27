@@ -15,6 +15,8 @@ def selected(issues):
 
 def minimum(state, author_context, *, creative=False):
     """Detect placeholders, never grade prose length or invent facts in Python."""
+    from backend.runtime_v3.nature import automatic_portrait, human_development
+    from backend.services.draft_initial import escape
     placeholders={'','неизвестно','не указано','не задано','unknown','n/a','—'}
     names=('Внешность','Характер','Стиль общения','Привычки','Сильные стороны','Слабости','Биография')
     if creative:
@@ -25,10 +27,14 @@ def minimum(state, author_context, *, creative=False):
     for i,card in enumerate(state.get('characters',[])):
         if card['id']==state.get('controlled_actor_id'):continue
         fields=card.get('fields',{})
+        actor=state.get('world',{}).get('characters',{}).get(card['id'],{})
         for name in names:
+            if name=='Внешность' and not automatic_portrait(actor):continue
+            if name=='Возраст' and not human_development(actor):continue
             value=fields.get(name,'')
             path=f'/characters/{i}/fields/{name}'
-            if not isinstance(value,str) or any(path==p or path.startswith(p+'/') for p in protected):continue
+            stable=f'/characters/{escape(card["id"])}/fields/{name}'
+            if not isinstance(value,str) or any(key==p or key.startswith(p+'/') for p in protected for key in (path,stable)):continue
             normalized=value.strip().lower()
             if (normalized.rstrip('.').strip() if creative else normalized) not in placeholders:continue
             # Explicit author uncertainty is interpreted by the completion model,

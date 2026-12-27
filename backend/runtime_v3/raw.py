@@ -101,7 +101,19 @@ class RawTurnResult:
 
 
 
-def compile_semantic(raw, state, narrative, turn_id, *, namespace=None, private_inline_facts=False):
+def inline_fact_key(fact, *, private=True):
+    """Same identity before and after the inline Fact compiler supplies defaults."""
+    local = fact.get('id')
+    if local:
+        return local
+    content = {k:v for k,v in fact.items() if k != 'id'}
+    if private:
+        content['visibility'] = 'secret'
+    return ('inline', json.dumps(content, sort_keys=True, ensure_ascii=False))
+
+
+def compile_semantic(raw, state, narrative, turn_id, *, namespace=None, private_inline_facts=False,
+                     forward_fact_refs=False):
     """Expand explicit perceptions once, never infer them from prose or delivery.
 
     The caller owns the trusted contract version. Input and original provider
@@ -122,7 +134,21 @@ def compile_semantic(raw, state, narrative, turn_id, *, namespace=None, private_
     event_ids = {e.get('id') for e in result.records['events'] if isinstance(e, dict) and isinstance(e.get('id'), str)}
     fact_ids = {f.get('id') for f in result.records['facts'] if isinstance(f, dict) and isinstance(f.get('id'), str)}
     aliases = {}
+    # Resolve exact local references independently of the order in which the
+    # model describes a fact and its listeners. Keep event order for Knowledge.
+    forward = {}
+    if forward_fact_refs:
+        for i, value in enumerate(result.records['information_events']):
+            if not isinstance(value, dict) or not isinstance(value.get('claims'), list):
+                continue
+            eid = value.get('id') or identity('information', turn_id, namespace, i)
+            for j, claim in enumerate(value['claims']):
+                fact = claim.get('fact') if isinstance(claim, dict) else None
+                local = fact.get('id') if isinstance(fact, dict) else None
+                if isinstance(local, str) and local:
+                    forward[local] = identity('information-fact', turn_id, namespace, narrative, eid, j)
     original_knowledge_count = len(result.records['knowledge_gained'])
+    inline_facts = {}
     for i, value in enumerate(result.records['information_events']):
         try:
             info = InformationEvent.model_validate(value)
@@ -148,12 +174,21 @@ def compile_semantic(raw, state, narrative, turn_id, *, namespace=None, private_
                 # Knowledge. Top-level world facts retain independent visibility.
                 if private_inline_facts and fact.get('visibility', 'public') == 'public':
                     fact['visibility'] = 'secret'
-                fact.update(id=fid, evidence=info.evidence)
-                result.records['facts'].append(fact)
-                fact_ids.add(fid)
+                # Multiple reports of the same anonymous proposition in this
+                # scene share a fact. Each report retains its event, speaker,
+                # audience and certainty. Explicit IDs and other turns are separate.
+                if forward_fact_refs and local is None:
+                    key = inline_fact_key(fact, private=private_inline_facts)
+                    fid = inline_facts.setdefault(key, fid)
+                if fid not in fact_ids:
+                    fact.update(id=fid, evidence=info.evidence)
+                    result.records['facts'].append(fact)
+                    fact_ids.add(fid)
             else:
                 fid = aliases.get(claim.fact_id, claim.fact_id)
-                if fid not in state['facts'] and fid not in fact_ids:
+                if claim.fact_id in forward:
+                    fid = forward[claim.fact_id]
+                elif fid not in state['facts'] and fid not in fact_ids:
                     fatal('Неизвестный информационный факт.', 'knowledge_fact_unknown', repairable=True, section='information_events', index=i)
             links.append(fid)
             claim_links.append(fid)

@@ -8,7 +8,7 @@ from backend.runtime_v3.calendar import age_on, date_parts, ordinal, from_ordina
 from backend.runtime_v3.models import Calendar, CalendarProfile
 from pydantic import ValidationError
 
-VERSION = 1
+VERSION = 2
 WEEK = ('понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье')
 
 
@@ -26,30 +26,43 @@ def signature(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+START_LABEL = re.compile(r'(?:^|[.!?\n])\s*(?:сейчас|начало игры|игра начинается|now)\b[ \t]*[:—-]?[ \t]*', re.I)
+START_SEPARATOR = re.compile(r'[ \t,]+')
+START_FIELD = re.compile(
+    r'(?P<date>\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b'
+    r'|(?:в[ \t]+)?(?P<time>\d{1,2}:\d{2})\b'
+    r'|(?P<weekday>' + '|'.join(WEEK) + r')\b'
+    r'|(?P<year>\d{4})[ \t]*(?:году?\b|г\.)', re.I)
+
+
 def idea_start(text):
-    """Only an explicit start/now clause, never a date in a biography."""
-    matches = list(re.finditer(r'(?:\bсейчас\b|начало игры\s*[:—-]?|игра начинается\s*[:—-]?|\bnow\b)\s*([^\n!?]+)', text, re.I))
+    """Read adjacent clock fields only. Leave interpretation of prose to the author."""
     values = []
-    for match in matches:
-        clause = match[1][:120]
+    for label in START_LABEL.finditer(text):
+        pos = label.end()
         result = {}
-        d = re.search(r'\b(\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b', clause)
-        if d:
-            raw = d[1]
-            if '.' in raw:
-                day, month, year = map(int, raw.split('.')); raw = f'{year:04d}-{month:02d}-{day:02d}'
-            result['date'] = raw
-        t = re.search(r'\b(\d{1,2}):(\d{2})\b', clause)
-        if t: result['time'] = f'{int(t[1]):02d}:{t[2]}'
-        for i, word in enumerate(WEEK):
-            if re.search(r'\b'+word+r'\b', clause, re.I): result['weekday'] = i
-        if not d:
-            y = re.search(r'\b(\d{4})\s*(?:год|году|г\.)', clause)
-            if y: result['year'] = int(y[1])
+        while field := START_FIELD.match(text, pos):
+            key = field.lastgroup
+            if key in result or (key in ('year','date') and ('date' in result or 'year' in result)):
+                return {}
+            raw = field[key]
+            if key == 'date' and '.' in raw:
+                day, month, year = map(int, raw.split('.'))
+                raw = f'{year:04d}-{month:02d}-{day:02d}'
+            elif key == 'time':
+                raw = raw.zfill(5)
+            elif key == 'weekday':
+                raw = WEEK.index(raw.lower())
+            elif key == 'year':
+                raw = int(raw)
+            result[key] = raw
+            separator = START_SEPARATOR.match(text, field.end())
+            if not separator: break
+            pos = separator.end()
         if result: values.append(result)
     # Conflicting explicit start clauses require semantic interpretation.
     if values:return values[0] if all(v == values[0] for v in values) else {}
-    year=re.match(r'^\s*(\d{4})\s+год[.\s]',text,re.I)
+    year=re.fullmatch(r'\s*(\d{4})\s+год\.?\s*',text,re.I)
     return {'year':int(year[1])} if year else {}
 
 
@@ -136,7 +149,8 @@ def complete(state, author_text='', seed=None):
             raise DraftErrors([error('/world_clock/calendar'+('/'+'/'.join(map(str,e['loc'])) if e['loc'] else ''),e['msg'],e['type']) for e in exc.errors(include_input=False)]) from exc
         if resolved['date'] and profile['system'] == 'gregorian' and idea.get('weekday') is not None and idea['weekday'] != cal['start_weekday']:
             notices.append('День недели вычислен по дате; указанный в идее день недели не совпадает.')
-    meta.update(version=VERSION, resolved=dict(minute=minute, calendar=deepcopy(cal), sources=sources))
+    meta.setdefault('version', 1 if previous else VERSION)
+    meta['resolved']=dict(minute=minute, calendar=deepcopy(cal), sources=sources)
     if notices: meta['notices'] = notices
     synchronize(state, old, minute, cal)
     fill_birth_dates(state)
@@ -147,11 +161,24 @@ def complete(state, author_text='', seed=None):
     return state
 
 
+def _legacy_twin_pairs(state):
+    """Reproduce date completion for drafts saved before explicit grouping."""
+    actors=state['world']['characters']
+    biographies={c['id']:str(c.get('fields',{}).get('Биография','')) for c in state['characters']}
+    for r in state['world'].get('objective_relations',{}).values():
+        if not isinstance(r,dict) or not isinstance(r.get('context',''),str):continue
+        a,b=r.get('source_id'),r.get('target_id');context=r.get('context','')
+        if (r.get('kind')=='sibling' and a in actors and b in actors
+            and re.search(r'\b(?:близнец\w*|двойня\w*|twins?)\b',context,re.I)
+            and not re.search(r'не близне|not twins|возможно|предполож|maybe|possibly',context,re.I)
+            and not re.search(r'полноч|разн\w* (?:дни|дат)|midnight|different dates',context+' '+biographies.get(a,'')+' '+biographies.get(b,''),re.I)):
+            yield a,b
+
+
 def fill_birth_dates(state):
     meta=state['authoring']['calendar_completion']
-    cal=state['world_clock']['calendar'];profile=cal['profile'];today=cal.get('start_date')
-    if not today:return
-    y,_,_=date_parts(today,profile)
+    profile=state['world_clock']['calendar']['profile']
+    references={}
     records=meta.setdefault('birth_dates',{})
     actors=state['world']['characters']
     parents={cid:cid for cid in actors}
@@ -166,16 +193,8 @@ def fill_birth_dates(state):
         if group:
             if group in explicit_groups:union(explicit_groups[group],cid)
             else:explicit_groups[group]=cid
-    # Established ID-linked sibling evidence, never a match on names alone.
-    biographies={c['id']:str(c.get('fields',{}).get('Биография','')) for c in state['characters']}
-    for r in state['world'].get('objective_relations',{}).values():
-        if not isinstance(r,dict) or not isinstance(r.get('context',''),str):continue
-        a,b=r.get('source_id'),r.get('target_id');context=r.get('context','')
-        if (r.get('kind')=='sibling' and a in actors and b in actors
-            and re.search(r'\b(?:близнец\w*|двойня\w*|twins?)\b',context,re.I)
-            and not re.search(r'не близне|not twins|возможно|предполож|maybe|possibly',context,re.I)
-            and not re.search(r'полноч|разн\w* (?:дни|дат)|midnight|different dates',context+' '+biographies.get(a,'')+' '+biographies.get(b,''),re.I)):
-            union(a,b)
+    if meta.get('version',1) == 1:
+        for a,b in _legacy_twin_pairs(state):union(a,b)
     ages={}
     for card in state['characters']:
         m=re.fullmatch(r'(\d{1,4})(?:\s+(?:лет|год|года))?',str(card.get('fields',{}).get('Возраст','')).strip())
@@ -183,7 +202,8 @@ def fill_birth_dates(state):
         if m and human_development(state['world']['characters'].get(card['id'], {})):ages[card['id']]=int(m[1])
     groups={}
     for cid in actors:groups.setdefault(root(cid),[]).append(cid)
-    def options(age):
+    def options(age, reference):
+        y,_,_=date_parts(reference,profile)
         values=set()
         for year in (y-age-1,y-age):
             if not 1<=year<=9999:continue
@@ -191,7 +211,7 @@ def fill_birth_dates(state):
             last=ordinal(f'{year+1:04d}-01-01',profile)-1 if year<9999 else (9999*sum(profile['month_lengths']) if profile['system']=='custom' else ordinal('9999-12-31',profile))
             for n in range(first,last+1):
                 d=from_ordinal(n,profile)
-                if age_on(d,today,profile)==age:values.add(d)
+                if age_on(d,reference,profile)==age:values.add(d)
         return values
     for members in groups.values():
         writable=[];established=set();candidates=None
@@ -201,8 +221,16 @@ def fill_birth_dates(state):
             automatic=prior.get('source')=='automatic' and prior.get('value')==birth
             if birth and not automatic:established.add(birth)
             if cid not in ages or prior.get('source')=='manual' or source in ('manual','unknown') or birth and not automatic:continue
+            try:
+                reference=age_reference_date(actor,state['world_clock'])
+                if not reference:continue
+                permitted=options(ages[cid],reference)
+            except (TypeError, ValueError):
+                # The draft review reports invalid calendar inputs at their source.
+                continue
+            references[cid]=reference
             writable.append(cid)
-            permitted=options(ages[cid]);candidates=permitted if candidates is None else candidates & permitted
+            candidates=permitted if candidates is None else candidates & permitted
         if not writable:continue
         if established:candidates=(candidates & established) if len(established)==1 else set()
         if not candidates:
@@ -215,7 +243,7 @@ def fill_birth_dates(state):
         chosen=next(iter(existing)) if len(existing)==1 and existing<=candidates else sorted(candidates)[int(signature([meta['seed'],sorted(members)]),16)%len(candidates)]
         for cid in writable:
             actors[cid]['birth_date']=chosen
-            records[cid]=dict(source='automatic',value=chosen,input_signature=signature([ages[cid],today,profile]))
+            records[cid]=dict(source='automatic',value=chosen,input_signature=signature([ages[cid],references[cid],profile]))
             actors[cid]['birth_date_provenance']=dict(dob_metadata(actors[cid]),source='authoring_automatic',input_signature=records[cid]['input_signature'])
 
 

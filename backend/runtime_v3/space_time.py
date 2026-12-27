@@ -110,6 +110,8 @@ def experienced_age(state, actor):
             minute += actor['death_minute'] - state['meta']['world_time']
         elif actor.get('death_date'):
             return age_on(actor.get('birth_date'), actor['death_date'], profile_of(state))
+        else:
+            return None
     date = current_time(state, minute)['date']
     return age_on(actor.get('birth_date') or (actor.get('nature') or {}).get('created_date'),
                   date, profile_of(state))
