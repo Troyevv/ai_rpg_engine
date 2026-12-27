@@ -4,7 +4,8 @@ import type { Choice } from './types';
 
 export function choiceText({ action, speech }: Choice) {
   if (!speech || !action) return action || speech;
-  return action + (action.trimEnd().endsWith(':') ? ' ' : ': ') + '«' + speech + '»';
+  const lead = action.trimEnd();
+  return lead + (/[.:!?…]$/.test(lead) ? ' ' : ': ') + '«' + speech + '»';
 }
 
 type CardProps = {

@@ -340,6 +340,13 @@ def arrival_context(after, before, batch, report, config, history, turns, pinned
             from backend.runtime_v3.chapter_grounding import anchor
             direction['anchor'] = anchor(current)
             direction['timeline'] = list(timeline)
+            if config.get('_extraction_contract', 1) >= 11:
+                from backend.runtime_v3.long_term_periods import closing_exchange
+                exchange = closing_exchange(report, current)
+                if exchange:
+                    direction['just_said'] = dict(messages=exchange, instruction=(
+                        'Последние реплики на момент arrival. Продолжи с их последствий. '
+                        'Учитывай, кто что уже услышал.'))
             turns = []
         if report.get('wish_threads'):
             from backend.runtime_v3.advance_wishes import known_progress
@@ -359,6 +366,8 @@ def arrival_context(after, before, batch, report, config, history, turns, pinned
         except ValueError:
             rows = (direction or {}).get('timeline', [])
             if not rows:
+                if direction and direction.pop('just_said', None):
+                    continue
                 raise
             direction.setdefault('timeline_total', len(rows))
             direction['timeline'] = rows[1::2]
@@ -411,8 +420,17 @@ def finish_stages(after, batch, report, config, generate, before, history, cance
                     report.setdefault('arrival_status', report['status'])
                 timeline = chapter_timeline() if report.get('interval_contract') and not pinned else []
                 messages = arrival_context(after, before, batch, report, config, history, turns, pinned, limit, timeline)
-                if report.get('arrival_feedback') and all(m['content'] != report['arrival_feedback'] for m in messages):
-                    messages.append(dict(role='system', content=report['arrival_feedback']))
+                feedback = report.get('arrival_feedback')
+                if feedback and report.get('interval_contract') and config['_extraction_contract'] >= 11:
+                    feedback += (' Начни с обстановки в момент anchor.time, без новых действий, слов '
+                                 'или решений героя. В начале рядом только anchor.present_ids. Если кто-то '
+                                 'присоединится к сцене, покажи его появление после начального момента.')
+                    frame = after['world_state']['camera']
+                    if frame['mode'] == 'actor' and frame['present_character_ids'] == [frame['controlled_actor_id']]:
+                        feedback += (' В момент открытия герой один. Начни с неподвижной точки зрения. '
+                                     'Можно дать игроку повод действовать через деталь места или звук извне.')
+                if feedback and all(m['content'] != feedback for m in messages):
+                    messages.append(dict(role='system', content=feedback))
                 if exhausted and recorded_reply is None:
                     capture_arrival(messages)
                     break

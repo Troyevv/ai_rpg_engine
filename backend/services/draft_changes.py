@@ -219,9 +219,7 @@ def apply_proposal(state, reply, *, editing=False, warnings=None, portrait_versi
             record_schema = (schema['world']['properties'][parts[1]].get('additionalProperties', {})
                              if root == 'world' else schema[root].get('items', {}) if root in ('characters', 'locations') else {})
             field_index = 3 if root == 'world' else 2
-            # Death dates are editable historical fields in a confirmed author proposal.
-            review_death = editing and len(parts)==4 and parts[:2]==['world','characters'] and parts[3]=='death_date'
-            if not review_death and root != 'campaign' and len(parts) > field_index and parts[field_index] not in record_schema.get('properties', {}) and parts[field_index] not in SERVER_FIELDS:
+            if root != 'campaign' and len(parts) > field_index and parts[field_index] not in record_schema.get('properties', {}) and parts[field_index] not in SERVER_FIELDS:
                 raise ProposalError('Неизвестное поле сущности: '+path, proposal_paths=[f'/changes/{index}/path'], drop_indices=[index])
             value_path = path
             if path in ('/characters/-','/locations/-'):
@@ -299,6 +297,11 @@ def apply_proposal(state, reply, *, editing=False, warnings=None, portrait_versi
         remaining={c['id'] for c in trial['characters']}
         trial['card_field_facts']={k:v for k,v in trial['card_field_facts'].items() if k in remaining}
         if not trial['card_field_facts']:trial.pop('card_field_facts')
+    if not editing:
+        # A new creative card already carries its identity. Resolve the mirror
+        # after all additions so an explicit world record always wins.
+        for card in trial['characters'][len(state['characters']):]:
+            trial['world']['characters'].setdefault(card['id'], {'id':card['id']})
     new_ids = trial['world']['characters'].keys() - state['world']['characters'].keys()
     if new_ids and workspace_id:
         trial.setdefault('portrait_world_id',workspace_id)

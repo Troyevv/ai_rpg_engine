@@ -65,6 +65,7 @@ class SemanticRetriever:
         self.lock = RLock()
         self.retry_after = 0
         self.failure = None
+        self.failure_reason = None
 
     def _model(self):
         if self.encoder is None:
@@ -89,7 +90,7 @@ class SemanticRetriever:
                      cache_misses=0, rebuilt_embeddings=0, candidate_counts={}, build_ms=0, query_ms=0)
         with self.lock:
             if monotonic() < self.retry_after:
-                return Retrieval(diagnostics=dict(stats, status='fallback', error=self.failure))
+                return Retrieval(diagnostics=dict(stats, status='fallback', error=self.failure, reason=self.failure_reason))
             try:
                 if not docs or not query.strip():
                     return Retrieval(diagnostics=dict(stats, status='empty'))
@@ -133,9 +134,15 @@ class SemanticRetriever:
             except Exception as exc:
                 # No text, embeddings or credentials in error diagnostics.
                 self.failure = type(exc).__name__
+                self.failure_reason = ('model_not_cached' if self.encoder is None and
+                    any(type(err).__name__ == 'LocalEntryNotFoundError' for err in (exc, exc.__cause__, exc.__context__))
+                    else 'model_load_failed' if self.encoder is None else 'embedding_failed')
                 self.retry_after = monotonic()+60
-                log.warning('Semantic retrieval unavailable (%s); structural fallback', self.failure)
+                log.warning('Semantic retrieval unavailable (%s, %s); structural fallback%s',
+                            self.failure, self.failure_reason,
+                            '. Run python scripts/benchmark_semantic_v2.py --download' if self.failure_reason=='model_not_cached' else '')
                 return Retrieval(diagnostics=dict(stats, status='fallback', error=self.failure,
+                                                   reason=self.failure_reason,
                                                    total_ms=round((perf_counter()-start)*1000, 3)))
 
 

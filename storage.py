@@ -207,6 +207,18 @@ class Storage(EngineStorage, RuntimeStorage, DocumentStorage):
                 row['_refreshed_situations'] = refreshed
         return rows, 0 if sequence is None else sequence+1
 
+    def literary_candidates(self, save_id, before_sequence, actor):
+        """Only active, personal scenes before the current variant. No snapshot projection."""
+        with self.connect() as db:
+            return db.execute("""
+                SELECT sequence,user_text,assistant_text FROM turns
+                WHERE save_id=? AND sequence<? AND kind='turn' AND pov_actor_id=?
+                  AND (coalesce(json_array_length(audience_json),0)=0
+                       OR EXISTS(SELECT 1 FROM json_each(audience_json) WHERE value=?))
+                  AND NOT coalesce(json_extract(changes_json,'$.presentation.observer_scene'),0)
+                  AND NOT coalesce(json_extract(changes_json,'$.presentation.physical_reconciliation'),0)
+                ORDER BY sequence DESC LIMIT 512""", (save_id,before_sequence,actor,actor)).fetchall()
+
     def list_turns(self, save_id, *, context=False, ids=None, sequences=None):
         with self.connect() as db:
             # Internal context metadata comes from the active turn snapshots.

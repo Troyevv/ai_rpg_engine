@@ -5,7 +5,7 @@ edit boundary. Typed partial updates never remove omitted records.
 """
 from copy import deepcopy
 from backend.runtime_v3.models import Motivation, identity
-from backend.services.player_agency import supported_player_field, normalized
+from backend.services.player_agency import claim_matches, declarations, supported_player_field, normalized
 
 FIELDS = ('goals', 'intentions', 'obligations')
 OPEN = ('active', 'blocked')
@@ -20,6 +20,40 @@ def actionable(record):
 
 def active_texts(records):
     return [r if isinstance(r, str) else r['text'] for r in records if actionable(r)]
+
+
+def player_declarations(player_input):
+    """Offer the same complete, verifiable statements the player resolver can bind."""
+    sources = {}
+    for quote in declarations(player_input):
+        for field in FIELDS:
+            if claim_matches(field, quote, quote):
+                sources.setdefault(field, []).append(quote)
+    return sources
+
+
+def player_list_change(field, records, value, player_input, proof, *, infer_source):
+    """Keep full explicit replacements and support a bounded, additive Extraction."""
+    old = [r['text'] for r in records if r['status'] == 'active']
+    if supported_player_field(field, value, old, player_input, proof):
+        return value
+    added = [v for v in value if v not in old]
+    if not added:
+        return None
+    combined = old + added
+    if supported_player_field(field, combined, old, player_input, proof):
+        return combined
+    if infer_source:
+        sources = declarations(player_input)
+        quotes = []
+        for text in added:
+            matches = [q for q in sources if claim_matches(field, text, q)]
+            if len(matches) != 1:
+                return None
+            quotes.append(matches[0])
+        if supported_player_field(field, combined, old, player_input, quotes):
+            return combined
+    return None
 
 
 def replace_active(records, texts, actor, field, sequence):
@@ -179,20 +213,22 @@ def invalidate_dead_motivations(resolver, dead_ids):
                 record_change(resolver,cid,field,before,row,'death_invalidation')
 
 
-def context_records(records, *, evaluation=False, turn=0):
+def context_records(records, *, evaluation=False, turn=0, provenance=False, priority=()):
     """Stable bounded batches rotate for long-lived actors; reviews get priority."""
     rows=[r for r in records if isinstance(r,str) or r['status'] in OPEN] if evaluation else [r for r in records if actionable(r)]
     if not rows: return []
     if evaluation:
         pending=[r for r in rows if isinstance(r,dict) and r.get('review_required')]
-        ordinary=[r for r in rows if r not in pending]
-        offset=(turn*4)%len(ordinary) if ordinary else 0
+        ordinary=[r for r in rows if r not in pending and r not in priority]
+        offset=(turn if priority else turn*4)%len(ordinary) if ordinary else 0
         review_offset=(turn*4)%len(pending) if pending else 0
-        rows=pending[review_offset:]+pending[:review_offset]+ordinary[offset:]+ordinary[:offset]
+        rows=pending[review_offset:]+pending[:review_offset]+list(priority)+ordinary[offset:]+ordinary[:offset]
     result=[];budget=1800
     for row in rows:
         record=({k:row[k] for k in ('id','text','status','revision','dependencies','review_required') if k in row} if evaluation
                 else {k:row[k] for k in ('id','text','status')} ) if isinstance(row,dict) else row
+        if provenance and isinstance(row,dict) and type(row.get('source_sequence')) is int:
+            record['recorded_turn'] = row['source_sequence'] + 1
         cost=len(str(record))
         if cost>budget: continue
         result.append(record);budget-=cost

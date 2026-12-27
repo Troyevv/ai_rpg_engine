@@ -99,6 +99,7 @@ def evaluate(state, scope, *, long_term=False, event_mode=None, focus=(), visits
         if 'known_by' in row: candidates[-1]['known_by'] = row['known_by']
     for tid in scope.thread_ids[:6]:
         t=state['threads'][tid]
+        if t['status'] not in ('active','developing'): continue
         add('existing_thread','threads',t,.45+.35*t['relevance']+.2*pacing['intensity'],t['description'],t['character_ids'])
         add('external_disruption','threads',t,.25+.3*t['relevance']+.45*pacing['disruption'],t['state'],t['character_ids'])
     for collection, ids in (('roles',scope.role_ids[:4]),('residences',scope.residence_ids[:4])):
@@ -161,11 +162,16 @@ def evaluate(state, scope, *, long_term=False, event_mode=None, focus=(), visits
         ordinary_scene_valid=True)
 
 
-def prompt_policy(decision):
+def prompt_policy(decision, *, version=1):
     """Only selected proposals enter the scene prompt; full reasons stay telemetry."""
-    return {k:decision[k] for k in ('profile','risk','outcome','quiet','pressure','active_threads','budget','ordinary_scene_valid')} | {
+    keys = ('profile','risk','outcome','quiet','pressure','active_threads','budget','ordinary_scene_valid')
+    policy = {k:decision[k] for k in keys if version < 11 or k != 'budget'} | {
         'candidates':[{k:v for k,v in c.items() if k not in ('reasons','eligible','selected')}
                       for c in decision['candidates'] if c['selected']]}
+    if version >= 11:
+        policy['profile'] = {k:v for k,v in policy['profile'].items()
+                             if k not in ('candidate_budget','extra_llm_calls','relevance_floor','thread_cap')}
+    return policy
 
 
 def recorded_policy(messages, state):
@@ -183,8 +189,10 @@ def recorded_policy(messages, state):
     return decision
 
 
-def extraction_policy(decision):
+def extraction_policy(decision, *, version=1):
     """Classification needs permissions/IDs, not another copy of planning prose."""
+    if version >= 11:
+        return dict(risk=decision['risk'], outcome=decision['outcome'])
     return dict(risk=decision['risk'],profile={k:decision['profile'][k] for k in ('thread_cap','escalation')},
         outcome=decision['outcome'],budget=decision['budget'],
         candidates=[{k:c[k] for k in ('id','actor_ids','source_kind','source_id','basis_ids')}

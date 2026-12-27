@@ -101,20 +101,18 @@ test('touch scrolls through ten proposals and back to the story without selectin
    const body=panel.locator('.action-panel-body');
    const box=await body.boundingBox();
    if(!box)throw Error('Compact list is hidden');
+   const stopped = await body.evaluateHandle(el => {
+     const finished = new Promise<void>(resolve => {
+       el.addEventListener('scrollend', () => resolve(), {once:true});
+     });
+     return {finished};
+   });
    await scrollByTouch(page,body,-Math.min(85,box.height*.6),{from:.4});
    await expect.poll(()=>body.evaluate(el=>el.scrollTop)).toBeGreaterThan(0);
    await expect(panel).toHaveAttribute('data-stop','1');
    // On Android, a tap during native momentum first brakes the list.
-   await body.evaluate(el=>new Promise<void>(resolve=>{
-     let previous=-1, stable=0;
-     function frame(){
-       const top=el.scrollTop;
-       stable=top===previous?stable+1:0;
-       previous=top;
-       if(stable>=5)resolve();else requestAnimationFrame(frame);
-     }
-     requestAnimationFrame(frame);
-   }));
+   await stopped.evaluate(({finished}) => finished);
+   await stopped.dispose();
    await toggle.tap();
    await expect(panel).toHaveAttribute('data-stop','2');
    await expect(draft).toBeInViewport();

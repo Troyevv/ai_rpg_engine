@@ -40,8 +40,26 @@ def invalid_response_code(exc):
     return 'invalid_structure'
 
 
-def object_payload(payload):
-    value, normalization = _decode(payload, _unique)
+def object_payload(payload, *, identical_keys=None, split_scenes=None):
+    def collapse_identical(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                # Some interval replies append a second scene containing
+                # only remote_interactions. Neither fragment overrides the other.
+                if (split_scenes is not None and key == 'scene' and isinstance(result[key], dict)
+                        and isinstance(value, dict) and result[key].keys().isdisjoint(value)):
+                    result[key].update(value)
+                    split_scenes.append(key)
+                    continue
+                # JSON equality is type-sensitive, including nested booleans
+                # and numbers (Python alone would equate True with 1).
+                if json.dumps(result[key], sort_keys=True) != json.dumps(value, sort_keys=True):
+                    raise DuplicateKey('Duplicate JSON key')
+                identical_keys.append(key)
+            result[key] = value
+        return result
+    value, normalization = _decode(payload, _unique if identical_keys is None else collapse_identical)
     if not isinstance(value, dict):
         raise ValueError('Expected one JSON object')
     return value, normalization

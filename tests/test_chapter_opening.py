@@ -162,6 +162,24 @@ def test_restart_after_chapter_receipt_does_not_buy_the_scene_again(tmp_path, mo
     assert repo.list_turns(sid)[-1]['assistant_text']=='Тихое утро.'
 
 
+def test_opening_remembers_what_pov_just_said_without_sharing_other_peoples_conversation():
+    from backend.runtime_v3.long_term_periods import closing_exchange
+    state = fixture()['world_state']
+    state['camera'].update(pov_actor_id='a', present_character_ids=['a','b','c'])
+    def speech(speaker, recipient, fid, minute=20):
+        state['knowledge'][recipient+':'+fid] = dict(status='known')
+        return dict(minute=minute, section='information', source_actor_id=speaker, claims=[
+            dict(fact_id=fid, text=fid, assertion='testimony', recipients={recipient:'known'})])
+    report = dict(actual_target=20, accepted_memory=[
+        speech('b','a','earlier',10), speech('a','b','outgoing'), speech('b','a','reply'),
+        speech('c','b','private'), speech('a','c','forgotten')])
+    state['knowledge']['c:forgotten']['status'] = 'unknown'
+    assert closing_exchange(report,state) == [
+        dict(speaker='a', heard_by=['b'], message='outgoing', assertion='testimony'),
+        dict(speaker='b', heard_by=['a'], message='reply', assertion='testimony')]
+    assert 'a:outgoing' not in state['knowledge']
+
+
 def test_opening_prompt_includes_accepted_role_and_respects_pov():
     from backend.runtime_v3.models import Fact, WorldHistoryV3
     from backend.services.long_term_advance import arrival_context
@@ -262,6 +280,7 @@ def test_chapter_check_context_scales_with_camera_and_prose():
         messages_sent.append(messages)
         source = json.loads(messages[-1]['content'])
         assert source['canon']['observed_ids'] == ['b']
+        assert 'Место внутри указанного города' in messages[0]['content']
         assert source['characters']['a'] == 'Мастер'
         assert 'Звёздный дом' in source['place']['aliases']
         return [json.dumps(dict(location_id='home', present_ids=[], time_consistent=True,

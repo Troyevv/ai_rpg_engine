@@ -9,6 +9,20 @@ from backend.runtime_v3.models import identity, fatal
 from backend.runtime_v3.remote_models import SecretDisclosure
 
 
+def omit_nonstory_labels(fact):
+    """Keep private data private without creating a plot secret or granting access."""
+    if fact.get('story_secret', False) is not False:
+        return {}
+    keys = ('secret_keeper_ids', 'secret_subject_ids', 'secret_biography_ids')
+    labels = {key: fact[key] for key in keys if fact.get(key)}
+    if any(not isinstance(ids, list) or not all(isinstance(cid, str) for cid in ids)
+           for ids in labels.values()):
+        return {}
+    for key in labels:
+        fact[key] = []
+    return labels
+
+
 def legacy_secret_metadata(fact, actors):
     explicit = fact.get('story_secret')
     owner = fact.get('owner_id')

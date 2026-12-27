@@ -31,6 +31,11 @@ class EvidenceClaim(StrictModel):
     player_assertion: Literal['completed_voluntary_behavior'] | None = None
 
 
+class SceneExperience(EvidenceClaim):
+    # Keep the full experience, even when it takes more than one sentence.
+    meaning: str = Field(min_length=1, max_length=1000)
+
+
 class Operation(StrictModel):
     item_id: str = Field(min_length=1, max_length=100)
     field: Literal['traits','communication','habits','strengths','weaknesses','fears','preferences','temperament']
@@ -126,7 +131,8 @@ def apply_personality(resolver, raw, events):
     aliases = {}
     for i, row in resolver.records(raw, 'development_evidence'):
         observers = row.get('perceived_by') if resolver.scene_version >= 10 else None
-        claim = resolver.typed(EvidenceClaim, {k:v for k,v in row.items() if k != 'perceived_by'}
+        model = SceneExperience if resolver.scene_version >= 11 else EvidenceClaim
+        claim = resolver.typed(model, {k:v for k,v in row.items() if k != 'perceived_by'}
                                if observers is not None else row, 'development_evidence', i)
         if not claim:
             continue
@@ -138,7 +144,11 @@ def apply_personality(resolver, raw, events):
                 milestone = matches[0]
                 event = dict(id=milestone['id'], participants=milestone['actor_ids'], witnesses=[],
                              fact_ids=[], evidence=claim['evidence'])
-        if actor is None or actor['life_status'] == 'dead' or event is None or cid not in event['participants']:
+        witnessed = (resolver.scene_version >= 11 and event is not None and cid in event['witnesses']
+                     and (claim['kind'] == 'experience' or
+                          resolver.advance_period_id and cid != resolver.protected_actor_id))
+        if (actor is None or actor['life_status'] == 'dead' or event is None
+                or cid not in event['participants'] and not witnessed):
             dependent = any(isinstance(d, dict) and isinstance(d.get('evidence_ids'), list)
                 and row.get('id') in d['evidence_ids'] for d in raw.records['personality_deltas'] + raw.records['value_deltas'])
             if resolver.semantic_slice and (dependent or actor is not None and actor['life_status'] != 'dead'
@@ -147,7 +157,10 @@ def apply_personality(resolver, raw, events):
             resolver.warn('development_evidence', i, 'Источник опыта не является принятым событием персонажа.', code='development_source_invalid')
             continue
         owned = _player_owned(resolver, claim, event)
-        if cid == resolver.protected_actor_id and not owned:
+        # A witnessed loss or birth is still part of the player's experience.
+        # Keep it as non-voluntary memory, never as a choice by the player.
+        experience = resolver.scene_version >= 11 and resolver.mode == 'turn' and claim['kind'] == 'experience'
+        if cid == resolver.protected_actor_id and not owned and not experience:
             resolver.warn('development_evidence', i, 'Нет завершённого добровольного действия EXTERNAL actor из player_input.', code='development_agency_invalid')
             continue
         if actor.get('personality') is None:
@@ -249,13 +262,30 @@ def apply_personality(resolver, raw, events):
         resolver.warn('personality_deltas', i, 'Неизвестная ссылка на canonical опыт.', code='personality_source_invalid')
 
 
-def context_profile(actor, *, evaluation=False):
+def recurring_themes(profile, *, controlled):
+    """Count independent sources just as the profile compiler does, not labels."""
+    episodes = {}
+    recent = sorted(profile.get('evidence', {}).values(), key=lambda e: e['source_turn'], reverse=True)
+    for entry in recent:
+        theme = entry.get('theme')
+        if not theme or controlled and not entry['player_owned']:
+            continue
+        episodes.setdefault(theme, set()).add(entry.get('source_period') or entry['source_turn'])
+    return [dict(theme=theme, episodes=len(sources)) for theme,sources in episodes.items() if len(sources) >= 2][:3]
+
+
+def context_profile(actor, *, evaluation=False, current=False):
     """Bounded current projection; no history ledger or invented future profile."""
     profile = actor.get('personality')
     if profile is None:
         return None
     items = {}; budget = 900 if evaluation else 1600
-    for key, item in profile['items'].items():
+    entries = profile['items'].items()
+    if current:
+        # Evolved items are usually appended after the original card. Let a
+        # long baseline yield space to them, including in the next Extraction.
+        entries = sorted(entries, key=lambda pair: not pair[1].get('source_ids'))
+    for key, item in entries:
         if len(item['text']) > budget: continue
         items[key] = {k:item[k] for k in ('field','text','revision')}
         budget -= len(item['text'])

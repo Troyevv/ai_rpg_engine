@@ -18,6 +18,42 @@ SHORT='Молодой парень переезжает в Москву, уст�
 FULL=(Path(__file__).parent/'fixtures/initial_world/volkov_user_brief.txt').read_text()
 
 
+def test_private_debt_keeps_explicit_knowledge_without_story_labels():
+    from backend.services.draft_intake import private_fact_metadata
+    debt=dict(secret=True,story_secret=False,secret_subject_ids=['m'],secret_keeper_ids=['m','p'],
+              secret_biography_ids=['m'],text='Долг')
+    world=dict(facts={'debt':debt},knowledge={cid:dict(actor_id=cid,fact_id='debt',status='known')
+                                            for cid in ('m','p')})
+    original=deepcopy(world)
+    world['knowledge']['m']['status']='suspected'
+    assert not private_fact_metadata(world)
+    assert world['facts']==original['facts']
+    world['knowledge']['m']['status']='known'
+    warnings=private_fact_metadata(world)
+    assert warnings[0]['omitted']['secret_keeper_ids']==['m','p']
+    assert debt==dict(secret=True,story_secret=False,text='Долг',secret_subject_ids=[],
+                      secret_keeper_ids=[],secret_biography_ids=[])
+    assert world['knowledge']==original['knowledge']
+    assert not private_fact_metadata(world)
+
+
+def test_participant_can_suspect_a_different_fact_from_a_clue():
+    state=rich()
+    world=state['world']
+    cid=state['characters'][1]['id']
+    world['facts']['trip']=dict(text='Паром выходил ночью.',secret=True,character_ids=[])
+    world['events']['clue']=dict(text='Передача ключа.',participants=[cid],witnesses=[],fact_ids=[])
+    world['knowledge']['guess']=dict(actor_id=cid,fact_id='trip',status='suspected',source_event_id='clue')
+    result,report=draft_initial.inspect_candidate(state)
+    assert not report['errors']
+    assert result['world']['knowledge']['guess']['status']=='suspected'
+    assert not result['world']['events']['clue']['fact_ids']
+    for status,participants in [('known',[cid]),('suspected',[])]:
+        world['knowledge']['guess']['status']=status
+        world['events']['clue']['participants']=participants
+        assert any(e['category']=='provenance' for e in draft_initial.inspect_candidate(state)[1]['diagnostics'])
+
+
 def rich():
     state=fixture();state['world'].pop('contacts',None);ids=[c['id'] for c in state['characters']]
     # This is the healthy transport fixture. Placeholder recovery is exercised

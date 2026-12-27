@@ -34,6 +34,16 @@ Provision weights once, explicitly, before running offline:
 python scripts/benchmark_semantic_v2.py --download
 ```
 
+Run this command once in the same Python environment, user account and cache location as the engine.
+Run it again without `--download` to verify local loading. Windows omits peak RSS measurement
+and reports `peak_rss_mib` as null. A runtime fallback with `reason=model_not_cached`
+indicates that the local loader could not find a required file. The other reasons are
+`model_load_failed` and `embedding_failed`. The cooldown applies after installation too.
+
+For Extraction/11 interval narration, the relevance query starts with the player's reason
+and wishes, followed by recent confirmed summaries and relevant thread descriptions.
+The full calendar and authority instructions stay in the author prompt.
+
 Runtime itself uses `local_files_only=True`, CPU and `trust_remote_code=False`; it never downloads weights during a turn. If weights are absent, gameplay still works through fallback. Dependency compatibility is Python 3.10+ (project baseline); this run and CI use Python 3.12. sentence-transformers brings PyTorch; the dependency file prefers the CPU wheel index. First model load/index build is slower than warm queries.
 
 | Environment setting | Default |

@@ -102,7 +102,7 @@ def prepare(config, operation, *, loaded=None, detail='balanced', api_key=None):
     if structured_world and auto and provider == 'deepseek' and thinking != 'off':
         # Structured generation may spend several reasoning tokens per visible
         # token even at low effort. This is an allowance, never a usage forecast.
-        working['_world_budget_policy'] = 2
+        working['_world_budget_policy'] = 3
         working['_world_reasoning_ratio'] = 2 if thinking == 'low' else 3
         cap = caps.get('max_output') or working['max_tokens']
         working['max_tokens'] = min(context-MARGIN, cap, 32768*(1+working['_world_reasoning_ratio']))
@@ -135,6 +135,12 @@ def world_output(config, messages):
     targets = CreationSettings.model_validate(config.get('_creation_settings', {})).cast_targets([])
     source = estimate([m for m in messages if m['role'] == 'user'])
     visible = 2500 + 650 * targets['core'] + 320 * targets['secondary'] + min(source, 12000)
+    if config.get('_world_budget_policy') == 3:
+        # Even a tiny cast requires the full draft schema, calendar and links.
+        # estimate() is conservative; bound this allowance independently of user text.
+        instructions = [m for m in messages if m['role'] == 'system']
+        if instructions:
+            visible += min(12000, estimate(instructions) // 2)
     return structured_output(config,visible)
 
 
@@ -255,7 +261,7 @@ def plan_request(config, stage, messages, requested, *, response_format=None, st
         visible_target = interval_visible(config, output)
         reserve = output - visible_target
         reasons.append('interval_reasoning')
-    if config.get('_world_budget_policy')==2:
+    if config.get('_world_budget_policy') in (2, 3):
         visible_target=output//(1+config['_world_reasoning_ratio'])
         reserve=output-visible_target
     return dict(policy_version=config.get('_policy_version', VERSION), stage=stage, budget_mode=config.get('budget_mode') or 'manual',

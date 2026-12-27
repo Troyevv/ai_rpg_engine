@@ -37,8 +37,8 @@ def game(tmp_path):
     return repo,sid
 
 
-def play(repo,sid,prose,extract,kind='turn',**config):
-    jid = repo.begin_job(sid,'Иду в парк.' if kind=='turn' else '',kind,dict(CONFIG,**config))
+def play(repo,sid,prose,extract,kind='turn',player_input='Иду в парк.',**config):
+    jid = repo.begin_job(sid,player_input if kind=='turn' else '',kind,dict(CONFIG,**config))
     calls = []
     def stream(**kwargs):
         stage = identity()['stage']
@@ -60,6 +60,34 @@ def play(repo,sid,prose,extract,kind='turn',**config):
         engine.run_job(repo.path,jid,engine.Worker(epoch=0,api_key='offline'))
     assert 'extraction_repair' not in calls
     return repo.get_job(jid)
+
+
+def test_death_commits_before_optional_observation_and_successor_choice(game):
+    repo, sid = game
+    state = repo.get_snapshot(sid)['world_state']
+    actor = state['camera']['controlled_actor_id']
+    witness = next(cid for cid in state['camera']['present_character_ids'] if cid != actor)
+    text = 'Смерть героя подтверждена.'
+    choice = 'Мой герой умирает.'
+    delta = dict(scene=dict(ending=dict(location_id=state['camera']['location_id'],present_ids=[witness])),
+                 life_changes=[dict(id=actor, life_status='dead', perceived_by=[witness],
+                                   evidence=text, player_evidence=choice)])
+    with patch('backend.runtime_v3.simulation.simulate',side_effect=AssertionError('premature observation')), \
+            patch('backend.services.smartphone.consider',side_effect=AssertionError('premature dispatch')):
+        job = play(repo,sid,text,json.dumps(delta),player_input=choice)
+    assert job['status']=='saved', job['error']
+    repo = Repository(repo.path)
+    after = repo.get_snapshot(sid)['world_state']
+    assert after['meta']['protagonist_required'] and after['camera']['controlled_actor_id'] is None
+    assert after['characters'][actor]['life_status']=='dead'
+    assert actor not in after['camera']['present_character_ids']
+    changes = json.loads(repo.list_turns(sid)[-1]['changes_json'])
+    assert 'camera_actor_missing' not in {w['code'] for w in changes['interpretation_warnings']}
+    assert after['knowledge'][witness+':'+after['characters'][actor]['life_fact_id']]['status']=='known'
+    assert not json.loads(repo.list_turns(sid)[-1]['choices_json'])
+    next_state = repo.transition_protagonist(sid,repo.get_save(sid)['revision'],'test-succession','permanent',witness)
+    assert next_state['world_state']['camera']['controlled_actor_id']==witness
+    assert next_state['world_state']['characters'][actor]['life_status']=='dead'
 
 
 def test_units_preserve_dependent_integrity_and_separate_perceptions():

@@ -118,8 +118,10 @@ def project(state, scope, history=None, *, version=1):
                 and scope.controlled_actor_id in r.get('target_ids', [])
                 and r['source_event_id'] not in answered]
     pending = list(dict.fromkeys(pending))[-4:]
+    closed = ('resolved',) if version >= 11 else ('resolved', 'dormant', 'paused')
     terminal = [dict(id=t['id'], status=t['status']) for t in state['threads'].values()
-                if t['status'] in ('resolved', 'dormant', 'paused') and core.intersection(t['character_ids'])][:8]
+                if t['status'] in closed and core.intersection(t['character_ids'])
+                and (version < 11 or state['camera']['mode'] != 'actor' or scope.thread_visible(t))][:8]
     return dict(pressure=pressure, ordinary_scene_valid=True,
         recent_beats=list(beats.values())[-16:], pending_response_ids=pending,
         closed_threads=terminal, compression=compression_limit(state, core, 10080 if version >= 11 else 30, version=version), extra_llm_calls=0)

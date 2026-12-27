@@ -93,6 +93,111 @@ def test_intention_player_only_evidence_and_mentions_do_not_create_objects():
     assert not StateResolver(s,TEXT,'').resolve(raw).state['possessions']
 
 
+def test_v11_return_can_use_the_known_custodian_but_not_a_witness_or_player_decision():
+    s=run(state()).state
+    s=run(s,'transfer',updates=dict(holder_id='c',location_id=None)).state
+    row=delta(s,'return',decision_actor_id=None,updates=dict(holder_id='b'))
+    raw=payload(s,row)
+    result=StateResolver(s,TEXT,'',scene_version=11).resolve(raw)
+    ring=result.state['possessions']['ring']
+    assert ring['holder_id']==ring['owner_id']=='b'
+    assert ring['revision']==s['possessions']['ring']['revision']+1
+    for version,protected in ((10,'a'),(11,'c')):
+        unchanged=StateResolver(s,TEXT,'',scene_version=version,protected_actor_id=protected).resolve(raw)
+        assert unchanged.state['possessions']==s['possessions']
+    raw['events'][0].update(participants=['b'],witnesses=['c'])
+    assert StateResolver(s,TEXT,'',scene_version=11).resolve(raw).state['possessions']==s['possessions']
+
+
+def test_v11_completed_return_clears_previous_placement_without_a_repeated_null():
+    s=run(state()).state
+    s=run(s,'transfer',updates=dict(holder_id='c',location_id='home')).state
+    c=delta(s,'return',decision_actor_id='c',updates=dict(holder_id='b'))
+    result=StateResolver(s,TEXT,'',scene_version=11).resolve(payload(s,c))
+    ring=result.state['possessions']['ring']
+    assert ring['holder_id']==ring['owner_id']=='b'
+    assert ring['location_id'] is None
+    assert ring['field_facts']['location_id']==c['fact_id']
+    assert s['possessions']['ring']['location_id']=='home'
+    assert StateResolver(s,TEXT,'',scene_version=10).resolve(payload(s,c)).warnings
+
+
+@pytest.mark.parametrize('kind',['interaction','occurrence'])
+def test_v11_handoff_reuses_exact_fact_without_repeating_reverse_link(kind):
+    from test_scene264 import interpret
+    s=state()
+    c=delta(s)
+    step=dict(kind=kind,id='event',text=TEXT)
+    if kind=='interaction':
+        step.update(actor_id='c',target_ids=['b'],outcome='completed')
+    else:
+        step.update(actor_ids=['c','b'])
+    result=interpret(s,dict(scene_steps=[step],facts=payload(s,c)['facts'],possession_deltas=[c]))
+    assert result.state['possessions']['ring']['holder_id']=='b'
+    assert result.history['events'][0]['fact_ids']==[c['fact_id']]
+    assert 'fact_ids' not in step
+
+
+def test_v11_bookkeeping_is_generated_for_ordered_handoffs_but_stale_input_is_not_rebased():
+    from test_scene264 import interpret
+    s=state()
+    steps=[dict(kind='occurrence',id=key,actor_ids=['b','c'],text=text,witnesses=['b'])
+           for key,text in [('find','Вера достала кольцо.'), ('lend','Вера отдала кольцо на хранение.')]]
+    first=dict(item_id='ring',operation='introduce',transition='established',name='Кольцо',
+               kind='heirloom',updates=dict(owner_id='b',holder_id='b'),source_event_id='find')
+    second=dict(item_id='ring',operation='transfer',transition='voluntary',decision_actor_id='b',
+                updates=dict(holder_id='c'),source_event_id='lend')
+    result=interpret(s,dict(scene_steps=steps,possession_deltas=[second,first]))
+    ring=result.state['possessions']['ring']
+    assert (ring['revision'],ring['owner_id'],ring['holder_id'])==(2,'b','c')
+    fid=ring['field_facts']['holder_id']
+    assert fid!=ring['fact_id'] and result.state['facts'][fid]['text']==steps[1]['text']
+    assert 'b:'+fid in result.state['knowledge'] and 'c:'+fid not in result.state['knowledge']
+    stale=interpret(s,dict(scene_steps=steps,possession_deltas=[first,dict(second,expected_revision=0)]))
+    assert stale.state['possessions']['ring']['holder_id']=='b'
+    assert fid not in stale.state['facts']
+    assert not s['possessions'] and 'fact_id' not in second
+
+
+def test_v11_unchanged_holder_may_reference_original_custody_without_regranting_it():
+    from test_scene264 import interpret
+    s=run(state()).state
+    fid=s['possessions']['ring']['field_facts']['holder_id']
+    c=delta(s,'transfer',updates=dict(holder_id='b'),fact_id=fid)
+    step=dict(kind='interaction',id='event',actor_id='c',target_ids=['b'],outcome='completed',
+              text='Договорились, что кольцо останется у неё.')
+    result=interpret(s,dict(scene_steps=[step],possession_deltas=[c]))
+    assert result.state['possessions']==s['possessions']
+    assert result.state['knowledge']==s['knowledge']
+    assert result.history['events'][0]['text']==step['text']
+    assert not result.history['events'][0].get('fact_ids')
+    stale=interpret(s,dict(scene_steps=[step],possession_deltas=[dict(c,expected_revision=0)]))
+    assert any(w['code']=='possession_rejected' for w in stale.warnings)
+
+
+@pytest.mark.parametrize('actors', [['b'],['b','c'],['c']])
+def test_v11_new_custody_requires_unambiguous_participant(actors):
+    from test_scene264 import interpret
+    s=state()
+    c=delta(s,transition='voluntary')
+    del c['decision_actor_id']
+    step=dict(kind='occurrence',id='event',text=TEXT,actor_ids=actors,witnesses=['b'])
+    result=interpret(s,dict(scene_steps=[step],facts=payload(s,c)['facts'],possession_deltas=[c]))
+    assert ('ring' in result.state['possessions']) == (actors==['b']),result.warnings
+
+
+def test_v11_same_holder_keeps_occurrence_without_revising_possession():
+    from test_scene264 import interpret
+    s=run(state()).state
+    c=delta(s,'transfer',updates=dict(holder_id='b'))
+    fact=payload(s,c)['facts'][0]
+    event=dict(kind='occurrence',id='event',text='Убрала кольцо в карман.',
+               actor_ids=['b'],witnesses=['b'],fact_ids=[c['fact_id']])
+    result=interpret(s,dict(scene_steps=[event],facts=[fact],possession_deltas=[c]))
+    assert result.state['possessions']==s['possessions']
+    assert any(e['text']==event['text'] for e in result.history['events'])
+
+
 def test_agency_external_ownership_and_custody_are_both_protected():
     s=run(state(),updates=dict(owner_id='a',holder_id='a',location_id=None,status='available')).state
     opts=dict(updates=dict(owner_id='b',holder_id='b',location_id=None), decision_actor_id='a')
@@ -139,6 +244,7 @@ def test_knowledge_is_field_specific_and_hidden_change_is_not_broadcast():
     s=run(state(),witnesses=('a','b')).state
     scope=ContextScope('a',relevant_actor_ids={'a','b','c'},location_ids=['home'],present_actor_ids={'a'})
     before=context_possessions(s,scope)[0];assert before['holder_id']=='b'
+    assert canonical_slice(s,scope,version=11)['possessions'][0]['first_record']==dict(text=TEXT,known_by=['a','b'])
     r=run(s,'transfer',updates=dict(holder_id='c',location_id='second'));assert not r.warnings
     s=r.state;rows=context_possessions(s,scope)
     assert rows[0]['owner_id']=='b' and 'holder_id' not in rows[0] and 'location_id' not in rows[0]
@@ -153,6 +259,9 @@ def test_knowledge_is_field_specific_and_hidden_change_is_not_broadcast():
     assert extraction['holder_id']=='c' and extraction['known_by']['holder_id']==[]
     s['knowledge']['a:'+hidden]=Knowledge(actor_id='a',fact_id=hidden,status='known').model_dump()
     assert context_possessions(s,scope)[0]['holder_id']=='c'
+    del s['knowledge']['a:'+oldfid]
+    scope.knowledge_ids = list(s['knowledge'])
+    assert 'first_record' not in canonical_slice(s,scope,version=11)['possessions'][0]
 
 
 def test_large_world_context_bounded_and_query_prioritized():

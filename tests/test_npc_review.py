@@ -167,7 +167,11 @@ def test_initial_character_matches_startup_contract(db,sex):
         if key in ('goals','intentions','obligations'):
             assert active_texts(actual[key])==active_texts(startup_actor[key])
         else: assert actual[key]==startup_actor[key]
-    assert set(INITIAL_FIELDS)|{'birth_provenance','birth_date_provenance','name_history','life_fact_id','parentage_complete_fact_id'}>=set(ACTOR_FIELDS)
+    # A generated world can include historical deaths. Promotion cannot
+    # supply lifecycle timestamps or any other runtime-owned provenance.
+    assert set(ACTOR_FIELDS) - set(INITIAL_FIELDS) == {
+        'birth_provenance','birth_date_provenance','death_date','death_minute',
+        'name_history','life_fact_id','parentage_complete_fact_id'}
     assert repo.get_save(sid)['state']['npc_reviews']['records'][0]['current']['biological_sex']==expected['biological_sex']
 
 

@@ -61,6 +61,26 @@ def read_history(db, head, *, limit=64):
     return result,warnings+audit_world_history(result)
 
 
+def event_reader(storage, head):
+    """Recover selected source events beyond the recent tail on this branch."""
+    cache = {}
+    def read(event_ids):
+        ids = tuple(dict.fromkeys(event_ids))[:16]
+        if not ids or not head: return []
+        if ids not in cache:
+            with storage.connect() as db:
+                rows = db.execute('''WITH RECURSIVE lineage(id) AS (
+                    SELECT ? UNION SELECT h.parent_id FROM world_history_v3 h
+                    JOIN lineage l ON h.id=l.id WHERE h.parent_id IS NOT NULL
+                ) SELECT e.value FROM lineage l JOIN world_history_v3 h ON h.id=l.id,
+                    json_each(CASE WHEN json_valid(h.payload_json) THEN h.payload_json ELSE '{}' END,'$.events') e
+                WHERE e.type='object' AND json_extract(e.value,'$.id') IN (SELECT value FROM json_each(?))
+                ORDER BY json_extract(e.value,'$.turn_id'), e.key LIMIT 16''', (head,json.dumps(ids))).fetchall()
+            cache[ids] = [json.loads(row[0]) for row in rows]
+        return deepcopy(cache[ids])
+    return read
+
+
 def continuity_reader(storage, head):
     """Targeted receipts from the same History DAG, not a second memory store.
 

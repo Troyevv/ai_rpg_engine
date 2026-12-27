@@ -406,7 +406,7 @@ export function Game({
                       } catch(e) {refresh();throw e}
                       finally {requestLock.current=false;setBusy(false)}
                     }}/>
-                    <TimeSkip open={timeSkipOpen} onOpenChange={setTimeSkipOpen} save={save} disabled={busy||turnLocked||!save.turns.length||!!save.state.protagonist_required} submit={(duration,reason)=>void turn('turn',actorId===null||save.state.actor_capabilities?.can_act===false?'':`Жду ${duration} минут.${reason?' '+reason:''}`,undefined,false,{duration,reason})}/>
+                    <TimeSkip key={`${save.id}:${save.revision}`} open={timeSkipOpen} onOpenChange={setTimeSkipOpen} save={save} disabled={busy||turnLocked||!save.turns.length||!!save.state.protagonist_required} submit={(duration,reason)=>void turn('turn',actorId===null||save.state.actor_capabilities?.can_act===false?'':`Жду ${duration} минут.${reason?' '+reason:''}`,undefined,false,{duration,reason})}/>
 </>}
       {job?.published_revision && active(job) && <Button size="sm" variant="ghost" disabled={busy} onClick={stopJob}>Продолжить с сохранённой сценой</Button>}
       <RuntimeNotifications save={save} job={submitted?job:null} enabled={notices}/>

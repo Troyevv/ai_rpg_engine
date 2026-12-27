@@ -125,6 +125,13 @@ def project_schema(schema, *, version=6, camera_mode=None):
     # Existing NPC review accepts partial cards and marks them pending_review.
     promotion=props['promotions']['items']
     if version >= 11:
+        props['character_changes']['items']['properties']['corrects_birth_date'] = dict(
+            type='string', description='Прежняя ошибочно сообщённая дата YYYY-MM-DD, если в сцене её прямо исправили.')
+        # A top-level place has no parent, just as in the stored Location.
+        item = props['possession_deltas']['items']
+        item['required'] = [key for key in item['required']
+                            if key not in ('expected_revision', 'assertion', 'significance', 'fact_id')]
+        props['locations']['items']['properties']['parent_id'] = {'type': ['string', 'null']}
         promotion['properties']['portrait_form'] = dict(type='string', enum=['human', 'neutral'],
             description='Графическая форма нового NPC: human только для установленного человеческого облика, neutral для иного.')
     promotion['properties']['fields'].pop('required', None)
@@ -187,6 +194,9 @@ def project_schema(schema, *, version=6, camera_mode=None):
         scene['required'] = []
         promotion['required'] = ['id', 'name']
         scene['properties'].pop('due_birth_assessments', None)
+        if version >= 11 and 'naming_decisions' in props:
+            naming = props['naming_decisions']['items']
+            naming['required'] = [key for key in naming['required'] if key != 'source_event_id']
         for section in ('births', 'reproductive_events', 'development_evidence'):
             if section not in props:
                 continue
@@ -205,6 +215,8 @@ def project_schema(schema, *, version=6, camera_mode=None):
             required=['location_id','present_ids'], properties=dict(location_id={'type':'string','minLength':1},
             present_ids={'type':'array','items':{'type':'string','minLength':1},'uniqueItems':True,'maxItems':64}))
         if version >= 11:
+            props['thread_changes']['items']['properties']['perceived_by'] = {
+                'type':'array','items':{'type':'string'},'maxItems':64}
             scene['properties']['end_time'] = dict(type='object', additionalProperties=False,
                 required=['day_offset', 'time'], properties=dict(day_offset=dict(type='integer', minimum=0),
                 time=dict(type='string', pattern=r'^([01][0-9]|2[0-3]):[0-5][0-9]$')))
@@ -222,6 +234,11 @@ def project_schema(schema, *, version=6, camera_mode=None):
             condition['if']['required'] = ['assertion']
         claim = schema['$defs']['PerceivedClaim']
         claim['required'] = [k for k in claim['required'] if k not in ('assertion','status')]
+        if version >= 11:
+            # The common case needs only what was learned and by whom.
+            # Fact with metadata and an existing fact_id remain alternatives.
+            claim['properties']['text'] = dict(type='string', minLength=1, pattern=r'\S')
+            claim['oneOf'].append(dict(required=['text']))
     return schema
 
 
@@ -240,6 +257,59 @@ def state_input_schema(version, state):
     return input_schema(version, camera.get('mode'), social=bool(state and state['meta']['communication'].get('social')), voice=bool(call and call['status'] == 'answered'))
 
 
+def report_signature(claim):
+    if not isinstance(claim, dict):
+        return None
+    c = dict(claim)
+    assertion = c.setdefault('assertion','testimony')
+    c.setdefault('status','suspected' if assertion == 'rumor' else 'known')
+    fact = c.get('fact')
+    if isinstance(fact, dict) and 'id' not in fact and isinstance(fact.get('text'),str):
+        c['fact'] = dict(fact)
+        c['fact'].setdefault('visibility','secret')
+        c['fact'].pop('character_ids', None)
+    return c
+
+
+def expand_report(step):
+    """Translate a short proposition into the existing private inline Fact path."""
+    if not isinstance(step, dict) or not isinstance(step.get('claims'), list):
+        return
+    for claim in step['claims']:
+        if (isinstance(claim, dict) and 'text' in claim
+                and claim.get('fact') is None and claim.get('fact_id') is None):
+            claim['fact'] = dict(text=claim.pop('text'))
+
+
+def detached_claims(row, steps):
+    """A detached summary may echo part of an ordered report. Keep new claims."""
+    if (row.keys() - {'kind','source_actor_id','claims'} or not isinstance(row.get('claims'), list)
+            or not row['claims']):
+        return row
+    reported = [(report_signature(c), c) for step in steps
+                if isinstance(step, dict) and step.get('kind') == 'information'
+                and ('source_actor_id' not in row or step.get('source_actor_id') == row['source_actor_id'])
+                and isinstance(step.get('claims'), list) for c in step['claims'] if isinstance(c, dict)]
+    remaining = []
+    for claim in row['claims']:
+        signature = report_signature(claim)
+        matches = [c for key,c in reported if key == signature]
+        if len(matches) != 1:
+            remaining.append(claim)
+            continue
+        # Summary output sometimes supplies subject links while the ordered
+        # report supplies the speaker. Do not equate different subject lists.
+        original, echo = matches[0].get('fact'), claim.get('fact')
+        if isinstance(echo, dict) and 'character_ids' in echo:
+            subjects = echo['character_ids']
+            if (not isinstance(subjects,list) or not all(isinstance(s,str) for s in subjects)
+                    or original.get('character_ids',subjects) != subjects):
+                remaining.append(claim)
+            else:
+                original['character_ids'] = subjects
+    return dict(row, claims=remaining) if remaining else None
+
+
 def decode(payload, *, version=6):
     if isinstance(payload, str):
         try:
@@ -249,15 +319,29 @@ def decode(payload, *, version=6):
             fatal('Некорректный JSON Extraction/6.', 'raw_root_invalid', repairable=True)
     if version >= 10 and isinstance(payload, dict):
         payload = {'scene': {}, 'scene_steps': [], **payload}
+        if version >= 11:
+            payload = deepcopy(payload)
+            for step in payload['scene_steps'] if isinstance(payload['scene_steps'], list) else ():
+                if isinstance(step, dict) and step.get('kind') == 'information':
+                    expand_report(step)
         # Some live replies place explicit information steps in their own array.
         # Keep the same identity, recipient, dependency and section-budget rules.
         misplaced = payload.get('information')
+        if version >= 11 and isinstance(misplaced, dict) and isinstance(misplaced.get('claims'), list):
+            misplaced = [misplaced]
         steps = payload['scene_steps']
         if isinstance(steps, list) and isinstance(misplaced, list) and len(steps)+len(misplaced) <= MAX_SCENE_STEPS:
             accepted, unknown = [], []
             for row in misplaced:
+                if (version >= 11 and isinstance(row, dict) and 'kind' not in row
+                        and isinstance(row.get('claims'), list) and row['claims']):
+                    row = dict(row, kind='information')
                 if isinstance(row, dict) and row.get('kind') == 'information':
-                    accepted.append(row)
+                    if version >= 11:
+                        expand_report(row)
+                        row = detached_claims(row, steps)
+                    if row is not None:
+                        accepted.append(row)
                 else:
                     unknown.append(row)
             payload['scene_steps'] = [*steps, *accepted]
@@ -269,7 +353,7 @@ def decode(payload, *, version=6):
             payload.pop(field, None)
     if not isinstance(payload, dict) or not isinstance(payload.get('scene_steps'), list) or not isinstance(payload.get('scene'), dict):
         fatal('Ожидается Extraction/6: scene_steps и scene.', 'raw_root_invalid', repairable=True)
-    result = deepcopy(payload)
+    result = payload if version >= 11 else deepcopy(payload)
     if version >= 9:
         ids = {s['id'] for s in result['scene_steps'] if isinstance(s, dict) and isinstance(s.get('id'), str)}
         for index, step in enumerate(result['scene_steps']):
@@ -297,6 +381,209 @@ def decode(payload, *, version=6):
                 step['id'] = label
                 ids.add(label)
     return result
+
+
+def declared_actors(payload, state):
+    known = set(state['characters']) if state is not None else set()
+    promotions = payload.get('promotions', [])
+    if isinstance(promotions, list):
+        known.update(p['id'] for p in promotions
+                     if isinstance(p, dict) and isinstance(p.get('id'), str))
+    return known
+
+
+def normalize_motivation_lists(payload, state, warnings):
+    """Some replies echo the context's active-record shape in a string list."""
+    from backend.runtime_v3.lifecycle import TERMINAL, OPEN
+    rows = payload.get('character_changes')
+    if not isinstance(rows, list):
+        return
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        for field in ('goals', 'intentions', 'obligations'):
+            proof = row.get('player_evidence')
+            if (isinstance(proof, dict) and isinstance(proof.get(field), str)
+                    and isinstance(row.get(field), list) and len(row[field]) == 1):
+                # Only the container changes. The player-input check still
+                # verifies the quote before accepting the single decision.
+                proof[field] = [proof[field]]
+            changes = row.get(field+'_updates')
+            for change in list(changes) if isinstance(changes, list) else []:
+                if (isinstance(change, dict) and change.get('status') == 'still_active'
+                        and change.get('assertion', 'still_active') == 'still_active'
+                        and isinstance(change.get('id'), str) and isinstance(row.get('id'), str)):
+                    active = any(isinstance(r, dict) and r['id'] == change['id'] and r['status'] == 'active'
+                                 for r in state['characters'].get(row['id'], {}).get(field, []))
+                    if not active:
+                        # A stale acknowledgement has no change to apply.
+                        # Keep independent updates, never reopen a closed plan.
+                        if change.keys() <= {'id','status','assertion','evidence','expected_revision'}:
+                            changes.remove(change)
+                            warnings.append(dict(section='character_changes', index=index, field=field,
+                                code='inactive_motivation_echo', action='omit_echo', entity=change['id']))
+                        continue
+                    change.update(status='active', assertion='still_active')
+                    warnings.append(dict(section='character_changes', index=index, field=field,
+                                         code='motivation_assertion_in_status', action='bind_existing_records'))
+            values = row.get(field)
+            if not isinstance(values, list) or not any(isinstance(v, dict) for v in values):
+                continue
+            texts, updates = [], []
+            for value in values:
+                if isinstance(value, str):
+                    texts.append(value)
+                elif (isinstance(value, dict) and value.get('status') == 'active'
+                      and isinstance(value.get('id'), str) and isinstance(value.get('text'), str)
+                      and 'expected_revision' in value and field+'_updates' not in row
+                      and value.keys() <= {'id', 'text', 'status', 'expected_revision', 'evidence'}
+                      and (value.get('evidence') or row.get('evidence'))):
+                    # Preserve the ID, text and revision. The lifecycle owner
+                    # diagnoses stale or rewritten plans independently.
+                    updates.append(dict(value, evidence=value.get('evidence') or row['evidence']))
+                elif (isinstance(value, dict)
+                      and ((value.get('status') in TERMINAL and 'assertion' not in value)
+                           or (value.get('status') == 'active' and value.get('assertion') == 'still_active'
+                               and isinstance(value.get('id'), str)))
+                      and value.keys() <= {'id', 'text', 'status', 'revision', 'evidence', 'assertion'}
+                      and isinstance(row.get('id'), str)
+                      and (row['id'] != state['camera']['controlled_actor_id']
+                           or value['status'] in ('completed', 'superseded', 'cancelled')
+                           and isinstance(value.get('id'), str))
+                      and field+'_updates' not in row and (value.get('evidence') or row.get('evidence'))):
+                    # The period can echo the compact list shown to the author.
+                    # Bind only an unambiguous exact match to the same actor.
+                    records = state['characters'].get(row['id'], {}).get(field, [])
+                    matches = [r for r in records if isinstance(r,dict) and r['status'] in OPEN and r['text'] == value.get('text')
+                               and r['id'] == value.get('id', r['id'])]
+                    if len(matches) != 1:
+                        break
+                    prior = matches[0]
+                    if value.get('assertion') == 'still_active' and prior['status'] != 'active':
+                        break
+                    updates.append(dict(id=prior['id'], status=value['status'], evidence=value.get('evidence') or row['evidence'],
+                                        expected_revision=value.get('revision', prior.get('revision', 0))))
+                    if value.get('assertion') == 'still_active':
+                        updates[-1]['assertion'] = 'still_active'
+                elif (isinstance(value, dict) and isinstance(value.get('text'), str)
+                      and value.get('status', 'active') == 'active' and not value.get('revision')
+                      and not value.get('dependencies') and not value.get('review_required')
+                      and value.keys() <= {'id','text','status','revision','dependencies','review_required','evidence'}
+                      and isinstance(value.get('evidence', ''), str)):
+                    texts.append(value['text'])
+                else:
+                    break
+            else:
+                # The ordinary Resolver still checks player input and owns IDs.
+                if texts:
+                    row[field] = texts
+                else:
+                    del row[field]  # A lifecycle update is not a request to clear active plans.
+                if updates:
+                    row[field+'_updates'] = updates
+                    warnings.append(dict(section='character_changes',index=index,field=field,
+                                         code='motivation_status_in_list',action='bind_existing_records'))
+                warnings.append(dict(section='character_changes',index=index,field=field,
+                                     code='motivation_record_in_text_list',action='use_active_texts'))
+
+
+def normalize_step_locations(payload, state, warnings):
+    """Ignore repeated geography only when the ordered route already supplies it."""
+    positions = {cid: c.get('location_id') for cid, c in state['characters'].items()}
+    for index, step in enumerate(payload['scene_steps']):
+        if not isinstance(step, dict):
+            continue
+        location = step.get('location_id')
+        redundant = False
+        actor = step.get('actor_id')
+        if step.get('kind') == 'interaction' and isinstance(actor, str):
+            redundant = step.get('channel', 'physical') == 'physical' and positions.get(actor) == location
+        elif step.get('kind') == 'movement':
+            actors = step.get('actor_ids')
+            if not isinstance(actors, list) or not actors or not all(isinstance(a, str) for a in actors):
+                continue
+            endpoint = step.get('endpoint')
+            if step.get('assertion') == 'departure' and endpoint is None:
+                redundant = all(positions.get(a) == location for a in actors)
+            elif step.get('assertion') == 'completed_arrival' and isinstance(endpoint, str):
+                redundant = endpoint == location
+            else:
+                continue
+            positions.update(dict.fromkeys(actors, endpoint))
+        if redundant and isinstance(location, str) and location in state['locations']:
+            del step['location_id']
+            warnings.append(dict(section='scene_steps', index=index, field='location_id',
+                                 code='redundant_step_location', action='use_route'))
+
+
+def normalize_recipients(payload, known, warnings):
+    """Keep the original claim and the explicitly named, resolvable listeners."""
+    for index, step in enumerate(payload['scene_steps']):
+        if not isinstance(step, dict):
+            continue
+        if (step.get('kind') == 'interaction' and step.get('outcome') in ('deferred','not_performed')
+                and isinstance(step.get('target_ids'),list) and step['target_ids']):
+            # The outcome explicitly rules out contact. Preserve the result,
+            # without giving its intended targets participation or Knowledge.
+            step['target_ids'] = []
+            warnings.append(dict(section='scene_steps', index=index, field='target_ids',
+                                 code='interaction_not_performed', action='omit_unreached_targets'))
+        # A misspelled witness or addressee does not erase the occurrence.
+        # Never turn the remaining participants into perceivers.
+        if step.get('kind') in ('occurrence','information'):
+            field = 'witnesses' if step['kind']=='occurrence' else 'target_ids'
+            ids = step.get(field)
+            if isinstance(ids,list) and ids:
+                kept = [cid for cid in ids if isinstance(cid,str) and cid in known]
+                if kept != ids and (kept or step.get('actor_ids') or step.get('claims')):
+                    step[field] = kept
+                    warnings.append(dict(section='scene_steps', index=index, field=field,
+                                         code='scene_actor_unknown', action='omit_invalid_recipients'))
+        if step.get('kind') != 'information':
+            continue
+        claims = step.get('claims')
+        if not isinstance(claims, list) or len(claims) > 16:
+            continue
+        speaker = step.get('source_actor_id')
+        if (isinstance(speaker, str) and speaker not in known and not step.get('input_source')
+                and step.get('channel') == 'physical' and step.get('medium') in ('conversation','testimony')):
+            # A walk-on speaker need not have a character card. Keep what
+            # the named listeners heard without creating an identity.
+            step['source_actor_id'] = None
+            step['medium'] = 'testimony'
+            warnings.append(dict(section='scene_steps', index=index, field='source_actor_id',
+                                 code='scene_actor_unknown', action='unidentified_speaker', entity=speaker))
+        rejected = []
+        for i, claim in enumerate(claims):
+            ids = claim.get('perceived_by') if isinstance(claim, dict) else None
+            if not isinstance(ids, list) or not 1 <= len(ids) <= 16:
+                continue
+            kept = list(dict.fromkeys(cid for cid in ids if isinstance(cid, str) and cid in known))
+            if not kept:
+                rejected.append(i)
+                continue
+            revisions = claim.get('expected_revisions')
+            fid = claim.get('fact_id')
+            if isinstance(fid, str) and fid not in known and isinstance(revisions, dict) and fid in revisions:
+                # Revisions belong to individual recipients, never to the fact.
+                # Keep any actual per-actor revisions for the Knowledge resolver.
+                del revisions[fid]
+                warnings.append(dict(section='scene_steps', index=index, claim_index=i,
+                                     code='fact_keyed_perception_revision', action='drop_field'))
+            if kept == ids:
+                continue
+            claim['perceived_by'] = kept
+            if isinstance(revisions, dict):
+                for cid in revisions.keys() - known:
+                    if cid in ids:
+                        del revisions[cid]
+            warnings.append(dict(section='scene_steps', index=index, claim_index=i, field='perceived_by',
+                                 code='invalid_claim_recipient', action='omit_invalid_recipients'))
+        if rejected and len(rejected) < len(claims):
+            for i in reversed(rejected):
+                del claims[i]
+                warnings.append(dict(section='scene_steps', index=index, claim_index=i,
+                                     code='invalid_claim_recipient', action='skip_claim'))
 
 
 def validate(payload, state=None, *, version=6, collect=False, warnings=None):
@@ -335,6 +622,82 @@ def validate(payload, state=None, *, version=6, collect=False, warnings=None):
             if fields != kept:
                 row['fields'] = kept
                 warnings.append(dict(section='promotions',index=index,field='fields',code='optional_metadata_invalid',action='omit_invalid_fields'))
+    known = declared_actors(p, state)
+    if version >= 11 and state is not None:
+        changes = p.get('life_changes')
+        facts = p.get('facts')
+        # A copy of the input projection is not a request to change
+        # Knowledge. Only the claim's recipients own that operation.
+        local_facts = {}
+        for index, fact in enumerate(facts if isinstance(facts, list) else []):
+            if not isinstance(fact, dict) or not isinstance(fact.get('id'), str):
+                continue
+            if isinstance(fact.get('knowledge'), dict):
+                del fact['knowledge']
+                warnings.append(dict(section='facts', index=index, field='knowledge',
+                                     code='fact_projection_ignored', action='drop_field'))
+            if fact['id'] not in state['facts']:
+                local_facts[fact['id']] = fact if fact['id'] not in local_facts else None
+        for step in p['scene_steps']:
+            if not isinstance(step, dict) or step.get('kind') != 'information' or not isinstance(step.get('claims'), list):
+                continue
+            for claim in step['claims']:
+                inline = claim.get('fact') if isinstance(claim, dict) else None
+                if (isinstance(inline, dict) and set(inline) == {'id', 'text'} and 'fact_id' not in claim
+                        and isinstance(inline['id'], str) and (local := local_facts.get(inline['id']))
+                        and local.get('text') == inline['text']):
+                    claim['fact_id'] = claim.pop('fact')['id']
+        for index, row in enumerate(changes if isinstance(changes,list) else []):
+            # A generated change ID is not a character ID. Only a single,
+            # explicit subject of THIS linked finding can supply the actor.
+            if (not isinstance(row, dict) or not isinstance(row.get('id'), str) or row['id'] in known
+                    or not isinstance(row.get('fact_id'), str) or not isinstance(facts, list)
+                    or 'reproductive_capability' not in row or not row.keys() <= {
+                        'id','reproductive_capability','fact_id','evidence','perceived_by','assertion'}):
+                continue
+            matches = [f for f in facts if isinstance(f, dict) and f.get('id') == row['fact_id']]
+            if len(matches) != 1 or row['fact_id'] in state['facts']:
+                continue
+            fact, = matches
+            subjects = fact.get('secret_subject_ids')
+            if (fact.get('story_secret') is True and isinstance(subjects, list) and len(subjects)==1
+                    and isinstance(subjects[0], str) and subjects[0] in known
+                    and isinstance(fact.get('character_ids'), list) and subjects[0] in fact['character_ids']):
+                row['id'] = subjects[0]
+                warnings.append(dict(section='life_changes',index=index,code='life_change_actor_bound',
+                                     action='use_fact_subject'))
+        jobs = p.get('role_changes')
+        for index, row in enumerate(jobs if isinstance(jobs,list) else []):
+            if (isinstance(row, dict) and row.get('organization_id', '') is None
+                    and row.get('status', 'active') == 'active' and isinstance(row.get('id', ''), str)
+                    and row.get('id') not in state['roles']):
+                del row['organization_id']
+                warnings.append(dict(section='role_changes', index=index, field='organization_id',
+                                     code='optional_annotation_ignored', action='use_default'))
+        experiences = p.get('development_evidence')
+        for index, row in enumerate(experiences if isinstance(experiences, list) else []):
+            if isinstance(row, dict) and row.get('kind') == 'milestone':
+                # This describes the significance of the experience, not a
+                # source_kind reference to a record from an earlier chapter.
+                row['kind'] = 'turning_point'
+                warnings.append(dict(section='development_evidence', index=index, field='kind',
+                                     code='milestone_kind_normalized', action='turning_point'))
+        # A day period without a day is not an appointment. Pass the
+        # undated terms to the same calendar owner for scenes and intervals.
+        plans = p.get('scheduled_event_changes')
+        for index, plan in enumerate(plans if isinstance(plans, list) else []):
+            if not isinstance(plan, dict) or plan.get('assertion') not in ('agreed','rescheduled'):
+                continue
+            temporal = plan.get('temporal')
+            if (isinstance(temporal, dict) and not any(v is not None for k,v in temporal.items() if k != 'day_period')
+                    and temporal.get('day_period') in (None,'night','morning','afternoon','evening')
+                    and set(temporal) <= {'date','time','day_offset','weekday','minute_offset','day_period'}):
+                del plan['temporal']
+                warnings.append(dict(section='scheduled_event_changes', index=index,
+                                     code='empty_episode_time', action='drop_field', field='temporal'))
+        normalize_step_locations(p, state, warnings)
+        normalize_recipients(p, known, warnings)
+        normalize_motivation_lists(p, state, warnings)
     errors = []
     for error in Draft202012Validator(state_input_schema(version, state)).iter_errors(p):
         path = list(error.absolute_path)
@@ -346,7 +709,7 @@ def validate(payload, state=None, *, version=6, collect=False, warnings=None):
     if len(set(ids)) != len(ids):
         errors.append(StructuralDeltaError('Повторный ID смыслового шага.',
             'semantic_duplicate', section='scene_steps'))
-    errors.extend(independent_scene_errors(p, state, errors, version=version))
+    errors.extend(independent_scene_errors(p, state, errors, known, version=version))
     if collect:
         return p, errors
     if errors:
@@ -369,6 +732,8 @@ def schema_diagnostics(error, payload):
             'camera_invalid', section='scene', field='observer_location_id', path='scene.observer_location_id')]
     if error.validator == 'oneOf' and len(path) == 2 and path[0] == 'scene_steps':
         kind = error.instance.get('kind') if isinstance(error.instance, dict) else None
+        if not isinstance(kind, str):
+            kind = None
         names = {'movement': ('MovementStep', 'GroupMovementStep', 'MovementV8'),
                  'interaction': ('InteractionStep', 'TravellingInteraction'),
                  'information': ('InformationStep', 'TravellingInformation'),
@@ -424,7 +789,7 @@ def schema_diagnostics(error, payload):
     return result
 
 
-def independent_scene_errors(payload, state, schema_errors, *, version=6):
+def independent_scene_errors(payload, state, schema_errors, known, *, version=6):
     """Check declarations, never tentative routes or partially compiled records.
 
     A malformed node cannot support dependent checks. Other valid nodes and
@@ -434,11 +799,6 @@ def independent_scene_errors(payload, state, schema_errors, *, version=6):
     from backend.services.world_delta_errors import StructuralDeltaError
     errors = []
     camera = state['camera'] if state is not None else None
-    known = set(state['characters']) if state is not None else set()
-    promotions = payload.get('promotions', [])
-    if isinstance(promotions, list):
-        known.update(p['id'] for p in promotions
-                     if isinstance(p, dict) and isinstance(p.get('id'), str))
 
     def reject(message, code, **path):
         errors.append(StructuralDeltaError('Runtime v3: ' + message, code, **path))
@@ -552,12 +912,22 @@ def bind_profile_baselines(records, state):
                     op['expected_revision'] = old.get('revision', 0)
 
 
-def scene_minute_origin(steps, start, elapsed):
+def scene_minute_origin(steps, start, elapsed, *, version=9, planned_skip=None):
     """Recognize an explicitly bounded scene-relative clock without shifting absolute dates."""
-    if type(elapsed) is not int or not 0 < elapsed < start:
+    if type(elapsed) is not int or not 0 <= elapsed < start:
         return 0
-    timed = [step for step in steps if step.get('minute') is not None]
-    if any(step['kind'] == 'occurrence' for step in timed):
+    timed = [step for step in steps if isinstance(step, dict) and step.get('minute') is not None]
+    if any(type(step['minute']) is not int for step in timed):
+        return 0
+    if elapsed == 0:
+        return start if version >= 11 and timed and all(step['minute'] == 0 for step in timed) else 0
+    # A player-specified endpoint independently confirms the duration.
+    # Still require an ordered axis spanning both endpoints below.
+    manual = (version >= 11 and planned_skip and planned_skip.get('source') == 'manual'
+              and planned_skip.get('actual_target') == start + elapsed)
+    if not manual and any(step.get('kind') == 'occurrence' for step in timed) and not (
+            version >= 11 and timed[-1].get('kind') == 'movement'
+            and timed[-1].get('assertion') == 'completed_arrival'):
         return 0  # A domain event may establish an objective date.
     minutes = [step['minute'] for step in timed]
     if minutes and minutes[0] == 0 and minutes[-1] == elapsed and minutes == sorted(minutes):
@@ -565,7 +935,108 @@ def scene_minute_origin(steps, start, elapsed):
     return 0
 
 
-def bind_life_status_observers(records, state, turn_id, namespace, order, warnings):
+def bind_possession_facts(records, steps, aliases, state):
+    """Compile the bookkeeping for an explicitly completed, sourced change of custody."""
+    facts = {f['id'] for f in records['facts']} - state['facts'].keys()
+    sources = {s['id'] for s in steps if s['kind'] == 'occurrence' or
+               (s['kind'] == 'interaction' and s.get('outcome') == 'completed')}
+    events = {e['id']: e for e in records['events']}
+    linked = {eid for eid, event in events.items() if event.get('fact_ids')}
+    introduced = {}
+    for row in records['possession_deltas']:
+        row.setdefault('assertion', 'completed_outcome')
+        row.setdefault('significance', 'continuity_required')
+        sid, fid = row.get('source_event_id'), row.get('fact_id')
+        if sid not in sources or not (event := events.get(aliases[sid])):
+            continue
+        if fid and event['id'] in linked:
+            continue
+        old = state['possessions'].get(row.get('item_id'))
+        updates = row.get('updates', {})
+        holder = updates.get('holder_id')
+        # A delivery may list only the giver as acting. The explicit holder
+        # of the newly delivered item is also a participant, without becoming
+        # its owner or the person who made the decision.
+        if (old is None and row.get('operation') == 'introduce' and row.get('name')
+                and row.get('assertion') == 'completed_outcome' and event['medium']=='observation'
+                and row.get('transition') == 'voluntary' and not updates.get('owner_id')
+                and row.get('decision_actor_id') in event['participants']
+                and holder in event['witnesses'] and holder not in event['participants']):
+            event['participants'] = [*event['participants'],holder]
+        introduction = (row.get('operation') == 'introduce' and row.get('transition') in ('established', 'voluntary')
+                        and row.get('name') and updates.get('holder_id') in event['participants']
+                        and not updates.get('owner_id'))
+        returned = (old and row.get('operation') == 'return' and old['owner_id'] == updates.get('holder_id')
+                    and {old['holder_id'], old['owner_id']} <= set(event['participants']))
+        implicit = 'fact_id' not in row
+        if implicit:
+            row['fact_id'] = fid = identity('possession-outcome', event['id'], row['item_id'])
+        elif fid and event['medium'] == 'observation':
+            # A new return cannot reuse an old (possibly secret) custody
+            # fact. A joint purchase can introduce several distinct items.
+            if (returned and fid in state['facts'] and old['holder_id'] != old['owner_id']
+                    or introduction and introduced.setdefault((sid, fid), row['item_id']) != row['item_id']):
+                row['fact_id'] = fid = identity('possession-outcome', event['id'], row['item_id'])
+        if (fid and fid not in facts and fid not in state['facts'] and row.get('assertion') == 'completed_outcome'
+                and (implicit or (introduction or returned) and event['medium']=='observation')):
+            # The occurrence states the outcome. No extra ownership or witnesses are implied.
+            records['facts'].append(dict(id=fid, text=event['text'], character_ids=event['participants'],
+                                         visibility='secret'))
+            for cid in event['witnesses']:
+                records['knowledge_gained'].append(dict(actor_id=cid, fact_id=fid, status='known',
+                    source_event_id=event['id'], evidence=event['evidence'], _compiled_perception=True))
+            facts.add(fid)
+        if fid in facts:
+            links = event.setdefault('fact_ids', [])
+            if fid not in links:
+                links.append(fid)
+
+
+def bind_witnessed_secrets(records, state, occurrence_ids):
+    """Keep the original event as the source for a newly witnessed own secret."""
+    acquired = records['knowledge_gained']
+    explicit = {row['fact_id'] for row in acquired}
+    keepers = {f['id']: f['secret_keeper_ids'] for f in records['facts']
+               if f.get('story_secret') and f.get('secret_keeper_ids') and not f.get('claim')
+               and f['id'] not in state['facts'] and f['id'] not in explicit}
+    seen = set()
+    for event in records['events']:
+        if event['id'] not in occurrence_ids:
+            continue
+        present = set(event['participants']).intersection(event['witnesses'])
+        for fid in event['fact_ids']:
+            for cid in keepers.get(fid, ()):
+                if cid in present and (cid, fid) not in seen:
+                    acquired.append(dict(actor_id=cid, fact_id=fid, status='known',
+                                         source_event_id=event['id'], evidence=event['evidence'],
+                                         _compiled_perception=True))
+                    seen.add((cid, fid))
+
+
+def bind_thread_observers(records, state, turn_id, namespace, order, warnings):
+    """Turn an explicit audience into the ordinary source for thread discovery."""
+    actors = set(state['characters']) | {row['id'] for row in records['promotions']}
+    for index, row in enumerate(records['thread_changes']):
+        if 'perceived_by' not in row:
+            continue
+        recipients = list(dict.fromkeys(cid for cid in row['perceived_by'] if cid in actors))
+        if len(recipients) < len(set(row['perceived_by'])):
+            warnings.append(dict(section='thread_changes',index=index,field='perceived_by',
+                                 code='invalid_thread_recipient',action='omit_invalid_recipients'))
+        row['perceived_by'] = recipients
+        if 'source_event_id' in row or not recipients:
+            continue
+        prior = state['threads'].get(row['id'], {})
+        text = row.get('state') or row.get('description') or prior.get('description')
+        if not text:
+            continue
+        eid = identity('thread-observation', namespace, turn_id, row['id'], index)
+        row['source_event_id'] = eid
+        records['events'].append(dict(id=eid, text=text, participants=[], witnesses=recipients,
+            order=order+1, fact_ids=[], medium='observation', evidence=row.get('evidence','')))
+
+
+def bind_life_status_observers(records, state, turn_id, namespace, order, warnings, version=10):
     labels = {'dead':'смерть подтверждена', 'alive':'жизнь подтверждена',
               'missing':'пропажа без вести', 'unknown':'жизненный статус неизвестен'}
     actors = set(state['characters']) | {row['id'] for row in records['promotions']}
@@ -575,6 +1046,31 @@ def bind_life_status_observers(records, state, turn_id, namespace, order, warnin
             continue
         status = row.get('life_status')
         recipients = [cid for cid in dict.fromkeys(observers) if cid in actors]
+        if (version >= 11 and status is None and row.get('reproductive_capability') in
+                ('can_become_pregnant', 'can_impregnate', 'neither') and row['id'] in actors):
+            cid, fid = row['id'], row.get('fact_id')
+            subject = state['characters'].get(cid, {}).get('display_name') or cid
+            finding = {'can_become_pregnant':'может забеременеть',
+                       'can_impregnate':'может стать биологическим отцом',
+                       'neither':'не обладает репродуктивной способностью'}[row['reproductive_capability']]
+            if len(recipients) < len(set(observers)):
+                warnings.append(dict(section='life_changes', index=index, field='perceived_by',
+                                     code='invalid_status_recipient', action='omit_invalid_recipients'))
+            if fid:
+                # Preserve the individual claims (including uncertainty) when
+                # the same conversation already supplies this information.
+                explicit = {actor for e in records['information_events'] for claim in e['claims']
+                            if claim.get('fact_id') == fid for actor in claim.get('perceived_by', [])}
+                recipients = [actor for actor in recipients if actor not in explicit]
+            if recipients:
+                text = f'{subject} — {finding}.'
+                if not fid:
+                    fid = identity('life-finding', turn_id, namespace, cid)
+                    records['facts'].append(dict(id=fid, text=text, character_ids=[cid], visibility='secret'))
+                records['information_events'].append(dict(id=identity('finding-notice',turn_id,namespace,cid),
+                    text=text, source_actor_id=None, medium='discovery', order=order+1,
+                    claims=[dict(fact_id=fid, perceived_by=recipients, assertion='observation', status='known')]))
+            continue
         if len(recipients) < len(set(observers)) or status is None:
             warnings.append(dict(section='life_changes', index=index, field='perceived_by',
                                  code='invalid_status_recipient', action='omit_invalid_recipients'))
@@ -597,10 +1093,13 @@ def bind_life_status_observers(records, state, turn_id, namespace, order, warnin
             claims=[dict(fact_id=fid, perceived_by=recipients, assertion='observation', status='known')]))
 
 
-def bind_domain_sources(records, state, turn_id, namespace, order):
+def bind_domain_sources(records, state, turn_id, namespace, order, version):
     # Domain rows already identify the occurrence. Supply ledger provenance
     # when Extraction did not link a more precise scene step.
-    for section in ('reproductive_events','births','development_evidence'):
+    sections = ['reproductive_events','births','development_evidence']
+    if version >= 11:
+        sections.append('naming_decisions')
+    for section in sections:
         for item in records[section]:
             if section == 'reproductive_events':
                 item.setdefault('parent_ids',[item['gestational_actor_id'],item['impregnating_actor_id']])
@@ -610,6 +1109,14 @@ def bind_domain_sources(records, state, turn_id, namespace, order):
                 item.setdefault('id', identity('experience', namespace, turn_id, item['actor_id'], item['meaning']))
                 item.setdefault('kind', 'experience')
                 item.setdefault('assertion', 'completed')
+            if section == 'naming_decisions' and 'source_event_id' in item:
+                # A reference to the exact proposal being replaced identifies
+                # the previous phase. It isn't the current decision event.
+                proposal = state['naming_decisions'].get(item.get('replaces'))
+                if (proposal and proposal['status']=='proposed' and item['status']=='agreed'
+                        and proposal['child_id']==item['child_id'] and proposal['pregnancy_id']==item['pregnancy_id']
+                        and item['source_event_id']==proposal['source_event_id']):
+                    item.pop('source_event_id')
             if 'source_event_id' in item:
                 continue
             if section == 'births':
@@ -619,9 +1126,17 @@ def bind_domain_sources(records, state, turn_id, namespace, order):
             elif section == 'reproductive_events':
                 actors = [item['gestational_actor_id'],item['impregnating_actor_id']]
                 key, description = item['id'], 'Встреча взрослых'
+            elif section == 'naming_decisions':
+                actors = item['decision_actor_ids']
+                key, description = item['id'], item.get('evidence') or 'Решение об имени ребёнка'
             else:
                 actors = [item['actor_id']]
                 key, description = item['actor_id'], item['meaning']
+                if version >= 11:
+                    # The compiler supplies an event here. An unlinked
+                    # milestone label cannot turn that ID into an archive ID.
+                    item['source_kind'] = 'event'
+                    key = item['id']
             event_id = identity('domain-event', namespace, turn_id, section, key)
             item['source_event_id'] = event_id
             if not any(event['id'] == event_id for event in records['events']):
@@ -629,7 +1144,39 @@ def bind_domain_sources(records, state, turn_id, namespace, order):
                     order=order+1,witnesses=[],fact_ids=[],medium='observation',evidence=item.get('evidence','')))
 
 
-def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version=6, defer_errors=False, suggestions=()):
+def coalesce_perceptions(steps, original, warnings):
+    """Emit one acquisition per listener for identical claims in one utterance."""
+    from backend.runtime_v3.raw import inline_fact_key
+    for index, step in enumerate(steps):
+        if step['kind'] != 'information' or len(step['claims']) < 2:
+            continue
+        seen, claims = set(), list(step['claims'])
+        # Keep the declaration even if an earlier claim references its local ID.
+        # Preserve event order, sources, different beliefs and version checks.
+        for i, claim in sorted(enumerate(claims), key=lambda pair: pair[1].get('fact') is None):
+            fact = claim.get('fact')
+            proposition = inline_fact_key(fact) if fact else claim['fact_id']
+            key = proposition, claim['assertion'], claim['status'], tuple(claim.get('supersedes', []))
+            revisions = claim.get('expected_revisions', {})
+            kept = []
+            for actor in claim['perceived_by']:
+                entry = key, actor, revisions.get(actor)
+                if entry not in seen:
+                    seen.add(entry)
+                    kept.append(actor)
+            if kept != claim['perceived_by']:
+                claims[i] = dict(claim, perceived_by=kept,
+                                 expected_revisions={k:v for k,v in revisions.items() if k in kept})
+        if claims != step['claims']:
+            step['claims'] = [c for c in claims if c['perceived_by']]
+            # Resolver diagnostics point into the normalized claim sequence.
+            original['scene_steps'][index]['claims'] = deepcopy(step['claims'])
+            warnings.append(dict(section='scene_steps', index=index, code='repeat_perception',
+                                 action='coalesce_identical_acquisitions'))
+
+
+def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version=6, defer_errors=False,
+                  suggestions=(), clock_steps=None, planned_skip=None):
     from backend.services.world_delta_errors import StructuralDeltaError
     warnings = []
     p, errors = validate(payload, state, version=version, collect=True, warnings=warnings)
@@ -653,11 +1200,13 @@ def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version
             warnings.append(dict(section=name,code='optional_section_invalid',action='drop_section'))
     if version >= 10:
         from backend.runtime_v3.life_operations import phase_changes, consolidate_experience
-        phase_changes(records, state, turn_id, namespace, version)
+        phase_changes(records, state, turn_id, namespace, version, warnings)
         consolidate_experience(records, state, turn_id, namespace)
     if version >= 9:
         bind_profile_baselines(records, state)
     normalize_facts(records, p, state)
+    if version >= 11:
+        coalesce_perceptions(p['scene_steps'], original, warnings)
     scene, camera = deepcopy(p['scene']), state['camera']
     if version >= 11 and 'end_time' in scene:
         from backend.runtime_v3.calendar import scheduled_due
@@ -668,9 +1217,10 @@ def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version
         if 'elapsed_minutes' in scene and scene['elapsed_minutes'] != end - start:
             warnings.append(dict(section='scene', code='duration_disagrees_with_clock', action='use_end_time'))
         scene['elapsed_minutes'] = end - start
-    minute_origin = scene_minute_origin(p['scene_steps'], state['meta']['world_time'],
-                                        scene.get('elapsed_minutes')) if version >= 9 else 0
-    if minute_origin:
+    axis = clock_steps if isinstance(clock_steps, list) else p['scene_steps']
+    minute_origin = scene_minute_origin(axis, state['meta']['world_time'], scene.get('elapsed_minutes'),
+                                        version=version, planned_skip=planned_skip) if version >= 9 else 0
+    if minute_origin and any(step.get('minute') is not None for step in p['scene_steps']):
         warnings.append(dict(section='scene_steps', field='minute', code='scene_relative_minutes',
                              action='anchor_to_scene_start', minute=minute_origin))
     positions = {cid:c['location_id'] for cid,c in state['characters'].items()}
@@ -717,6 +1267,9 @@ def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version
                 event = dict(common, participants=participants, witnesses=[], medium='action')
             else:
                 for traveller in participants:
+                    if version >= 11:
+                        # A later trip supersedes an earlier exit from a room.
+                        local_exits.discard(traveller)
                     movement = dict(actor_id=traveller, assertion=step.assertion,
                         from_location_id=positions[traveller], to_location_id=step.endpoint,
                         order=order, evidence=step.evidence, source_event_id=eid)
@@ -761,17 +1314,22 @@ def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version
             location = observer_location
     visible = scene.pop('visible_character_ids', None)
     ending = scene.pop('ending', None) if version >= 10 else None
+    elsewhere = set(scene.get('observed_character_ids', []))
+    elsewhere.update(entry['actor_id'] for entry in scene.get('remote_interactions', []))
     if ending:
         location = ending['location_id']
-        elsewhere = set(scene.get('observed_character_ids', []))
-        elsewhere.update(entry['actor_id'] for entry in scene.get('remote_interactions', []))
         visible = [cid for cid in ending['present_ids'] if cid not in elsewhere]
         if camera['mode'] == 'actor' and subject not in visible:
             manifest = (state['characters'][subject].get('manifestation') or {})
             for row in records['life_changes']:
                 if row.get('id') == subject and row.get('manifestation'):
                     manifest = row['manifestation']
-            if manifest.get('visibility') == 'invisible':
+            # The physical pass precedes life changes. Keep the hero at their
+            # established position until apply_life removes them on death.
+            dying_here = (version >= 11 and location is not None and positions.get(subject) == location
+                          and any(row.get('id') == subject and row.get('life_status') == 'dead'
+                                  for row in records['life_changes']))
+            if manifest.get('visibility') == 'invisible' or dying_here:
                 visible.append(subject)
         if camera['mode'] == 'actor' and subject not in visible:
             fatal('Итоговый физический состав должен включать управляемого героя.',
@@ -793,16 +1351,18 @@ def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version
         # Neither a remote contact nor someone seen across the boundary is present.
         leg = next((row for row in reversed(records['movements']) if row['actor_id'] == subject), None)
         if leg:
-            elsewhere = set(scene.get('observed_character_ids', []))
-            elsewhere.update(row['actor_id'] for row in scene.get('remote_interactions', []))
             party = [row['actor_id'] for row in records['movements'] if row['source_event_id'] == leg['source_event_id']]
             visible = [cid for cid in dict.fromkeys([*camera['present_character_ids'], *party])
-                       if positions.get(cid) == location and cid not in local_exits and cid not in elsewhere]
+                       if positions.get(cid) == location and cid not in local_exits]
     if visible is None:
         visible = ([subject] if camera['mode']=='actor' and subject in local_exits else
                    [cid for cid in camera['present_character_ids'] if positions.get(cid)==location and cid not in local_exits])
         if subject in positions and subject not in visible:
             visible.append(subject)
+    if version >= 11 and not ending and elsewhere:
+        # An explicit distant observation or call supersedes inherited cast
+        # membership and the legacy visibility list, just as at an ending.
+        visible = [cid for cid in visible if cid not in elsewhere]
     if version >= 10:
         if camera['mode'] == 'actor' and subject in positions and subject not in visible:
             visible = [subject, *visible]
@@ -836,17 +1396,27 @@ def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version
                 if source and not item.get('evidence'):
                     item['evidence']=source.get('evidence') or source['text']
     for section,assertion in (('possession_deltas','explicit_choice'),('appearance_deltas','explicit_choice'),('development_evidence','completed_voluntary_behavior')):
-        for item in records[section]:
+        for index, item in enumerate(records[section]):
             source=by_id.get(item.get('source_event_id'))
+            if (version >= 11 and section == 'development_evidence' and item.get('source_kind') == 'milestone'
+                    and source and any(e['id'] == aliases[source['id']] and item.get('actor_id') in e['participants']
+                                       for e in records['events'])):
+                # The exact step ID belongs to this scene. The experience
+                # may be a turning point without being an archived milestone.
+                item['source_kind'] = 'event'
+                warnings.append(dict(section=section, index=index, code='local_development_event',
+                                     action='bind_existing_records', entity=source['id']))
             provenance=source.get('input_source') if source else None
             if provenance and provenance['meaning']=='preserved' and source.get('outcome','completed') in ('completed','partial'):
                 item.update(player_evidence=provenance['quote'],player_assertion=assertion)
     if version >= 10:
         if version >= 11:
             from backend.runtime_v3.life_operations import bind_phase_observers
+            bind_possession_facts(records, p['scene_steps'], aliases, state)
             bind_phase_observers(records, state, turn_id, namespace, order, warnings)
-        bind_life_status_observers(records, state, turn_id, namespace, order, warnings)
-        bind_domain_sources(records, state, turn_id, namespace, order)
+            bind_thread_observers(records, state, turn_id, namespace, order, warnings)
+        bind_life_status_observers(records, state, turn_id, namespace, order, warnings, version)
+        bind_domain_sources(records, state, turn_id, namespace, order, version)
     raw = RawTurnResult(scene, refs(records), deepcopy(choices), warnings,
         dict(status='violated' if any(f['classification']=='unauthorized_choice' for f in p.get('agency_findings',[])) else 'preserved',
              actions=actions, narrative_audit=[dict(f,player_action_id=None) for f in p.get('agency_findings',[])]))
@@ -857,7 +1427,7 @@ def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version
     from backend.services.world_delta_errors import StructuralDeltaError
     try:
         raw = compile_semantic(raw, state, narrative, turn_id, namespace=namespace,
-                               private_inline_facts=version >= 9)
+                               private_inline_facts=version >= 9, forward_fact_refs=version >= 11)
     except StructuralDeltaError as exc:
         compiled_errors=[]
         for row in exc.diagnostics('compilation'):
@@ -871,6 +1441,16 @@ def compile_scene(payload, state, narrative, turn_id, *, namespace=None, version
             compiled_errors.append(StructuralDeltaError(row['repair_reason'],row['code'],repairable=exc.repairable,**path))
         raise StructuralDeltaError.combine(errors + compiled_errors) from exc
     raw.records['events'].sort(key=lambda event:event['order'])
+    if version >= 11:
+        from backend.runtime_v3.secrets import omit_nonstory_labels
+        for index, fact in enumerate(raw.records['facts']):
+            if fact.get('visibility') == 'secret' and fact.get('id') not in state['facts']:
+                omitted = omit_nonstory_labels(fact)
+                if omitted:
+                    raw.warnings.append(dict(section='facts',index=index,code='private_fact_story_labels',
+                                             action='omit_invalid_fields',fields=list(omitted)))
+        bind_witnessed_secrets(raw.records, state, {aliases[s['id']] for s in p['scene_steps']
+                                                   if s['kind'] == 'occurrence'})
     raw.event_sources = {}
     for i, event in enumerate(raw.records['events']):
         local = next((s['id'] for s in p['scene_steps'] if aliases[s['id']]==event['id']),None)
@@ -949,8 +1529,17 @@ def source_diagnostic(raw, row):
         eid=raw.records['information_events'][index].get('id')
         source=next((raw.event_sources.get(i) for i,e in enumerate(raw.records['events']) if e.get('id')==eid),None)
     elif section in ('knowledge','knowledge_gained') and isinstance(index,int) and index<len(raw.records['knowledge_gained']):
-        eid=raw.records['knowledge_gained'][index].get('source_event_id')
-        source=next((raw.event_sources.get(i) for i,e in enumerate(raw.records['events']) if e.get('id')==eid),None)
+        acquisition=raw.records['knowledge_gained'][index]
+        eid=acquisition.get('source_event_id')
+        for i,event in enumerate(raw.records['events']):
+            if event.get('id') != eid:continue
+            source=raw.event_sources.get(i)
+            claims=event.get('information_source',{}).get('claims',[])
+            matches=[j for j,c in enumerate(claims) if c['fact_id']==acquisition.get('fact_id')
+                     and acquisition.get('actor_id') in c['perceived_by']]
+            if len(matches)==1:
+                row.update(claim_index=matches[0],recipient_id=acquisition['actor_id'])
+            break
     elif section=='facts' and isinstance(index,int) and index<len(raw.records['facts']):
         fid=raw.records['facts'][index].get('id')
         source=next((raw.event_sources.get(i) for i,e in enumerate(raw.records['events'])

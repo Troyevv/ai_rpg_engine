@@ -269,7 +269,7 @@ def stage_output_plan(slot, messages, config):
         from backend.services.token_budget import world_output
         target = world_output(config, messages)
     if stage=='review':target=min(8192,max(2048,int(size*0.30)))
-    if config.get('_world_budget_policy') == 2 and stage != 'world':
+    if config.get('_world_budget_policy') in (2, 3) and stage != 'world':
         from backend.services.token_budget import structured_output
         visible = min(target, max(4096,size//2)) if stage=='creative' else target
         target = structured_output(config,visible)

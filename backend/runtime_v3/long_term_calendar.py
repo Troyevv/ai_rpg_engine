@@ -105,6 +105,56 @@ def annual_occurrences(state, start, target, relevant_ids):
     return sorted(rows, key=lambda r: (r["minute"], r["id"]))
 
 
+def episode_calendar(state, start, end, actor_ids, observer=None):
+    """Author reference for civil days and ages, without expanding arbitrary spans."""
+    from backend.runtime_v3.calendar import RU_WEEKDAY_NAMES, age_on
+    from backend.runtime_v3.nature import human_development
+    from backend.runtime_v3.space_time import actor_rate, projected_minute
+    profile = profile_of(state)
+    weekdays = profile.get('weekday_names') or RU_WEEKDAY_NAMES
+    first, last = start // 1440, end // 1440
+    # Group day numbers by weekday within each month. Always include both
+    # partial days and the last day in the actual calendar, including leap days.
+    # A generation (18–25 years) typically has 9–10 authored periods.
+    # Cover the full calendar for each of those, including leap years.
+    stride = 1 if last-first <= 3*366 else (last-first+59)//60
+    months = {}
+    for day in sorted({*range(first, last+1, stride), last}):
+        stamp = current_time(state, day*1440)
+        if stamp['date']:
+            month, number = stamp['date'].rsplit('-', 1)
+            months.setdefault(month, {}).setdefault(weekdays[stamp['weekday']], []).append(int(number))
+    from backend.runtime_v3.kinship import visible_relations
+    from backend.runtime_v3.reproduction import known_birth
+    cast = set(actor_ids)
+    if observer:
+        for edge in visible_relations(state, observer):
+            if (edge['kind'] == 'parent' and edge['certainty'] == 'known'
+                    and edge['source_id'] == observer):
+                cast.add(edge['target_id'])
+    ages, spans = {}, {}
+    first_date, last_date = current_time(state, start)['date'], current_time(state, end)['date']
+    for cid in sorted(cast & state['characters'].keys()):
+        actor = state['characters'][cid]
+        if (not actor.get('birth_date') or actor.get('life_status') == 'dead'
+                or observer and not known_birth(state, cid, observer) or not human_development(actor)
+                or actor_rate(state, actor) != 1
+                or projected_minute(state, 'actors', cid) != state['meta']['world_time']
+                or (actor.get('manifestation') or {}).get('apparent_age') is not None):
+            continue
+        initial = age_on(actor['birth_date'], first_date, profile)
+        if initial is not None:
+            spans[cid] = dict(start=initial, end=age_on(actor['birth_date'], last_date, profile))
+    for row in annual_occurrences(state, start, end, set(spans)):
+        if row['kind'] != 'birthday':
+            continue
+        cid, = row['character_ids']
+        actor = state['characters'][cid]
+        ages[cid] = {date:age_on(actor['birth_date'], date, profile)
+                     for date in (row['first_date'], row['last_date'])}
+    return dict(days=months, birthdays=ages, ages=spans)
+
+
 def chapter_timeline(state, start, end):
     """Bounded display samples and calendar-aligned major divisions for the ruler."""
     profile = profile_of(state)

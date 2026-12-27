@@ -4,7 +4,7 @@ from backend.repositories.drafts import candidate_hash
 from backend.services.draft_changes import Proposal, apply_proposal
 from backend.services.draft_initial import prompt_schema
 
-VALIDATION_VERSION = 3
+VALIDATION_VERSION = 4
 
 
 def proposal_text(reply):
@@ -26,7 +26,7 @@ RULES = '''Развивай мир свободно по замыслу авто
 (original_npc_gaps), свяжи их с миром, затем добавляй полезные лица, места и линии.
 Масштаб — ориентир. Не требуй тайны, травмы или романтики. Уважай заданные факты,
 намеренную неизвестность и различия в знаниях персонажей.
-При создании или развитии внешности укажи portrait_traits из итогового открытого описания, для исходного NPC через add /characters/<id>/portrait_traits. Сохрани намеренную неизвестность и секреты.
+Для nonhuman пропусти portrait_traits при любом облике. Для человека при создании или развитии внешности укажи portrait_traits из итогового открытого описания, для исходного NPC через add /characters/<id>/portrait_traits. Сохрани намеренную неизвестность и секреты.
 Сохраняй эпоху, технологии, географию и календарь. Не подменяй неизвестность
 знанием, предысторию будущим событием, приглашение согласием. Не назначай
 управляемому персонажу намерения, чувства, решения и обязательства. Его
@@ -72,7 +72,10 @@ def messages(state, author_context):
     # Transport preflight refuses contexts that cannot fit it before spending.
     from backend.services.draft_initial import SECRET_AUTHORING_RULES
     from backend.services.draft_portraits import authoring_context
+    from backend.services.world_creation_settings import authoring_settings
     candidate=authoring_context(state)
+    if isinstance(candidate.get('creation_settings'),dict):
+        candidate['creation_settings']=authoring_settings(candidate['creation_settings'])
     return [dict(role='system', content=MARKER+'\n'+RULES+'\n'+SECRET_AUTHORING_RULES),
             dict(role='user', content=json.dumps(dict(
                 author_context=author_context, original_npc_gaps={c['id']:c['fields'] for c in npc_gaps(state)}, candidate={k:candidate[k] for k in ('campaign','characters','locations','world','world_clock','camera','controlled_actor_id','protagonist_id','creation_settings','authoring','story_notes','sections') if k in state},

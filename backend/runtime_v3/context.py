@@ -7,7 +7,8 @@ from copy import deepcopy
 from pathlib import Path
 import json
 from backend.runtime_v3.scope import RelevanceResolver, CharacterContextClassifier, FULL_PRESENT, FULL_OBSERVED, FULL_REMOTE, ACTIVE_REFERENCED, COMPACT_REFERENCED, INDEX
-from backend.runtime_v3.context_contract import EXTRACTION_CONTRACT, NARRATIVE_CONTRACT, TIME_CONTRACT, REMOTE_EXTRACTION_CONTRACT, REMOTE_NARRATIVE_CONTRACT
+from backend.runtime_v3.context_contract import (CURRENT_NARRATIVE_CONTRACT, EXTRACTION_CONTRACT, NARRATIVE_CONTRACT,
+                                                 TIME_CONTRACT, REMOTE_EXTRACTION_CONTRACT, REMOTE_NARRATIVE_CONTRACT)
 from backend.runtime_v3.raw import prompt_schema
 from backend.runtime_v3.player_actions import EXTRACTION_VERSION
 from backend.runtime_v3.calendar import current_time, nearby_calendar, profile_of, scheduled_time, commitment_view
@@ -129,7 +130,7 @@ def visible_views(snapshot, turns, kind):
             if kind == 'background' and actor is None or visible(t, actor, main)]
 
 
-def canonical_slice(state, scope, extraction=False, query="", *, event_scope=False):
+def canonical_slice(state, scope, extraction=False, query="", *, event_scope=False, version=1):
     from backend.runtime_v3.space_time import experienced_age, local_clock
     current = dict(meta={k:v for k,v in state['meta'].items() if k not in ('clocks','visual_field_facts','narrative_detail','genre','weather','calendar','current_protagonist_id','protagonist_required','protagonist_periods','narrative_pacing','narrative_risk','outcome_preference','pacing_recent','communication','interaction_focus')},
         weather=weather_at(state),
@@ -141,6 +142,38 @@ def canonical_slice(state, scope, extraction=False, query="", *, event_scope=Fal
         relationships=[state['relationships'][key] for key in scope.relationship_pairs],
         threads=[state['threads'][tid] for tid in scope.thread_ids],
         scheduled_events=[commitment_view(state,state['scheduled_events'][eid]) for eid in scope.scheduled_event_ids])
+    if version >= 11:
+        if not extraction:
+            # Retrieval rank is not chronology. A later report may still
+            # concern an earlier event, so date the belief, not the fact.
+            def learned(belief):
+                source = state['knowledge'][belief['actor_id'] + ':' + belief['fact_id']]
+                if source.get('source_turn'):
+                    belief['learned_turn'] = source['source_turn']
+                minute = scope.knowledge_minutes.get(source.get('source_event_id'))
+                if minute is not None and belief['status'] in ('known', 'suspected'):
+                    # Several months can be one turn. Date this particular
+                    # receipt only when the linked event has an explicit clock.
+                    date = current_time(state, minute)['date']
+                    if date:
+                        belief['learned_date'] = date
+                return belief.get('learned_turn', 0), minute if minute is not None else -1
+            current['knowledge'].sort(key=learned)
+        for event in current['scheduled_events']:
+            window = event['temporal_projection']
+            if event['status'] != 'pending':
+                # The date is historical. The generic clock projection would
+                # otherwise label fulfilled and cancelled plans as overdue.
+                window['relevance'] = event['status']
+            elif (event.get('commitment') and event.get('temporal') is None and event.get('due_minute') is None
+                  and type(event.get('time_reference_minute')) is int):
+                event['recorded_date'] = current_time(state, event['time_reference_minute'])['date']
+            if window['start_minute'] is not None:
+                # Day precision supplies a weekday, never a fictional midnight appointment.
+                day = current_time(state, window['start_minute'])
+                window.update(date=day['date'], weekday_name=day['weekday_name'])
+                if window['precision'] == 'exact' and not window['exact_time']:
+                    window['exact_time'] = day['time']
     if clock := local_clock(state, state['camera'].get('location_id')):
         current['local_time'] = clock
     if extraction and state['meta'].get('clocks'):
@@ -159,7 +192,7 @@ def canonical_slice(state, scope, extraction=False, query="", *, event_scope=Fal
     protected = [cid for cid in current['characters'] if not NarrativeDeathPolicy().permits_autonomous_death(state,cid)]
     if protected: current['death_protected_actor_ids'] = protected
     from backend.runtime_v3.possessions import context_possessions
-    possessions = context_possessions(state, scope, extraction=extraction, query=query)
+    possessions = context_possessions(state, scope, extraction=extraction, query=query, origins=version >= 11)
     if possessions: current['possessions'] = possessions
     development_ids = scope.relevant_actor_ids if event_scope else sorted(scope.relevant_actor_ids, key=lambda cid:(
         cid != scope.controlled_actor_id, cid not in scope.present_actor_ids,
@@ -173,7 +206,7 @@ def canonical_slice(state, scope, extraction=False, query="", *, event_scope=Fal
         if character['appearance'] is None: character.pop('appearance')
         character['age'] = experienced_age(state,character)
         from backend.runtime_v3.personality import context_profile
-        profile = context_profile(character, evaluation=extraction)
+        profile = context_profile(character, evaluation=extraction, current=version >= 11)
         character.pop('personality', None)
         if extraction and profile and character['id'] in development_ids:
             character['personality'] = profile
@@ -185,7 +218,15 @@ def canonical_slice(state, scope, extraction=False, query="", *, event_scope=Fal
         for key in ('goals', 'intentions', 'obligations'):
             from backend.runtime_v3.remote import authored_record_visible
             records=character[key] if extraction else [r for r in character[key] if authored_record_visible(state,r,scope.pov_actor_id or scope.controlled_actor_id)]
-            character[key] = context_records(records, evaluation=extraction, turn=state['meta']['turn_id'])
+            priority = ()
+            if version >= 11:
+                from backend.runtime_v3.scope import ranked_motivations
+                if extraction:
+                    priority = ranked_motivations(records, scope.query_words, evaluation=True)
+                else:
+                    records = ranked_motivations(records, scope.query_words)
+            character[key] = context_records(records, evaluation=extraction, turn=state['meta']['turn_id'],
+                                             provenance=version >= 11, priority=priority)
         if not extraction:
             cid = character['id']
             if cid in scope.referenced_actor_ids:
@@ -232,6 +273,7 @@ def canonical_slice(state, scope, extraction=False, query="", *, event_scope=Fal
         visible = [r for r in current['social_knowledge'][cid] if {r['source_id'],r['target_id']} & relevant]
         current['social_knowledge'][cid] = visible if event_scope else visible[:64]
     from backend.runtime_v3.residence import visible_social_state
+    from backend.runtime_v3.scope import words
     social = {section:[{k:v for k,v in state[section][rid].items()
         if k not in ('evidence','source_turn','closure_fact_id','name_history')} for rid in ids]
         for section,ids in (('residences',scope.residence_ids),('roles',scope.role_ids),
@@ -249,9 +291,11 @@ def canonical_slice(state, scope, extraction=False, query="", *, event_scope=Fal
             for section, rows in projection.items():
                 active = [r for r in rows if r['status']=='active']
                 closed = sorted((r for r in rows if r['status']=='closed'),key=lambda r:r['until'] or 0,reverse=True)
+                if version >= 11:
+                    # Rank only the phases this actor actually knows ended.
+                    closed.sort(key=lambda r: not scope.query_words.intersection(words(r['label'])))
                 projection[section] = active + closed[:8]
     # Targeted old phases remain lower priority than current truth.
-    from backend.runtime_v3.scope import words
     old_phases = [dict(r, section=section) for section in ('residences','roles')
         for r in state.get(section,{}).values() if r['actor_id'] in relevant and r['status']=='closed'
         and words(query) & words(' '.join(str(r.get(k,'')) for k in ('title','context','outcome','id')))]
@@ -307,12 +351,16 @@ def canonical_slice(state, scope, extraction=False, query="", *, event_scope=Fal
         from backend.runtime_v3.remote import commitment_visible
         current['scheduled_events']=[e for e in current['scheduled_events'] if commitment_visible(state,e,scope.pov_actor_id or scope.controlled_actor_id)]
         hidden_births={cid for cid in current['characters'] if not known_birth(state,cid,scope.pov_actor_id or scope.controlled_actor_id)}
+        # A grown participant is visible even to someone who did not
+        # witness their birth. Keep private birth data and family edges out.
+        present_adults = {cid for cid in hidden_births.intersection(current['camera']['present_character_ids'])
+                          if version >= 11 and state['characters'][cid]['developmental_stage']=='adult'}
         current['characters']={cid:c for cid,c in current['characters'].items() if cid not in hidden_births}
         current['objective_relations']=[r for r in current['objective_relations'] if not {r['source_id'],r['target_id']}&hidden_births]
         current['relationships']=[r for r in current['relationships'] if not {r['source_id'],r['target_id']}&hidden_births]
         for section in ('threads','scheduled_events'):
             current[section]=[r for r in current[section] if not set(r.get('character_ids',[]))&hidden_births]
-        current['camera']['present_character_ids']=[cid for cid in current['camera']['present_character_ids'] if cid not in hidden_births]
+        current['camera']['present_character_ids']=[cid for cid in current['camera']['present_character_ids'] if cid not in hidden_births or cid in present_adults]
         current['camera']['observed_character_ids']=[cid for cid in current['camera'].get('observed_character_ids',[]) if cid not in hidden_births]
 
         from backend.runtime_v3.possessions import private_fact_ids as possession_facts
@@ -338,6 +386,9 @@ def canonical_slice(state, scope, extraction=False, query="", *, event_scope=Fal
             actor.pop('display_name', None)
             name = birth_name(state, actor['id'], scope.pov_actor_id or scope.controlled_actor_id)
             if name: actor['display_name'] = name
+            minute = state['characters'][actor['id']]['birth_provenance'].get('minute')
+            if version >= 11 and minute is not None:
+                actor['birth_time'] = current_time(state,minute)['summary']
         for key in ('birth_provenance','birth_date_provenance','identity_components','biological_sex','reproductive_capability'):
             if not extraction or not actor.get(key) or actor.get(key)=='unknown': actor.pop(key,None)
         if extraction and current.get('pregnancies'):
@@ -352,6 +403,9 @@ def canonical_slice(state, scope, extraction=False, query="", *, event_scope=Fal
             if cid not in scene_actors:
                 for key in ('goals', 'intentions', 'obligations', 'emotion', 'situation', 'personality', 'values'):
                     character.pop(key, None)
+    if not extraction:
+        for cid in sorted(present_adults):
+            current['characters'][cid] = dict(id=cid, developmental_stage='adult')
     return current
 
 
@@ -409,7 +463,7 @@ class NarrativeContextBuilder:
             rules = (PROMPTS/prompt_name).read_text(encoding='utf-8')
         if self.contract_version < 9:
             rules += '\nВарианты следующего действия создаёт Extraction; не разыгрывай их как уже выбранные.'
-        narrative_rules = NARRATIVE_CONTRACT
+        narrative_rules = CURRENT_NARRATIVE_CONTRACT if self.contract_version >= 11 else NARRATIVE_CONTRACT
         if self.contract_version >= 10:
             from backend.runtime_v3.context_contract import LIFE_CONTRACT, RESIDENCE_CONTRACT
             narrative_rules = narrative_rules.replace(LIFE_CONTRACT,
@@ -427,8 +481,6 @@ class NarrativeContextBuilder:
                 'Если событие прервало действие, покажи где и когда. Засыпание без указанного срока само по себе не задаёт время пробуждения.')
             narrative_rules = narrative_rules.replace('illness/injury/death need canonical Condition/Life State.',
                 'author new events according to established conditions, causality and the selected risk.')
-            narrative_rules = narrative_rules.replace('Routine waiting/travel/work may be summarized up to continuity.compression.max_minutes.',
-                'Summarize authorized routine time to its narrated endpoint. Unresolved appointments remain plans.')
         rules += '\n' + narrative_rules
         from backend.runtime_v3.player_actions import NARRATIVE_CONTRACT as action_contract, required as agency_required
         if agency_required(snapshot['world_state'], user_text, kind): rules += action_contract
@@ -468,17 +520,23 @@ class NarrativeContextBuilder:
                     block('Поведенческие профили / GM-only', behavioral),
                     block('Индекс персонажей', index),
                     block('Знания POV', pov_knowledge(state, state['camera'].get('pov_actor_id') or scope.controlled_actor_id, current)),
-                    block('Знания действующих персонажей / GM-only', actor_knowledge(state, scope, current)),
+                    block('Знания действующих персонажей / GM-only', actor_knowledge(state, scope, current, version=self.contract_version)),
                     block('Память', dict(strategy='canonical_history', llm_calls=0)),
                     block('Недавняя история / GM-only', scope.history_events),
-                    block('Director / GM-only', plan(state, kind, scope=scope))]
+                    block('Director / GM-only', plan(state, kind, scope=scope, version=self.contract_version))]
         for title, mode in [('Наблюдаемые вне физической сцены', FULL_OBSERVED),
                             ('Удалённые собеседники', FULL_REMOTE),
                             ('Упомянутые, присутствие не установлено', COMPACT_REFERENCED)]:
             group = [c for c in cards if c['context_mode']==mode]
             if group:
                 messages.append(block(title+' / GM-only', group))
-        from backend.runtime_v3.reproduction import birth_authoring_context
+        from backend.runtime_v3.reproduction import birth_authoring_context, pregnancy_authoring_context
+        if self.contract_version >= 11 and (processes := pregnancy_authoring_context(state, scope)):
+            messages.append(block('Беременность / GM-only', dict(processes=processes,
+                instruction='Календарь ведущего к началу сцены. known_by перечисляет подтверждённые записи знания. '
+                            'Учитывай также уже состоявшиеся разговоры и результаты обследований. '
+                            'Учитывай течение времени. Открытие возможно через события истории. '
+                            'Персонажам неизвестны скрытые сведения, в том числе по вариантам действий.')))
         births = birth_authoring_context(state, scope)
         if births:
             messages.append(block('Birth authoring constraints / GM-only', dict(
@@ -494,21 +552,55 @@ class NarrativeContextBuilder:
         if genre: messages.append(block('Genre / soft creative guidance', genre))
         legacy = legacy_knowledge(snapshot, scope)
         if legacy: messages.append(block('Legacy knowledge / GM-only, ownership unknown', legacy))
-        # Knowledge rows are projected once into their ownership blocks.
-        current_without_knowledge = dict(current, knowledge=[])
-        messages[2] = block('Текущее состояние / GM-only', current_without_knowledge)
+        messages[2] = block('Текущее состояние / GM-only', narrative_state(state, scope, current, self.contract_version))
         if style_override:
             messages.append(block('Авторские настройки стиля и тона (формат ответа задан системными правилами)', style_override))
         if self.contract_version >= 11:
             observer = scope.pov_actor_id or scope.controlled_actor_id
             experience = {}
+            from backend.runtime_v3.scope import recall_terms, words
+            query = recall_terms(scope.query_words)
+            # A reply may be delayed until the following "I wait" turn.
+            previous = recall_terms(words(views[-1].get('user_text', ''))) if views else set()
             for cid in sorted(scope.present_actor_ids | scope.remote_actor_ids):
                 profile = state['characters'][cid].get('personality') or {}
                 visible = [entry for entry in profile.get('evidence', {}).values()
                            if cid == observer or observer in entry['witnesses']]
                 if visible:
-                    experience[cid] = [dict(meaning=entry['meaning'], theme=entry.get('theme'))
-                                       for entry in visible[-3:]]
+                    # Several weeks of experiences can share a turn. Rank a
+                    # topical turning point alongside plans on the same topic.
+                    visible.sort(key=lambda e: (e['source_turn'], e['minute']))
+                    ordered = list(reversed(visible))
+                    # Preserve the span of a recurring experience even when
+                    # only its latest instance fits. Use this observer's
+                    # evidence alone, without interpreting a theme as a trait.
+                    occurrences = {}
+                    for entry in visible:
+                        if entry.get('theme'):
+                            key = entry.get('source_period') or entry['source_turn']
+                            occurrences.setdefault(entry['theme'], {}).setdefault(key, entry['minute'])
+                    if query or previous:
+                        def relevance(entry):
+                            terms = recall_terms(words(entry['meaning']))
+                            hits = 2 * len(query & terms) + len(previous & terms)
+                            return hits + (2 if hits and entry['kind'] == 'turning_point' else 0)
+                        matches = sorted((e for e in ordered if relevance(e)), key=relevance, reverse=True)[:2]
+                        ordered = matches + [e for e in ordered if e not in matches]
+                    recent = []
+                    remaining = 1000
+                    summarized = set()
+                    for entry in ordered[:3]:
+                        if len(entry['meaning']) <= remaining:
+                            recent.append(dict(meaning=entry['meaning'], theme=entry.get('theme'),
+                                               date=current_time(state, entry['minute'])['date']))
+                            theme = entry.get('theme')
+                            sources = occurrences.get(theme, {})
+                            if len(sources) >= 2 and theme not in summarized:
+                                recent[-1].update(observed_episodes=len(sources),
+                                                  first_observed=current_time(state, min(sources.values()))['date'])
+                                summarized.add(theme)
+                            remaining -= len(entry['meaning'])
+                    experience[cid] = recent[::-1]
             if experience:
                 messages.append(block('Наблюдавшийся опыт / по владельцу', experience))
         # Exchange pairs remain indivisible when the builder budgets the literary tail.
@@ -609,6 +701,21 @@ class ExtractionContextBuilder:
         if self.contract_version >= 9:
             template = 'state_update_prompt.md' if self.contract_version >= 11 else 'state_update_v10.md' if self.contract_version == 10 else 'state_update_v9.md'
             rules = (prompts or {}).get('_scene_rules', {}).get('content') or (PROMPTS/template).read_text(encoding='utf-8')
+            if self.contract_version >= 11 and kind == 'background':
+                rules += ('\nОтсчитывай изменения от переданного состояния. Если уход уже записан и '
+                          'location_id=null, для состоявшегося прибытия достаточно новой позиции. '
+                          'Однотипные места в разных населённых пунктах имеют разные ID. Если места '
+                          'назначения ещё нет в списке, добавь его в locations.')
+            if self.contract_version >= 11:
+                rules += ('\nНового значимого участника (например, названного по имени близкого родственника) '
+                          'добавляй через promotions с id и name, даже если остальные сведения неизвестны. '
+                          'В действиях и перемещениях указывай его собственный ID. '
+                          'Сказанную дату рождения запиши в character_changes.birth_date. '
+                          'При явном исправлении оговорки добавь прежнюю дату в corrects_birth_date. '
+                          'Для неназванного собеседника без карточки оставь source_actor_id=null.')
+            if self.contract_version >= 11 and (snapshot.get('_time_skip') or {}).get('source') == 'manual':
+                rules += ('\nПри достижении time_skip_target достаточно scene.reached_target=true. '
+                          'При более ранней остановке — false и end_time с day_offset от начала хода.')
             additions = (prompts or {}).get('extraction_author.md', {}).get('content', '')
             if historical:
                 from backend.runtime_v3.context_contract import HISTORICAL_EXTRACTION_CONTRACT
@@ -621,6 +728,13 @@ class ExtractionContextBuilder:
             c.get('reproductive_capability','unknown')!='unknown' or is_game_birth(snapshot['world_state'],c['id'])
             for c in current['characters'].values())
         if reproductive and self.contract_version >= 10:
+            if self.contract_version >= 11 and current.get('pregnancies'):
+                rules += ('\nЕсли персонаж узнал о беременности, в information.claims укажи существующий '
+                          'pregnancies[].fact_id и его ID в perceived_by. Для числа детей отдельно '
+                          'count_fact_id с теми, кто узнал именно число.')
+                if kind != 'background' and any(p['status'] != 'born' for p in current['pregnancies']):
+                    rules += ('\nЕсли в сцене родов врач называет текущее время, передай его в '
+                              'scene.end_time с day_offset. Расчётный срок не задаёт точное время рождения.')
             rules += ('\nДля завершившихся родов укажи pregnancy_id и фактических наблюдателей в perceived_by. '
                       'Для известного пола используй information с существующим fact_id и получателями. '
                       'Срок, дату рождения, идентичность ребёнка и родственные связи рассчитывает Runtime. '
@@ -661,10 +775,35 @@ class ExtractionContextBuilder:
         else:
             entities = [dict(id=card['id'], name=snapshot['world_state']['characters'][card['id']].get('display_name') or card['name'],
                              aliases=card.get('aliases', [])) for card in cards]
+        schema = prompt_schema(
+            social=snapshot['world_state']['meta']['communication'].get('social',False),
+            spatial_version=self.contract_version,
+            camera_mode=snapshot['world_state']['camera']['mode'],
+            scene_sequence=self.contract_version >= 6,
+            semantic_slice=self.contract_version >= 5,
+            explicit_departures=explicit_departures,
+            grounded_choices=self.contract_version >= 4,
+            consequence_first=self.contract_version >= 3,
+            agency_audit_required=self.contract_version >= 2,
+            player_agency_required=agency_required(snapshot['world_state'], user_text, kind),
+            historical=historical,
+            elapsed_required=kind=='turn' and not snapshot.get('_time_skip'),
+            relationship_evidence=self.contract_version >= 5 or bool(current.get('relationship_evidence')),
+            communication=bool(current.get('communication')),
+            groups=any(c['group'] for c in snapshot['world_state']['conversations'].values()),
+            voice=bool(current.get('communication',{}).get('active_call')),
+            reproduction=reproductive,
+            births=any(p['status']!='born' for p in current.get('pregnancies',[])),
+            favorable_paths=state_outcome(snapshot)=='guaranteed_happy_path')
+        if self.contract_version >= 11:
+            # The decoder also accepts explicit values from recorded requests.
+            item = schema['properties']['possession_deltas']['items']
+            for field in ('expected_revision', 'assertion', 'significance'):
+                item['properties'].pop(field, None)
         return rules, [block('Текущее состояние / GM-only', extraction_state(current, self.contract_version)),
                        *([block('Choice context / controlled actor', choice_context(snapshot, scope, current, views, kind))] if self.contract_version < 9 else []),
                        block('Entity IDs', entities),
-                       block('JSON Schema', prompt_schema(social=snapshot['world_state']['meta']['communication'].get('social',False), spatial_version=self.contract_version, camera_mode=snapshot['world_state']['camera']['mode'], scene_sequence=self.contract_version >= 6, semantic_slice=self.contract_version >= 5, explicit_departures=explicit_departures, grounded_choices=self.contract_version >= 4, consequence_first=self.contract_version >= 3, agency_audit_required=self.contract_version >= 2, player_agency_required=agency_required(snapshot['world_state'], user_text, kind), historical=historical, elapsed_required=kind=='turn' and not snapshot.get('_time_skip'), relationship_evidence=self.contract_version >= 5 or bool(current.get('relationship_evidence')), communication=bool(current.get('communication')), groups=any(c['group'] for c in snapshot['world_state']['conversations'].values()), voice=bool(current.get('communication',{}).get('active_call')), reproduction=reproductive, births=any(p['status']!='born' for p in current.get('pregnancies',[])), favorable_paths=state_outcome(snapshot)=='guaranteed_happy_path'))]
+                       block('JSON Schema', schema)]
 
 
 def extraction_state(current, version):
@@ -674,6 +813,17 @@ def extraction_state(current, version):
     for domain in ('characters', 'locations', 'facts'):
         result[domain] = {key: {k:v for k,v in row.items() if k != 'id' or v != key}
                           for key,row in current[domain].items()}
+    if version >= 11:
+        # Keep each actor's exact standing next to the proposition. This is
+        # a wire projection only. The resolver still owns each individual row.
+        result['knowledge'] = []
+        for row in current.get('knowledge', []):
+            fact = result['facts'].get(row['fact_id'])
+            if fact is None:
+                result['knowledge'].append(row)
+                continue
+            fact.setdefault('knowledge', {})[row['actor_id']] = {
+                k:v for k,v in row.items() if k not in ('actor_id', 'fact_id')}
     return result
 
 
@@ -796,12 +946,147 @@ def pov_knowledge(state, actor, current):
     return [k for k in current['knowledge'] if k['actor_id'] == actor]
 
 
-def actor_knowledge(state, scope, current):
+def actor_knowledge(state, scope, current, *, version=1):
     active = scope.present_actor_ids | scope.remote_actor_ids | scope.active_actor_ids
-    return [k for k in current['knowledge'] if k['actor_id'] in active and k['actor_id'] != scope.controlled_actor_id]
+    pov = scope.controlled_actor_id
+    if version >= 11:
+        active |= scope.observed_actor_ids
+        pov = scope.pov_actor_id or pov
+    return [k for k in current['knowledge'] if k['actor_id'] in active and k['actor_id'] != pov]
+
+
+def narrative_schedule(state, event):
+    """Keep terms, precision and calculated dates without repeating the source record."""
+    plan = {key:event[key] for key in (
+        'id','description','character_ids','location_id','status','outcome','condition',
+        'recorded_date','commitment','context_category','depends_on','interval_state',
+        'started_minute','interrupts','type') if event.get(key) not in (None, '', [])}
+    window = plan['temporal_projection'] = dict(event['temporal_projection'])
+    window.pop('condition', None)  # scheduled_window copies event.condition verbatim
+    for key, boundary in (('temporal','start_minute'), ('end_temporal','end_minute')):
+        fields = event.get(key)
+        if not fields:
+            continue
+        if window[boundary] is None:
+            plan[key] = {k:v for k,v in fields.items() if v is not None}
+        elif key == 'end_temporal':
+            end = current_time(state, window[boundary])
+            plan[key] = dict(date=end['date'])
+            if fields.get('time') or fields.get('minute_offset') is not None:
+                plan[key]['time'] = end['time']
+        if fields.get('day_period'):
+            plan.setdefault(key, {})['day_period'] = fields['day_period']
+    return plan
+
+
+def narrative_state(state, scope, current, version):
+    """Keep the recipients next to a fact without repeating its text or widening access."""
+    view = dict(current, knowledge=[])
+    if version < 11:
+        return view
+    view['scheduled_events'] = [narrative_schedule(state, event) for event in current['scheduled_events']]
+    pov = scope.pov_actor_id or scope.controlled_actor_id
+    facts = view['facts'] = dict(current['facts'])
+    for row in pov_knowledge(state, pov, current) + actor_knowledge(state, scope, current, version=version):
+        fid = row['fact_id']
+        if fid not in facts or row['status'] not in ('known', 'suspected'):
+            continue
+        if facts[fid] is current['facts'][fid]:
+            facts[fid] = dict(facts[fid])
+        facts[fid].setdefault(row['status'] + '_by', []).append(row['actor_id'])
+    return view
+
+
+def select_scene_history(state, scope, history, private, *, extraction, interval=False):
+    """Spend the shared budget on usable events from the selected branch."""
+    from backend.runtime_v3.history_selector import HistorySelector, personal_event, perceived_event
+    from backend.runtime_v3.possessions import private_fact_ids, known
+    from backend.runtime_v3.scope import string_ids
+    from backend.runtime_v3.knowledge import CURRENT
+    observer = scope.pov_actor_id or scope.controlled_actor_id
+    hidden = set(private)
+    if not extraction:
+        hidden.update(fid for fid in private_fact_ids(state) if not known(state,observer,fid))
+
+    def project(event):
+        if not extraction:
+            event = perceived_event(event, observer, hidden, state['facts'])
+            if event is None or not personal_event(state, observer, event):
+                return None
+        if hidden.intersection(string_ids(event.get('fact_ids'))):
+            return None
+        return event
+
+    sources = [state['threads'][tid].get('source_event_id') for tid in scope.thread_ids]
+    for key in scope.knowledge_ids:
+        row = state['knowledge'][key]
+        if row['status'] in CURRENT and (extraction or row['actor_id'] == observer):
+            sources.append(row.get('source_event_id'))
+    sources = list(dict.fromkeys(eid for eid in sources if isinstance(eid,str)))[:16]
+    scope.history_events = HistorySelector(state, history).select_scope(scope, 2400,
+        project=project, source_ids=sources, interval=interval)
+    scope.event_ids = [event['id'] for event in scope.history_events]
+    for eid in scope.event_ids:
+        scope.reason('history_events', eid, 'HISTORY')
 
 
 from backend.services.token_budget import INPUT_TARGET
+
+
+def family_witnesses(current, state, observer):
+    """First-hand chronology for speakers who knew an adult as a child."""
+    from backend.runtime_v3.kinship import visible_relations, knowledge_status
+    from backend.runtime_v3.reproduction import birth_name, known_birth
+    from backend.runtime_v3.calendar import ordinal
+    cast = set(current['camera']['present_character_ids'])
+    result = []
+    for witness in sorted(cast - {observer}):
+        for edge in visible_relations(state, witness):
+            child = edge['target_id']
+            if (edge['kind'] != 'parent' or edge['certainty'] != 'known' or edge['source_id'] != witness
+                    or child not in cast or state['characters'][child]['developmental_stage'] != 'adult'
+                    or known_birth(state, child, observer) or not known_birth(state, child, witness)):
+                continue
+            name = birth_name(state,child,witness)
+            birth = state['characters'][child].get('birth_date')
+            if not name or not birth:
+                continue
+            row = dict(speaker=witness, adult_child=child, name=name)
+            for cid in current['characters']:
+                actor = state['characters'][cid]
+                end = actor.get('death_date')
+                if (end and actor['life_status']=='dead' and
+                        knowledge_status(state, witness, actor.get('life_fact_id'))=='known'):
+                    days = ordinal(end,state['meta']['calendar']) - ordinal(birth,state['meta']['calendar'])
+                    if 0 <= days < 1095:
+                        row.setdefault('age_in_days_at_death', {})[cid] = days
+            result.append(row)
+    return result[:6]
+
+
+def childhood_dates(current, state, observer):
+    """Keep short or absent lifetimes together beside recollections."""
+    from backend.runtime_v3.calendar import ordinal
+    from backend.runtime_v3.kinship import knowledge_status
+    profile = state['meta']['calendar']
+    dates = []
+    for deceased in current['characters'].values():
+        end = deceased.get('death_date')
+        fid = state['characters'][deceased['id']].get('life_fact_id')
+        if (not end or not deceased.get('display_name') or not fid
+                or knowledge_status(state, observer, fid) != 'known'):
+            continue
+        for child in current['characters'].values():
+            if not child.get('birth_time') or not child.get('display_name') or not child.get('birth_date'):
+                continue
+            if child['id'] == deceased['id']:
+                continue
+            days = ordinal(end, profile) - ordinal(child['birth_date'], profile)
+            if days < 1095:
+                dates.append(dict(персонаж=deceased['display_name'], дата_смерти=end,
+                                  ребёнок=child['display_name'], дата_рождения=child['birth_date'],
+                                  **({'дней_от_рождения_до_смерти':days} if days >= 0 else {'смерть_до_рождения':True})))
+    return dates
 
 
 def build_context(snapshot, turns, user_text, kind, context_length, reserve, extraction_text=None,
@@ -828,7 +1113,7 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     query_input = user_text if relevance_input is None else relevance_input
     event_scope = extraction_text is not None and extraction_contract >= 11
     scope = RelevanceResolver().resolve(snapshot, query_input, all_views[-3:], world_history, extraction_text,
-                                        event_scope=event_scope)
+                                        event_scope=event_scope, version=extraction_contract)
     observer = scope.pov_actor_id or scope.controlled_actor_id
     remote_private = {identity('communicated_text', e['id']) for e in state.get('remote_events', {}).values()
                       if e['channel']!='VOICE_CALL' and observer not in e['read_by'] and observer != e['sender_id']}
@@ -841,29 +1126,42 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         # Relevance of a mentioned off-scene NPC does not authorize exposing
         # their private facts or legacy threads to this player-facing scene.
         actors = scope.present_actor_ids | scope.observed_actor_ids | scope.remote_actor_ids | scope.active_actor_ids | {scope.controlled_actor_id}
+        if extraction_contract >= 11 and observer:
+            actors.add(observer)
         available = {k['fact_id'] for k in state['knowledge'].values()
                      if k['actor_id'] in actors and (k['status'] in ('known', 'suspected')
                      or k['actor_id'] in scope.active_actor_ids)}
+        if event_scope:
+            # Extraction may need a named off-camera actor's existing belief
+            # and revision to bind a disclosure in the completed prose. This
+            # never adds that actor to the scene or the POV knowledge block.
+            for key in scope.knowledge_ids:
+                row = state['knowledge'][key]
+                reasons = scope.selection_reasons.get(('characters',row['actor_id']), ())
+                # Mentioning an absent keeper can link an ordinary belief,
+                # but is not a reference to their hidden story secret.
+                if ('NARRATED_ACTOR' in reasons and row['status'] in ('known','suspected')
+                        and not state['facts'][row['fact_id']].get('story_secret')):
+                    available.add(row['fact_id'])
         private_context_facts = {fid for fid in scope.fact_ids
                            if state['facts'][fid].get('visibility') == 'secret' and fid not in available
                            and not (event_scope and 'CANON_REFERENCE' in scope.selection_reasons.get(('facts', fid), ()))}
         remote_private |= private_context_facts
-        scope.thread_ids = [tid for tid in scope.thread_ids
-            if (state['threads'][tid].get('discovered_by') is not None and actors.intersection(state['threads'][tid].get('discovered_by')))
-            or (state['threads'][tid].get('discovered_by') is None and
-                (not state['threads'][tid]['character_ids'] or actors.intersection(state['threads'][tid]['character_ids'])))]
+        scope.thread_ids = [tid for tid in scope.thread_ids if scope.thread_visible(state['threads'][tid])]
     scope.fact_ids = [fid for fid in scope.fact_ids if fid not in remote_private]
     scope.knowledge_ids = [key for key in scope.knowledge_ids if state['knowledge'][key]['fact_id'] not in remote_private]
     from backend.runtime_v3.scope import string_ids
-    scope.history_events = [e for e in scope.history_events if not string_ids(e.get('fact_ids', [])) & remote_private]
-    if extraction_text is None:
-        from backend.runtime_v3.possessions import private_fact_ids as possession_facts, known
-        from backend.runtime_v3.scope import string_ids
-        protected = possession_facts(state)
-        hidden = protected - {fid for fid in protected if known(state, scope.pov_actor_id or scope.controlled_actor_id, fid)}
-        observer=scope.pov_actor_id or scope.controlled_actor_id
-        scope.history_events = [e for e in scope.history_events if not
-            (string_ids(e.get('fact_ids', [])) & hidden) and (observer is None or observer in e.get('witnesses',[]) or all(known(state,observer,fid) for fid in string_ids(e.get('fact_ids',[]))) and bool(string_ids(e.get('fact_ids',[]))))]
+    if extraction_contract >= 11:
+        select_scene_history(state, scope, world_history, remote_private, extraction=extraction_text is not None,
+                             interval=bool(interval_author_rules))
+    else:
+        scope.history_events = [e for e in scope.history_events if not string_ids(e.get('fact_ids', [])) & remote_private]
+        if extraction_text is None:
+            from backend.runtime_v3.possessions import private_fact_ids as possession_facts, known
+            protected = possession_facts(state)
+            hidden = protected - {fid for fid in protected if known(state, observer, fid)}
+            scope.history_events = [e for e in scope.history_events if not
+                (string_ids(e.get('fact_ids', [])) & hidden) and (observer is None or observer in e.get('witnesses',[]) or all(known(state,observer,fid) for fid in string_ids(e.get('fact_ids',[]))) and bool(string_ids(e.get('fact_ids',[]))))]
     from backend.runtime_v3.pacing import development_sources, evaluate, extraction_policy
     scope.development_sources = development_sources(state, scope, (world_history or {}).get('_milestone_query'), world_history)
     from backend.runtime_v3.continuity import project as continuity_project
@@ -876,7 +1174,13 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     scope.pacing_decision = deepcopy(pacing_decision) if pacing_decision is not None else evaluate(state, scope)
     from backend.runtime_v3.initiative import scene_plan
     scope.initiative_decision = deepcopy(initiative_decision) if initiative_decision is not None else scene_plan(state, scope)
-    current = canonical_slice(state, scope, extraction_text is not None, query_input+'\n'+(extraction_text or ''), event_scope=event_scope)
+    if extraction_contract >= 11 and initiative_decision is None:
+        # A fresh scene gets character and channel hints. Planner accounting
+        # is not an allowance for how many actions the author may write.
+        scope.initiative_decision.pop('budget', None)
+        scope.initiative_decision.pop('extra_llm_calls', None)
+    current = canonical_slice(state, scope, extraction_text is not None, query_input+'\n'+(extraction_text or ''),
+                              event_scope=event_scope, version=extraction_contract)
     project_temporal_context(snapshot, turns, current)
     if extraction_text is not None and extraction_contract >= 3:
         from backend.runtime_v3.calendar import weekday_options
@@ -886,7 +1190,21 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         event['event_time'] = time_stamp(state, event['minute']) if type(event.get('minute')) is int else {'time': 'unknown'}
         if type(event.get('recorded_minute')) is int:
             event['recorded_time'] = time_stamp(state, event['recorded_minute'])
-    if extraction_text is not None and extraction_contract >= 5:
+    if extraction_text is not None and extraction_contract >= 11:
+        # A recorded turn is not a timestamp. Preserve untimed outcomes
+        # without dating them at the end of the scene.
+        current['chronology_events'] = []
+        for event in scope.history_events[-8:]:
+            row = dict(id=event['id'], text=event['text'][:600])
+            for key in ('turn_id','interaction_outcome','movement_assertion'):
+                if key in event: row[key] = event[key]
+            links = sorted(string_ids(event.get('fact_ids')) & current['facts'].keys())
+            if links: row['fact_ids'] = links
+            if type(event.get('minute')) is int:
+                row.update(minute=event['minute'], date=event['event_time'].get('date'),
+                           elapsed_days=state['meta']['world_time']//1440-event['minute']//1440)
+            current['chronology_events'].append(row)
+    elif extraction_text is not None and extraction_contract >= 5:
         current['chronology_events'] = [dict(id=e['id'], text=e.get('text', '')[:600], minute=e['minute'],
             date=e['event_time'].get('date'), elapsed_days=state['meta']['world_time']//1440-e['minute']//1440)
             for e in scope.history_events if type(e.get('minute')) is int][-8:]
@@ -953,10 +1271,13 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                 turn_id=e['turn_id'], text=e['text'][:600]) for e in evidence[-8:]]
         current['continuity'] = {key: value for key, value in scope.continuity_decision.items()
                                  if key not in ('pressure', 'ordinary_scene_valid', 'extra_llm_calls')}
-        current['narrative_policy'] = extraction_policy(scope.pacing_decision)
-        current['scene_agency'] = {k:v for k,v in scope.initiative_decision.items() if k not in ('optional','extra_llm_calls')}
-        if 'actors' in current['scene_agency']:
-            current['scene_agency']['actors'] = [{k:v for k,v in actor.items() if k != 'capabilities'} for actor in scope.initiative_decision['actors']]
+        current['narrative_policy'] = extraction_policy(scope.pacing_decision, version=extraction_contract)
+        # Extraction reads the completed scene, including unplanned arrivals.
+        # The author's shortlist of possible actors has no bearing on it.
+        if extraction_contract < 11:
+            current['scene_agency'] = {k:v for k,v in scope.initiative_decision.items() if k not in ('optional','extra_llm_calls')}
+            if 'actors' in current['scene_agency']:
+                current['scene_agency']['actors'] = [{k:v for k,v in actor.items() if k != 'capabilities'} for actor in scope.initiative_decision['actors']]
     from backend.runtime_v3.personality import historical_context, visible_item
     development = historical_context(state,scope,world_history)
     if development: current['personality_history'] = development
@@ -977,8 +1298,16 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                     for key,item in profile['items'].items() if item.get('source_ids')}
             if rows: access[cid]=rows
     if access: current['personality_known_by'] = access
-    if snapshot.get('_time_skip'):
-        current['time_skip_target'] = current_time(state,snapshot['_time_skip']['actual_target'])
+    skip = snapshot.get('_time_skip')
+    skip_is_hint = skip and extraction_contract >= 11 and skip.get('source') != 'manual' and not skip.get('interrupted')
+    if skip_is_hint:
+        if extraction_text is None:
+            current['time_skip_hint'] = current_time(state,skip['actual_target'])
+    elif skip:
+        current['time_skip_target'] = current_time(state,skip['actual_target'])
+        if extraction_text is not None and extraction_contract >= 11 and skip.get('source') == 'manual':
+            current['time_skip_target']['elapsed_minutes'] = skip['elapsed_minutes']
+            current['time_skip_target']['day_offset'] = current['time_skip_target']['day'] - current_time(state, state['meta']['world_time'])['day']
     if extraction_text is not None and extraction_contract >= 9:
         for actor in current['characters'].values():
             for key in ('appearance_history','name_history','goals','intentions','obligations','values','personality'):
@@ -1023,15 +1352,44 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                     schema.setdefault('required', []).append('wish_outcomes')
                     rules += '\n' + EXTRACTION
                 if period_authority:
-                    from backend.runtime_v3.long_term_agency import Assessment, EXTRACTION_INSTRUCTION
+                    from backend.runtime_v3.long_term_agency import Assessment, EXTRACTION_INSTRUCTION, ASSENT_INSTRUCTION
                     schema['properties']['hero_agency'] = runtime_schema(Assessment)
                     schema.setdefault('required', []).append('hero_agency')
                     placement = 'внутри каждой episodes[i].delta' if period_authority.interval else 'верхнего уровня'
                     rules += '\n' + EXTRACTION_INSTRUCTION.replace('{placement}', placement)
+                    if not period_authority.interval or extraction_contract < 11:
+                        rules += ASSENT_INSTRUCTION
                 if not suggestions:
                     schema['properties'].pop('choices', None)
                 if extraction_contract >= 11:
                     scene_fields = schema['properties']['scene']['properties']
+                    if skip and skip.get('source') == 'manual':
+                        scene_fields['reached_target'] = dict(type='boolean')
+                    life = schema['properties']['life_changes']['items']['properties']
+                    life['id']['description'] = 'ID самого персонажа из characters или promotions, не ID изменения.'
+                    feelings = schema['properties']['relationship_changes']['items']['properties']
+                    feelings['dimensions']['description'] = (
+                        'Итоговые значения. Автономный шаг до 5 от текущего значения (от 0 для новой шкалы). '
+                        'Взаимное решение стать парой, помолвку и брак передавай в social_relation_changes.')
+                    if scope.controlled_actor_id and not period_authority:
+                        partner = schema['properties']['social_relation_changes']['items']
+                        partner['properties'].pop('evidence', None)
+                        partner['description'] = (
+                            'Для новой связи укажи kind, source_id, target_id, perceived_by. '
+                            'Для partner, engaged или spouse с героем обязательно player_evidence '
+                            'из player_input. Пара и помолвка возникают по взаимному согласию, '
+                            'spouse — когда брак заключён в completed_narrative. У новой связи свой ID, '
+                            'его можно опустить. Пример формы: {"kind":"engaged","source_id":"A",'
+                            '"target_id":"B","player_evidence":"Хочу стать твоим женихом","perceived_by":["A","B"]}.')
+                        feelings['player_evidence']['description'] = (
+                            'Прямое признание игрока в своих чувствах: дословная цитата из player_input '
+                            'и player_assertion=explicit_directed_feelings. Для вывода из поступков '
+                            'героя нужны rationale, grounded_feelings и source_event_ids.')
+                        meeting = schema['properties']['scheduled_event_changes']['items']['properties']
+                        meeting['player_evidence']['description'] = (
+                            f'Если {scope.controlled_actor_id} в числе договорившихся, нужны его дословные слова '
+                            'из player_input и player_assertion=explicit_choice. Предложение игрока, принятое '
+                            'собеседником в этой сцене, подходит.')
                     scene_fields.pop('compression', None)
                     scene_fields.pop('situation_evidence', None)
                     job_fields = schema['properties']['role_changes']['items']['properties']
@@ -1046,7 +1404,13 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                         phase = schema['properties'][name]['items']['properties']
                         phase.pop('fact_id', None)
                         phase.pop('closure_fact_id', None)
-                for section in ('reproductive_events','social_relation_changes','role_changes','residence_changes','life_changes'):
+                if extraction_contract >= 11 and 'naming_decisions' in schema['properties']:
+                    decision = schema['properties']['naming_decisions']['items']
+                    decision['properties'].pop('source_event_id', None)
+                    decision['description'] = (
+                        'Согласованное имя ребёнка передай со status=agreed, components.given_name, '
+                        'child_id, pregnancy_id и decision_actor_ids. ID прежнего предложения укажи в replaces.')
+                for section in ('reproductive_events','naming_decisions','social_relation_changes','role_changes','residence_changes','life_changes'):
                     if section not in schema['properties'] or not scope.controlled_actor_id:
                         continue
                     properties = schema['properties'][section]['items'].get('properties', {})
@@ -1055,7 +1419,7 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                     properties.pop('player_assertion', None)
                     properties['player_evidence']['description'] = (
                         f'Для добровольного решения героя {scope.controlled_actor_id} укажи его слова из текущего ввода дословно.')
-                if 'births' in schema['properties']:
+                if 'births' in schema['properties'] and extraction_contract < 11:
                     schema['properties']['births']['items']['properties'].pop('sex_observations', None)
                 from backend.runtime_v3.raw import prune_schema_definitions
                 prune_schema_definitions(schema)
@@ -1081,10 +1445,14 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                   'After partial or deferred interpretation the saved clock and positions may lag the prose. '
                   'Later explicit player corrections take precedence. Preserve individual Knowledge.')
         if all_views:
-            status = json.loads(all_views[-1].get('changes_json') or '{}').get('interpretation')
+            changes = json.loads(all_views[-1].get('changes_json') or '{}')
+            status = changes.get('interpretation')
             if status in ('pending','partial','deferred'):
+                note = 'Часы и позиции отражают последние применённые изменения. Конец сцены подтверждён не полностью.'
+                if status == 'partial' and changes.get('interpretation_warnings'):
+                    note = 'Часть записей обработана с предупреждениями. Сверяй время и позиции с текущим состоянием.'
                 messages.append(block('Статус механики последней видимой сцены', dict(interpretation=status,
-                    note='Часы и позиции отражают последние применённые изменения. Конец сцены подтверждён не полностью.')))
+                    note=note)))
     elif extraction_contract >= 10:
         rules += ('\nPublished scenes happened. Records may lag. Honor later player edits, calendar, '
                   'ages, pregnancies and individual knowledge.')
@@ -1108,12 +1476,13 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
             messages.append(block('Ручные исправления канона', edits[-6:]))
     if not builder.extraction: rules += f'\nRuntime v3. controlled_actor_id={camera["controlled_actor_id"]}; mode={camera["mode"]}; world_time={state["meta"]["world_time"]} минут.'
     if current.get('weather'): rules += '\nWeather is canonical environmental context, not an instruction to mention it each turn. Do not invent contradictory weather, force actions or move characters because of it.'
-    if snapshot.get('_time_skip'):
-        rules += '\nДетерминированный Time Skip: ' + json.dumps(snapshot['_time_skip'], ensure_ascii=False)
+    if skip_is_hint:
+        if not builder.extraction:
+            rules += '\ntime_skip_hint — расчёт по вводу игрока. Фактическое время зависит от событий сцены.'
+    elif skip:
+        rules += '\nДетерминированный Time Skip: ' + json.dumps(skip, ensure_ascii=False)
         if builder.extraction and extraction_contract >= 11:
             rules += '. Учитывай цель и фактическое время завершённой сцены.'
-        elif extraction_contract >= 11 and snapshot['_time_skip'].get('source') != 'manual' and not snapshot['_time_skip'].get('interrupted'):
-            rules += '. Цель оценена по вводу. Следуй указанному игроком времени и ходу событий.'
         else:
             rules += '. Описывай только до actual_target, не позже. Hidden не становится знанием игрока.'
     if validation_feedback:
@@ -1165,12 +1534,199 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         messages[:] = [m for m in messages if not m['content'].startswith('Авторские настройки стиля и тона')]
     messages.insert(0, dict(role='system', content='Постоянные правила\n'+rules))
     current_input = dict(kind=kind, player_input=user_text)
+    if extraction_text is not None and extraction_contract >= 11:
+        active = {p['gestational_actor_id']:p['fact_id'] for p in current.get('pregnancies', ())
+                  if p.get('status') in ('active','due')}
+        if active:
+            current_input['pregnancy_notices'] = dict(actor_facts=active, instruction=(
+                'Когда в сцене беременность подтвердили или о ней рассказали, в scene_steps передай '
+                'kind=information, claims с этим fact_id и perceived_by тех, кто действительно узнал. '
+                'Подтверждение самой беременной и её сообщение другому человеку — отдельные шаги. '
+                'Намерение рассказать не сообщает новость.'))
+        participants = scope.present_actor_ids | scope.remote_actor_ids
+        incomplete = {cid:[field for field in ('life_status', 'developmental_stage', 'reproductive_capability')
+                           if state['characters'][cid].get(field, 'unknown') == 'unknown']
+                      for cid in participants if cid in state['characters']}
+        incomplete = {cid:fields for cid, fields in incomplete.items() if fields}
+        if incomplete:
+            current_input['life_changes'] = dict(unknown=incomplete, instruction=(
+                'В life_changes укажи установленные в этой сцене сведения по id персонажа. '
+                'Для живого взрослого life_status=alive, developmental_stage=adult. '
+                'Когда заключение врача прямо подтверждает возможность забеременеть или стать отцом, '
+                'запиши reproductive_capability=can_become_pregnant или can_impregnate и perceived_by. '
+                'Одна договорённость или желание иметь детей этого не означает.'))
+    if extraction_contract >= 11:
+        # Use the projected cast and edges. A name or parentage may be private
+        # even when the child is in the room.
+        family = []
+        for edge in current.get('objective_relations', ()):
+            if edge['kind'] != 'parent' or edge['status'] != 'active':
+                continue
+            parent, child = (current['characters'].get(edge[key], {}) for key in ('source_id', 'target_id'))
+            if not parent.get('display_name') or not child.get('display_name'):
+                continue
+            pair = dict(родитель=parent['display_name'], ребёнок=child['display_name'])
+            if child.get('birth_date'):
+                pair['дата_рождения_ребёнка'] = child['birth_date']
+            if builder.extraction and edge.get('fact_id'):
+                pair['fact_id'] = edge['fact_id']
+            family.append(pair)
+        if family:
+            current_input['family'] = family
+        if not builder.extraction:
+            witnesses = family_witnesses(current, state, scope.pov_actor_id or scope.controlled_actor_id)
+            if witnesses:
+                current_input['family_witnesses'] = dict(records=witnesses, note=(
+                    'Личная память speaker. Возраст ребёнка в днях на момент смерти названного человека. '
+                    'Учитывай, кто мог помнить событие лично, а кому его пересказали. Это не знания героя.'))
+            dates = childhood_dates(current, snapshot['world_state'], scope.pov_actor_id or scope.controlled_actor_id)
+            if dates:
+                current_input['childhood_dates'] = dict(dates=dates, note=(
+                    'Учитывай возраст в момент события. Различай собственные воспоминания, '
+                    'семейные рассказы, рисунки и воображение.'))
+    if extraction_text is not None and extraction_contract >= 11:
+        if any(e['status'] == 'pending' and e.get('commitment') for e in current.get('scheduled_events', [])):
+            current_input['calendar_updates'] = (
+                'Если в сцене исправили ошибочную дату или время существующего плана, '
+                'в scheduled_event_changes передай тот же id, assertion=rescheduled и уточнённый temporal. '
+                'Простое упоминание плана ничего не меняет.')
+        deceased = {cid:c.get('life_fact_id') for cid,c in current['characters'].items()
+                    if c.get('life_status')=='dead'}
+        if deceased:
+            current_input['death_notices'] = dict(actor_facts=deceased, instruction=(
+                'Если в сцене кому-то сообщили или подтвердили смерть, укажи id умершего, life_status=dead '
+                'и perceived_by получателей в life_changes. Этого достаточно для известия о смерти. '
+                'Обстоятельства передавай отдельно только тем, кто их узнал.'))
+        from backend.runtime_v3.personality import recurring_themes
+        patterns = {}
+        for cid, actor in current['characters'].items():
+            if not actor.get('personality'):
+                continue
+            themes = recurring_themes(state['characters'][cid]['personality'], controlled=cid==scope.controlled_actor_id)
+            if themes:
+                patterns[cid] = themes
+        if patterns:
+            current_input['personality_review'] = dict(recurring_themes=patterns, instruction=(
+                'Сопоставь поведение героев и NPC с их personality.items. Для устойчивой перемены добавь '
+                'в development_evidence тот же theme и develops с field и text черты, заметной и в других ситуациях. '
+                'ID источников движок соберёт сам. Для текущих дел и повторения знакомой черты достаточно опыта без develops.'))
+    if extraction_contract >= 11 and kind == 'turn' and builder.extraction and user_text and scope.controlled_actor_id:
+        from backend.runtime_v3.lifecycle import player_declarations
+        # A short reply can refer to the previous question, which is often
+        # absent from both Knowledge and the newly published scene.
+        if views and not skip and views[-1].get('kind') in ('turn', 'long_term', 'regenerate'):
+            previous = views[-1]
+            pov = scope.pov_actor_id or scope.controlled_actor_id
+            tail = (previous.get('assistant_text') or '').strip()
+            # Visibility can skip scenes after a camera switch. A much older
+            # question must not become the antecedent of this reply.
+            next_turn = snapshot.get('_resolver_turn_id', state['meta']['turn_id'] + 1)
+            if tail and previous.get('pov_actor_id') == pov and previous.get('sequence') == next_turn - 2:
+                current_input['reply_context'] = dict(
+                    previous_scene_end=tail[-640:],
+                    instruction='Только для понимания реплик и местоимений в player_input. '
+                                'Это прошлый ход. Не извлекай его повторно. Источник решения героя — сам player_input.')
+        statements = player_declarations(user_text)
+        if statements:
+            current_input['player_statements'] = dict(actor_id=scope.controlled_actor_id, **statements,
+                instruction='Если в сцене герой выразил это решение, перенеси подходящую строку дословно '
+                            'в то же поле character_changes. Предыдущий список и цитату повторять не нужно.')
+        current_input['player_decisions'] = (
+            'Последняя строка completed_narrative — граница событий для всех разделов. '
+            'Если сцена остановилась раньше, чем описано в player_input, продолжение из ввода ещё не произошло. '
+            'Например, вопрос в конце сцены оставь без ответа, даже если во вводе есть ответ и дальнейшие действия. '
+            f'В каждой записи о добровольном решении {scope.controlled_actor_id} (связь, переезд, '
+            'согласие, договорённость) заполни player_evidence точной цитатой из player_input без '
+            'внешних кавычек. В scheduled_event_changes добавь player_assertion=explicit_choice. '
+            'Слова NPC или домыслы о герое не подходят.')
+        current_input['information'] = (
+            'В scene_steps передай каждое сообщение один раз шагом kind=information. '
+            'Разбери обмен сведениями в обе стороны. Если собеседник отвечает на '
+            'слова из player_input, повторяет или обсуждает услышанное, запиши и то, что он узнал от героя. '
+            'Только фактически переданное. Формат шага {"kind":"information","source_actor_id":"ID","claims":'
+            '[{"text":"что узнали, с чьих слов","perceived_by":["ID"]}]}. '
+            'Для целиком переданного известного факта используй fact_id вместо fact. '
+            'Свидетели и участники interaction сами по себе знания не получают.')
+    if extraction_contract >= 11 and kind == 'turn' and not builder.extraction:
+        from backend.runtime_v3.calendar import RU_WEEKDAY_NAMES, WEEKDAYS
+        today = current_time(state).get('date')
+        if today and any(not actor.get('birth_date') and actor.get('display_name')
+                         for actor in current['characters'].values()):
+            year = int(today[:4])
+            if year > 80:
+                current_input['birth_years'] = dict(
+                    год=year, год_рождения_если_в_этом_году_исполняется={str(age):year-age for age in range(10,81,10)},
+                    подсказка='Сопоставляй год рождения с возрастом в мире и прошлым персонажа. Год называй целиком.')
+        if skip and skip.get('source') == 'manual':
+            current_input['time_skip_target'] = current['time_skip_target']['summary']
+            current_input['time_skip_instruction'] = (
+                'Игрок выбрал переход во времени. Заверши сцену и предложи действия в точке перехода '
+                'или в момент события, которое его прервало. Покажи, где и когда остановилось действие.')
+        if observer:
+            agreements = [e for e in current.get('scheduled_events', [])
+                          if e.get('commitment') and e['status'] == 'pending'
+                          and observer in e['character_ids'] and e.get('temporal') is None
+                          and e.get('due_minute') is None]
+            agreements.sort(key=lambda e: e.get('time_reference_minute') or 0, reverse=True)
+            if agreements:
+                current_input['standing_agreements'] = [
+                    dict(parties=e['character_ids'], terms=e['description'], **(
+                        {'recorded_date':e['recorded_date']} if e.get('recorded_date') else {}), **(
+                        {'when':e['condition']} if e.get('condition') else {})) for e in agreements[:3]]
+        settled = [e for e in current.get('scheduled_events', []) if e['status'] != 'pending'
+                   and 'THREAD_HISTORY' in scope.selection_reasons.get(('scheduled_events', e['id']), ())]
+        if settled:
+            current_input['past_plans'] = [dict(description=e['description'], participants=e['character_ids'],
+                date=e['temporal_projection'].get('date'), status=e['status'], outcome=e['outcome'])
+                for e in settled[:3]]
+        # A rescheduled plan can still have its old date in its opaque ID.
+        # Give the author the current appointment as one readable unit.
+        dates = {}
+        appointments = []
+        for event in current.get('scheduled_events', []):
+            window = event['temporal_projection']
+            minute = window['start_minute']
+            if (event['status'] == 'pending' and minute is not None and window['date']
+                    and 0 <= minute//1440 - state['meta']['world_time']//1440 <= 31):
+                name = window['weekday_name']
+                if not profile_of(state).get('weekday_names') and name in WEEKDAYS:
+                    name = RU_WEEKDAY_NAMES[WEEKDAYS.index(name)]
+                dates[window['date']] = name
+                if event.get('commitment') and observer in event['character_ids']:
+                    appointments.append(dict(date=window['date'], weekday=name, time=window.get('exact_time'),
+                                             plan=event['description']))
+        if dates:
+            current_input['calendar_weekdays'] = dates
+        if current['current_time'].get('date'):
+            # A character may misremember a weekday in dialogue. Supply a
+            # small independent reference without interpreting the utterance.
+            recent_dates, next_dates = {}, {}
+            for offset in range(-2, 8):
+                minute = state['meta']['world_time'] + offset * 1440
+                if minute < 0:
+                    continue
+                try:
+                    stamp = current_time(state, minute)
+                except (ValueError, OverflowError):
+                    if offset > 0:
+                        break
+                    raise
+                if stamp['date']:
+                    nearby = next_dates if offset > 0 else recent_dates
+                    nearby[stamp['date']] = (stamp['weekday_name'] if profile_of(state).get('weekday_names')
+                                             else RU_WEEKDAY_NAMES[stamp['weekday']])
+            current_input['recent_weekdays'] = recent_dates
+            if next_dates:
+                current_input['next_weekdays'] = next_dates
     if chapter_opening:
         current_input['chapter_opening'] = chapter_opening
         reply_format += (' После actions добавь chapter_title — короткое художественное название главы'
                          ' на языке истории, без номера главы и без спойлеров.')
+    if extraction_contract >= 11 and kind == 'turn' and not builder.extraction and appointments:
+        current_input['appointments'] = sorted(appointments, key=lambda a:(a['date'], a['time'] or ''))[:4]
     if reply_format:
         current_input['response_format'] = reply_format
+    input_index = len(messages)
     messages.append(block('Текущий ввод', current_input))
     if extraction_text is not None: messages.append(block('completed_narrative', extraction_text))
     # Authoring support participates in the same token budget as every other
@@ -1183,6 +1739,10 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     hard_context_limit = context_length - reserve - 256
     if max_input is not None:
         hard_context_limit = min(hard_context_limit, max_input - 256)
+    for hint in ('birth_years', 'next_weekdays', 'information', 'standing_agreements', 'past_plans', 'reply_context', 'family', 'childhood_dates', 'family_witnesses', 'life_changes', 'appointments', 'pregnancy_notices'):
+        if hint in current_input and estimate(messages) > hard_context_limit:
+            del current_input[hint]
+            messages[input_index] = block('Текущий ввод', current_input)
     target = min(target_context_budget, hard_context_limit)
     if builder.extraction and not validation_feedback:
         # Leave soft headroom for the previous JSON plus diagnostic feedback.
@@ -1211,8 +1771,20 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                    for e in scope.history_events)
         source_sequences = {n for n in sources if type(n) is int and n >= 0} - recent
         archive_limit = min(hard_context_limit, max(target, estimate(messages) + 1800))
-        if source_sequences:
-            for view in reversed(visible_views(snapshot, reader(sorted(source_sequences)[-3:]), kind)):
+        selected_sources = sorted(source_sequences, reverse=True)[:3]
+        candidates = world_history.get('_literary_candidates')
+        if extraction_contract >= 11 and candidates and kind == 'turn' and camera['mode'] != 'observer':
+            from backend.runtime_v3.scope import literary_match
+            previous = views[-1].get('user_text') if views else ''
+            match = literary_match(candidates, observer, [query_input, previous or ''], recent)
+            if match is not None:
+                selected_sources = [match, *(n for n in selected_sources if n != match)][:3]
+                # The conservative UTF-8 estimator can put even one ordinary
+                # Russian scene above 1800. Allow space for the matched scene.
+                archive_limit = min(hard_context_limit, max(target, estimate(messages) + 4096))
+        if selected_sources:
+            past = visible_views(snapshot, reader(selected_sources), kind)
+            for view in sorted(past, key=lambda row: selected_sources.index(row['sequence'])):
                 excerpt = block('Прошлая сцена / литературная память' if extraction_contract >= 10 else 'Прошлая сцена / архив, канон текущего состояния имеет приоритет', dict(
                     time=scene_time(state,view), sequence=view['sequence'], prose=view['assistant_text']))
                 if estimate([*messages,excerpt]) <= archive_limit:
@@ -1238,12 +1810,14 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     selected['facts'] += len(private_context_facts)
     selected_history = list(scope.history_events)
     def refresh_current():
-        replace_block('Текущее состояние / GM-only', extraction_state(current, extraction_contract) if builder.extraction else dict(current, knowledge=[]))
+        value = (extraction_state(current, extraction_contract) if builder.extraction
+                 else narrative_state(state, scope, current, extraction_contract))
+        replace_block('Текущее состояние / GM-only', value)
         if builder.extraction and extraction_contract < 9:
             replace_block('Choice context / controlled actor', choice_context(snapshot, scope, current, views, kind))
         elif not builder.extraction:
             replace_block('Знания POV', pov_knowledge(state, state['camera'].get('pov_actor_id') or scope.controlled_actor_id, current))
-            replace_block('Знания действующих персонажей / GM-only', actor_knowledge(state, scope, current))
+            replace_block('Знания действующих персонажей / GM-only', actor_knowledge(state, scope, current, version=extraction_contract))
 
     if builder.extraction and estimate(messages) > target:
         def compact_empty_metadata(value):
@@ -1278,6 +1852,10 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     while estimate(messages) > target and len(current.get('relationship_evidence', [])) > 1:
         current['relationship_evidence'].pop(0)
         refresh_current()
+    if builder.extraction and extraction_contract >= 11:
+        while estimate(messages) > hard_context_limit and current.get('chronology_events'):
+            current['chronology_events'].pop(0)
+            refresh_current()
     if estimate(messages) > target and 'social_history' in current:
         current.pop('social_history')
         refresh_current()
@@ -1327,14 +1905,28 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         if estimate(messages) <= (hard_context_limit if extraction_contract >= 9 else target): break
         current['facts'].pop(fid, None)
         current['knowledge'] = [k for k in current['knowledge'] if k['fact_id'] != fid]
+        for event in current.get('chronology_events', []):
+            if fid in event.get('fact_ids', []):
+                event['fact_ids'].remove(fid)
         refresh_current()
     if not builder.extraction:
-        for event in list(scope.history_events):
+        removal_order = list(scope.history_events)
+        if extraction_contract >= 11:
+            removal_order.sort(key=lambda e: 'DIRECT_RECALL' in scope.selection_reasons.get(('history_events',e['id']),()))
+        for event in removal_order:
             if estimate(messages) <= target: break
+            if ('DIRECT_RECALL' in scope.selection_reasons.get(('history_events',event.get('id')),())
+                    and estimate(messages) <= hard_context_limit): continue
             turn_id = event.get('turn_id')
-            if type(turn_id) is int and state['meta']['turn_id'] - turn_id < 3: continue
+            if type(turn_id) is int and state['meta']['turn_id'] - turn_id < 3:
+                if extraction_contract < 11 or estimate(messages) <= hard_context_limit: continue
             scope.history_events.remove(event)
             replace_block('Недавняя история / GM-only', scope.history_events)
+        if extraction_contract >= 11 and len(scope.history_events) != len(selected_history):
+            scope.event_ids = [e['id'] for e in scope.history_events]
+            director = next(m for m in messages if m['content'].startswith('Director / GM-only\n'))
+            data = json.loads(director['content'].split('\n',1)[1])
+            replace_block('Director / GM-only', dict(data, recent_event_ids=scope.event_ids))
         if estimate(messages) > target:
             replace_block('Legacy knowledge / GM-only, ownership unknown', [])
         # Only hard pressure can discard optional INDEX. Behavioral identity,
@@ -1480,6 +2072,20 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         replace_block('Текущее состояние / GM-only', extraction_state(current, extraction_contract) if builder.extraction else dict(current, knowledge=[]))
     if builder.extraction and extraction_contract >= 10 and estimate(messages) > hard_context_limit:
         replace_block('Текущее состояние / GM-only', grouped_extraction_state(current, extraction_contract))
+    if builder.extraction and extraction_contract >= 11 and estimate(messages) > hard_context_limit:
+        # Leave validation and domain fields intact. Only explanatory schema
+        # annotations are expendable when a small window is just over budget.
+        def compact_annotations(node):
+            if isinstance(node, dict):
+                return {k:compact_annotations(v) for k,v in node.items()
+                        if not (k == 'description' and isinstance(v,str))}
+            if isinstance(node, list):
+                return [compact_annotations(v) for v in node]
+            return node
+        for message in messages:
+            if message['content'].startswith('JSON Schema\n'):
+                replace_schema(compact_annotations(json.loads(message['content'].split('\n',1)[1])))
+                break
     if estimate(messages) > hard_context_limit:
         raise ContextWindowError(f'Контекст v3 не помещается в выбранную модель ({estimate(messages)} / {hard_context_limit}). Увеличь контекст или уменьши лимит ответа. Критические данные сцены и последние narrative сохранены.')
     classifier = CharacterContextClassifier()
@@ -1487,7 +2093,17 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
     for cid in state['characters']: counts[classifier.classify(cid, scope)] += 1
     sections = {key: dict(selected=selected[key], included=len(current[key]), total=len(state[key]))
                 for key in ('locations', 'facts', 'knowledge', 'relationships', 'threads', 'scheduled_events')}
-    sections['history_events'] = dict(selected=0 if builder.extraction else len(selected_history), included=0 if builder.extraction else len(scope.history_events), total=len((world_history or {}).get('events', [])))
+    tail = (world_history or {}).get('events', [])
+    included_events = {e.get('id') for e in scope.history_events}
+    if builder.extraction:
+        included_events = ({row['id'] for name in ('chronology_events','relationship_evidence')
+                            for row in current.get(name,[])} if extraction_contract >= 11 else set())
+    archived = 0
+    if extraction_contract >= 11:
+        tail_ids = {e['id'] for e in tail if isinstance(e,dict) and isinstance(e.get('id'),str)}
+        archived = sum(e['id'] not in tail_ids for e in selected_history)
+    sections['history_events'] = dict(selected=0 if builder.extraction and extraction_contract < 11 else len(selected_history),
+                                      included=len(included_events), total=len(tail)+archived)
     sections['possessions'] = dict(selected=len(scope.possession_ids), included=len(current.get('possessions', [])), total=len(state.get('possessions', {})))
     sections['milestones'] = dict(selected=len(milestones), included=len(current.get('milestones', [])))
     def contents(title):
@@ -1504,7 +2120,7 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
         threads={r['id'] for r in current['threads']}, scheduled_events={r['id'] for r in current['scheduled_events']},
         knowledge={r['actor_id']+':'+r['fact_id'] for r in current['knowledge']},
         relationships={r['source_id']+':'+r['target_id'] for r in current['relationships']},
-        history_events=set() if builder.extraction else {e.get('id') for e in scope.history_events})
+        history_events=included_events)
     entities = []
     for entity_kind in selected_ids:
         candidates = selected_ids[entity_kind] | {eid for t, eid in scope.semantic_scores if t == entity_kind}
@@ -1513,9 +2129,10 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                 semantic_similarity=scope.semantic_scores.get((entity_kind, eid)),
                 selection_reasons=sorted(scope.selection_reasons.get((entity_kind, eid), {'INDEX'} if entity_kind == 'characters' else set())),
                 selected=eid in selected_ids[entity_kind], included=eid in included_ids[entity_kind]))
-    knowledge_counts = {'selected': selected['knowledge'], 'POV': sum(k['actor_id'] == scope.controlled_actor_id for k in current['knowledge'])}
+    pov_id = scope.pov_actor_id if extraction_contract >= 11 else scope.controlled_actor_id
+    knowledge_counts = {'selected': selected['knowledge'], 'POV': sum(k['actor_id'] == pov_id for k in current['knowledge'])}
     for mode in (FULL_PRESENT, FULL_OBSERVED, FULL_REMOTE, ACTIVE_REFERENCED):
-        knowledge_counts[mode] = sum(k['actor_id'] != scope.controlled_actor_id and classifier.classify(k['actor_id'], scope) == mode for k in current['knowledge'])
+        knowledge_counts[mode] = sum(k['actor_id'] != pov_id and classifier.classify(k['actor_id'], scope) == mode for k in current['knowledge'])
     diagnostics = dict(mode=('World Simulation ' if kind == 'background' else '') + ('Extraction' if builder.extraction else 'Narrative'),
         continuity=scope.continuity_decision, initiative=scope.initiative_decision, pacing=scope.pacing_decision, characters=counts, character_included=included_counts, knowledge=knowledge_counts,
         semantic=scope.semantic_diagnostics, entities=entities, character_total=len(state['characters']), sections=sections,

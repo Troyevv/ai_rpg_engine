@@ -191,6 +191,19 @@ def interval_count(start, target, span, boundaries):
     return sum(ceil((end - begin) / span) for begin, end in pairwise([start, *cuts, target]))
 
 
+def interval_cuts(state, config):
+    """Keep the original cuts for legacy timers and for objective processes.
+
+    An authored appointment has its own calendar semantics. Its opening time
+    is not the end of the period that should also cover its consequences.
+    """
+    for boundary in temporal_boundaries(state):
+        if (config.get('_lta_interval') and config.get('_extraction_contract', 1) >= 11
+                and boundary['boundary_kind'] == 'commitment' and boundary.get('temporal')):
+            continue
+        yield boundary['due_minute']
+
+
 def period_budget(snapshot, start, target, config):
     """Logarithmic horizons. Large casts add shared periods, never calls per actor."""
     if start == target:
@@ -206,7 +219,7 @@ def period_budget(snapshot, start, target, config):
     else:
         months = max(1, (target-start)/(30*1440))
     cast = sum(actor["life_status"] != "dead" for actor in state["characters"].values())
-    causes = sum(1 for row in temporal_boundaries(state) if row["due_minute"] <= target)
+    causes = sum(1 for minute in interval_cuts(state, config) if minute <= target)
     periods = 1 + ceil(log2(months)) + min(3, cast // 16) + min(3, causes)
     # Smaller model contexts cover fewer actors per scene.
     if config.get("context_length", 32768) < 16384 and cast > 4:
@@ -225,7 +238,7 @@ def period_budget(snapshot, start, target, config):
         previous = snapshot.get('last_long_term_advance') or {}
         span = previous.get('period_span') if settings.get('resume_id') else None
         span = span or max(1, ceil((target - start) / periods))
-        expected = interval_count(start, target, span, (b['due_minute'] for b in temporal_boundaries(state)))
+        expected = interval_count(start, target, span, interval_cuts(state, config))
     return periods, 2 * expected + repairs + 1 + int(bool(config.get("_lta_interval"))) + int(bool(phone.get("social") and phone.get("presentation") == "phone"))
 
 
@@ -320,8 +333,12 @@ def plan(snapshot, request, history=None, *, version=None, until=None, visits=No
         if event["boundary_kind"] == "pregnancy_due":
             from backend.runtime_v3.kinship import knowledge_status
             process = s['pregnancies'][event['id']]
+            # Delivery is a physical event, independent of whether the
+            # character learned the process ID or a separate doctor's finding.
+            # The author can narrate it without granting advance Knowledge.
             own_birth = (delegated and process['gestational_actor_id'] == controlled
-                         and knowledge_status(s, controlled, process['fact_id']) == 'known')
+                         and ((version >= 11 and request.autonomy == 'full')
+                              or knowledge_status(s, controlled, process['fact_id']) == 'known'))
             # The process supplies its participants to Extraction. Its privately
             # recorded parentage is never itself a list of witnesses for Narrative.
             add("birth", event["id"], [controlled] if own_birth else actors, event["due_minute"], 90,
@@ -528,11 +545,23 @@ def preserves_outcomes(before, accepted, revised):
     for section, rows in accepted.history.items():
         if section == 'turns':
             continue
+        if section == 'events':
+            # A restored step (e.g. arrival before a visit) renumbers all
+            # following events. Compare their content and relative sequence.
+            ids = {event['id'] for event in rows}
+
+            def retained(events):
+                ordered = sorted((e for e in events if e['id'] in ids), key=lambda e: e.get('order', 0))
+                return [{k:v for k,v in e.items() if k != 'order'} for e in ordered]
+
+            if retained(rows) != retained(revised.history[section]):
+                return False
+            continue
         for row in rows:
             # This derived patch aggregates all upserts for an episode. Adding a
             # valid home changes the patch even when every previously accepted
             # row survives. Compare the canonical rows below and keep checking
-            # every independent event, movement and domain receipt verbatim.
+            # every independent movement and domain receipt verbatim.
             if section == 'state_changes' and 'upserts' in row:
                 continue
             if row not in revised.history[section]:
@@ -909,7 +938,8 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                         if any(not isinstance(row, dict) or row.get("pregnancy_id") not in birth_sources
                                for row in raw.records["births"]):
                             raise ValueError("Рождение не входит в причины выбранной фоновой группы.")
-                        promotions = prepare(raw, result, [c.id for c in group], full_cards=bool(period_id))
+                        episode = current_policy and material is not None and bool(period_id)
+                        promotions = prepare(raw, result, [c.id for c in group], full_cards=bool(period_id), episode=episode)
                         allowed = set(camera['_background_actor_ids'])
                         if material is not None:
                             allowed.update(promotions)
@@ -939,7 +969,18 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                                 raise ValueError(
                                     "Фоновое событие использует управляемого персонажа."
                                 )
-                            if not set(event.get("participants", [])) & allowed:
+                            linked = set(event.get("participants", []))
+                            if episode and not linked and any(
+                                row.get("source_event_id") == event.get("id") and row.get("perceived_by")
+                                for row in raw.records["thread_changes"] if isinstance(row, dict)
+                            ):
+                                # An observation compiled from thread.perceived_by
+                                # has witnesses, never invented participants.
+                                linked.update(event.get("witnesses", []))
+                            # An interval episode is itself the source. Its
+                            # principals need not take part in each NPC action
+                            # or overhear every observation in the episode.
+                            if not (episode and version >= 11) and not linked & allowed:
                                 raise ValueError("Событие не связано с выбранной причиной.")
                             # The group occurs at a known instant. StateResolver checks explicit claims.
                             event.setdefault("minute", minute)
@@ -987,7 +1028,8 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                             )
                             created = resolved.state['characters'].get(cid, {})
                             creator = (created.get('nature') or {}).get('creator_id')
-                            if not created or not (continued or creator in resolved.state['characters']):
+                            participated = episode and any(cid in e.get('participants', []) for e in resolved.history['events'])
+                            if not created or not (participated or continued or creator in resolved.state['characters']):
                                 raise ValueError(
                                     "Создание персонажа не подтверждено принятой ролью или связью."
                                 )
@@ -1049,6 +1091,22 @@ def _run_period(snapshot, request, *, generate=None, config=None, history=None, 
                     resolved.state["camera"].update(location_id=location, present_character_ids=[protected],
                                                     situation="", remote_interactions=[], observed_character_ids=[])
             if material is not None:
+                # Only a delegated episode that explicitly ends with the hero
+                # can carry a physical cast into the chapter. Never populate
+                # it from an address, witnesses or an NPC-only camera.
+                frame = resolved.state['camera']
+                ending = ((raw.semantic_candidate or {}).get('scene') or {}).get('ending')
+                if (authority and config.get('_extraction_contract', 1) >= 11 and ending
+                        and frame['mode']=='actor' and (frame.get('pov_actor_id') or protected)==protected
+                        and raw.final_scene.get('location_id') == frame['location_id']
+                        and frame['location_id'] is not None and protected in ending.get('present_ids', [])):
+                    present = [cid for cid in raw.final_scene.get('present_character_ids', [])
+                               if cid in resolved.state['characters']
+                               and resolved.state['characters'][cid]['location_id'] == frame['location_id']]
+                    if protected in present:
+                        frame['present_character_ids'] = present
+                        frame['observed_character_ids'] = [cid for cid in frame.get('observed_character_ids', [])
+                                                          if cid not in present]
                 # A background endpoint belongs to its own camera. Apply only proven
                 # departures to the player's cast; sharing an address grants no sight.
                 moved = {m['actor_id'] for m in resolved.history['movements']}

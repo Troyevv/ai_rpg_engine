@@ -164,6 +164,21 @@ def _close(resolver, section, row, item, outcome, record=True):
     if record: _transition(resolver,section,row['id'],before,row,item)
 
 
+def close_deceased_phases(resolver, raw):
+    """Keep opening facts and close only phases left active after a new death."""
+    state = resolver.state
+    for item in raw.records.get('life_changes', []):
+        cid = item.get('id')
+        actor = state['characters'].get(cid)
+        if (item.get('life_status') != 'dead' or not actor or actor['life_status'] != 'dead'
+                or resolver.before['characters'].get(cid, {}).get('life_status') == 'dead'):
+            continue
+        for section in ('residences', 'roles'):
+            for row in state[section].values():
+                if row['actor_id'] == cid and row['status'] == 'active':
+                    _close(resolver, section, row, dict(item,closure_fact_id=actor.get('life_fact_id')), 'death')
+
+
 def _agency(resolver, actor, item):
     if actor != resolver.protected_actor_id: return
     if resolver.mode == 'background': raise ValueError('protected background actor')
@@ -193,6 +208,8 @@ def apply_residence(resolver, raw):
                 controls |= {'source_event_id','source_process_id','consequence_outcome'}
                 if target == 'roles':
                     controls.add('significance')
+                    if resolver.scene_version >= 11:
+                        controls.add('already_active')
                     if 'significance' in item and item['significance'] not in ('major','routine'):
                         resolver.warn(section,i,'Некорректная аннотация значимости.',field='significance',code='optional_metadata_invalid')
                         item.pop('significance')
@@ -232,6 +249,9 @@ def apply_residence(resolver, raw):
                     if not isinstance(actor,str) or actor not in state['characters']: raise ValueError('unknown actor')
                     _agency(resolver,actor,item)
                     fields=deepcopy(old or dict(id=key,actor_id=actor,since=state['meta']['world_time'],since_date=current_time(state)['date']))
+                    if not old and target == 'roles' and item.get('already_active') is True:
+                        # The scene confirms ongoing work, not the date of hiring.
+                        fields.update(since=None, since_date=None)
                     identity_fields = ('actor_id','location_id') if target=='residences' else ('actor_id','kind','title','organization_id','field')
                     if old:
                         if resolver.scene_version >= 11 and item.get('status') == 'closed' and item.get('context'):
@@ -246,6 +266,17 @@ def apply_residence(resolver, raw):
                             continue  # Repeating the same active phase is idempotent.
                         if item.get('status') != 'closed': raise ValueError('existing phase requires explicit closure')
                         _close(resolver,target,fields,item,item.get('outcome','ended'),record=False)
+                    elif (resolver.scene_version >= 11 and resolver.advance_period_id and target == 'roles'
+                          and item.get('status') == 'closed' and item.get('outcome') and item.get('title')
+                          and item.get('kind') and not item.get('replaces') and not item.get('fact_id')
+                          and state['characters'][actor]['life_status'] != 'dead'):
+                        # The period first mentions the course/job on completion.
+                        # The opening date and opening knowledge remain unknown.
+                        fields.update(since=None, since_date=None, evidence=item['evidence'])
+                        for field in (*identity_fields,'context'):
+                            if field in item:
+                                fields[field] = item[field]
+                        _close(resolver, target, fields, item, item['outcome'], record=False)
                     else:
                         if item.get('status','active') != 'active': raise ValueError('new phase must begin active')
                         if state['characters'][actor]['life_status']=='dead': raise ValueError('cannot start phase for dead actor')

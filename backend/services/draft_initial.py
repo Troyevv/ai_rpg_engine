@@ -13,7 +13,7 @@ EXTENSIONS = {
     'pregnancies':m.Pregnancy, 'reproductive_events':m.ReproductiveEvent,
     'naming_decisions':m.NamingDecision,
 }
-ACTOR_FIELDS = ('nature','public_identities','true_name_fact_id','forms','manifestation','birth_provenance','birth_date_provenance','life_status','birth_date','biological_sex','physical_state','capabilities',
+ACTOR_FIELDS = ('nature','public_identities','true_name_fact_id','forms','manifestation','birth_provenance','birth_date_provenance','life_status','death_date','death_minute','birth_date','biological_sex','physical_state','capabilities',
     'developmental_stage','name_history','appearance','personality','values',
     'reproductive_capability','identity_components','life_fact_id','parentage_complete_fact_id')
 
@@ -193,6 +193,8 @@ def prompt_schema(*, initial_portraits=False, portrait_version=3):
         if not isinstance(v,dict):return v
         return {k:({name:compact(part) for name,part in x.items()} if k=='properties' else compact(x)) for k,x in v.items() if k not in ('description','title','$schema') and not (k=='additionalProperties' and x is True) and not (k=='required' and not x)}
     schema=compact(world_state_schema())
+    # sync derives this flag from protagonist_id, including observer worlds.
+    schema['properties']['characters']['items']['required'].remove('is_player')
     # New authors use explicit subjects; owner_id remains a legacy editor input.
     schema['properties']['world']['properties']['facts']['additionalProperties']['properties'].pop('owner_id',None)
     # Contacts remain an accepted legacy/editor extension, not generation work.
@@ -466,7 +468,9 @@ def validate_typed(state, *, advisory_age=False):
         source=world['events'].get(record.get('source_event_id'))
         if record.get('source_event_id') and source is None:
             problems.append(error('/world/knowledge/'+escape(key)+'/source_event_id','Неизвестное событие получения знания.','reference',allowed=sorted(world['events'])))
-        if source and (record['actor_id'] not in source.get('witnesses',[])+source.get('participants',[]) or record['fact_id'] not in source.get('fact_ids',[])):
+        # A witnessed clue may prompt a suspicion without confirming the suspected fact.
+        if source and (record['actor_id'] not in source.get('witnesses',[])+source.get('participants',[]) or
+                       (record.get('status') != 'suspected' and record['fact_id'] not in source.get('fact_ids',[]))):
             problems.append(error('/world/knowledge/'+escape(key)+'/source_event_id','Событие не подтверждает получение этого знания персонажем.','provenance'))
     for key,record in world.get('organizations',{}).items():
         for index,lid in enumerate(record.get('location_ids',[])):
@@ -700,6 +704,7 @@ def compact_schema(schema, *, dense=False):
 
 SECRET_AUTHORING_RULES = ('secret означает приватность. story_secret=true только для содержательной сюжетной тайны, '
     'не для бытовой реплики, технического факта или чувствительного состояния самого по себе. '
+    'Если story_secret=false, оставь secret_subject_ids, secret_keeper_ids и secret_biography_ids пустыми. '
     'secret_subject_ids — о ком тайна, не кто знает; [] для тайны мира. secret_existence=hidden по умолчанию; '
     'discoverable разрешает безымянный слот. secret_keeper_ids — только те, кто сознательно хранит собственную '
     'известную ему тайну: на старте им создаётся Knowledge known. Не включай сюда субъект чужого замысла '

@@ -3,7 +3,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import resource
 import statistics
 import sys
 import time
@@ -33,9 +32,18 @@ CASES = [
 ]
 
 
+def peak_rss_mib():
+    try:
+        import resource
+    except ImportError:  # Windows has no resource module.
+        return None
+    divisor = 1024**2 if sys.platform == 'darwin' else 1024
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / divisor, 2)
+
+
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('--model', default=DEFAULT_MODEL)
+    parser.add_argument('--model', default=os.getenv('RPG_EMBEDDING_MODEL', DEFAULT_MODEL))
     parser.add_argument('--threshold', type=float, default=None)
     parser.add_argument('--download', action='store_true')
     args=parser.parse_args()
@@ -49,6 +57,8 @@ def main():
     rows=[]
     for name, query, expected in CASES:
         result=service.search(DOCS,query)
+        if result.diagnostics['status'] != 'ok':
+            raise RuntimeError(f"Semantic benchmark failed: {result.diagnostics['status']} {result.diagnostics.get('error', '')}")
         found={eid for _,eid in result.scores}
         rows.append(dict(case=name, query=query, expected=expected, found=[dict(entity_type=t,entity_id=eid,similarity=score) for (t,eid),score in result.scores.items()],
             recall=None if not expected else len(found & set(expected))/len(expected),
@@ -58,10 +68,10 @@ def main():
             performance=result.diagnostics))
     warm=[service.search(DOCS,CASES[0][1]).diagnostics['query_ms'] for _ in range(5)]
     from huggingface_hub import snapshot_download
-    folder=Path(snapshot_download(args.model,local_files_only=True))
+    folder=Path(args.model) if Path(args.model).is_dir() else Path(snapshot_download(args.model,local_files_only=True))
     model_bytes=sum(p.stat().st_size for p in folder.rglob('*') if p.is_file())
     print(json.dumps(dict(model=args.model,device='cpu',threads=torch.get_num_threads(),load_ms=round(load_ms,2),
-        warm_query_median_ms=statistics.median(warm),peak_rss_mib=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,2),
+        warm_query_median_ms=statistics.median(warm),peak_rss_mib=peak_rss_mib(),
         cached_model_mib=round(model_bytes/1024**2,2),cases=rows),ensure_ascii=False,indent=2))
 
 
