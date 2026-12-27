@@ -715,7 +715,9 @@ def test_new_plan_keeps_its_weekday_in_next_turn_across_month_boundary():
     assert block(messages,'Текущий ввод')['calendar_weekdays']['2030-07-08']=='понедельник'
     assert 'appointments' not in block(messages,'Текущий ввод')
     state['scheduled_events']['exam']['character_ids'].append('a')
-    assert block(prompt(snap,{},'Открываю календарь.'),'Текущий ввод')['appointments'] == [
+    ordinary = block(prompt(snap,{},'Открываю календарь.'),'Текущий ввод')
+    assert 'chapter_title' not in ordinary['response_format']
+    assert ordinary['appointments'] == [
         dict(plan='Пересдача',date='2030-07-08',weekday='понедельник',time='10:00')]
     assert 'exam' not in block(messages,'Director / GM-only').get('due_event_ids',[])
     state['meta']['turn_id'] = 134

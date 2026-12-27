@@ -1138,7 +1138,10 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
             for key in scope.knowledge_ids:
                 row = state['knowledge'][key]
                 reasons = scope.selection_reasons.get(('characters',row['actor_id']), ())
-                if 'NARRATED_ACTOR' in reasons and row['status'] in ('known','suspected'):
+                # Mentioning an absent keeper can link an ordinary belief,
+                # but is not a reference to their hidden story secret.
+                if ('NARRATED_ACTOR' in reasons and row['status'] in ('known','suspected')
+                        and not state['facts'][row['fact_id']].get('story_secret')):
                     available.add(row['fact_id'])
         private_context_facts = {fid for fid in scope.fact_ids
                            if state['facts'][fid].get('visibility') == 'secret' and fid not in available
@@ -1717,10 +1720,10 @@ def build_context(snapshot, turns, user_text, kind, context_length, reserve, ext
                 current_input['next_weekdays'] = next_dates
     if chapter_opening:
         current_input['chapter_opening'] = chapter_opening
-    if extraction_contract >= 11 and kind == 'turn' and not builder.extraction and appointments:
-        current_input['appointments'] = sorted(appointments, key=lambda a:(a['date'], a['time'] or ''))[:4]
         reply_format += (' После actions добавь chapter_title — короткое художественное название главы'
                          ' на языке истории, без номера главы и без спойлеров.')
+    if extraction_contract >= 11 and kind == 'turn' and not builder.extraction and appointments:
+        current_input['appointments'] = sorted(appointments, key=lambda a:(a['date'], a['time'] or ''))[:4]
     if reply_format:
         current_input['response_format'] = reply_format
     input_index = len(messages)
